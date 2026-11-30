@@ -5,7 +5,7 @@
  * lib/abm/server/maestros-config.ts.
  */
 import { CODIGOS_SISTEMA } from "@/lib/contabilidad/cuentas-sistema";
-import { claveDeOrden, CODIGO_CUENTA_RE, ESTADOS_CUENTA, etiquetaCuenta, MONEDAS_CUENTA, PLAN_DE_CUENTAS_MESSAGES, profundidadDe, RUBROS_ER, TIPOS_CUENTA } from "@/lib/contabilidad/plan-de-cuentas";
+import { claveDeOrden, requiereRubroEr, CODIGO_CUENTA_RE, ESTADOS_CUENTA, etiquetaCuenta, MONEDAS_CUENTA, PLAN_DE_CUENTAS_MESSAGES, profundidadDe, RUBROS_ER, TIPOS_CUENTA } from "@/lib/contabilidad/plan-de-cuentas";
 import { formatNumber } from "@/lib/format";
 import { TIPOS_OPERACION, TIPOS_OPERACION_PROTEGIDOS } from "@/lib/tipos-operacion";
 import { CLIENTE_ACTIVO, CLIENTE_ESTADOS } from "./cliente-estado";
@@ -110,13 +110,13 @@ function reglaTipoOperacion(nombre: string): ReglaProtegida {
 }
 
 /**
- * Plan de cuentas (CC-F6-01): cada cuenta del sistema (código exacto de CUENTAS_SISTEMA) no se
- * borra, ni cambia Código, Nombre, Estado ni Imputable. Sin `reservado`: el código ya es único y
+ * Plan de cuentas (CC-F6-01 / FIX): cada cuenta del sistema (código exacto de CUENTAS_SISTEMA) no se
+ * borra, ni cambia Código, Nombre, Tipo, Estado, Imputable ni Regularizadora (Moneda y el resto sí). Sin `reservado`: el código ya es único y
  * así una cuenta del sistema que falte se puede volver a crear.
  */
 const reglaCuentaSistema = (codigo: string): ReglaProtegida => ({
   value: codigo,
-  keys: ["codigo", "nombre", "estado", "imputable"],
+  keys: ["codigo", "nombre", "tipo", "estado", "imputable", "regularizadora"],
   mensaje: PLAN_DE_CUENTAS_MESSAGES.sistema,
   borrar: PLAN_DE_CUENTAS_MESSAGES.sistemaBorrar,
 });
@@ -295,6 +295,13 @@ export const MAESTRO_SPECS: Record<MaestroSlug, MaestroSpec> = {
     etiqueta: (v) => etiquetaCuenta(typeof v.codigo === "string" ? v.codigo : "", typeof v.nombre === "string" ? v.nombre : ""),
     jerarquia: { key: "codigo", nivel: profundidadDe },
     protegido: { key: "codigo", reglas: CODIGOS_SISTEMA.map(reglaCuentaSistema) },
+    // Rubro ER obligatorio donde los reportes agrupan por él (imputables de 4, 5, 6.3 y 6.4).
+    refine(values) {
+      const errors: FieldErrors = {};
+      const codigo = typeof values.codigo === "string" ? values.codigo : "";
+      if (requiereRubroEr(codigo, values.imputable === true) && !values.rubroEr) errors.rubroEr = PLAN_DE_CUENTAS_MESSAGES.rubroErRequerido;
+      return errors;
+    },
   },
 
   "unidades-de-negocio": {

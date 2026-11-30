@@ -18,6 +18,7 @@ import {
   padreDe,
   PLAN_DE_CUENTAS_MESSAGES,
   profundidadDe,
+  requiereRubroEr,
   RUBROS_ER,
   rubroDe,
 } from "@/lib/contabilidad/plan-de-cuentas";
@@ -113,7 +114,7 @@ function form(id: string, over: Record<string, unknown> = {}): RawValues {
     ...over,
   }) as unknown as RawValues;
 }
-const nueva = (over: Record<string, unknown> = {}) => ({ codigo: "5.9.9.99", nombre: "QA smoke", tipo: "Egreso", imputable: true, moneda: "ARS", estado: "Activa", ...over });
+const nueva = (over: Record<string, unknown> = {}) => ({ codigo: "5.9.9.99", nombre: "QA smoke", tipo: "Egreso", imputable: true, rubroEr: "Gastos de administración", moneda: "ARS", estado: "Activa", ...over });
 
 beforeEach(() => {
   fake.reset();
@@ -282,7 +283,7 @@ describe("Plan de cuentas · ABM", () => {
     const created = await createMaestro(SLUG, nueva());
     expect(created).toMatchObject({ ok: true });
     const id = (created as { data: { id: string } }).data.id;
-    expect(row(id)!.fields).toEqual({ [F.codigo]: "5.9.9.99", [F.nombre]: "QA smoke", [F.tipo]: "Egreso", [F.imputable]: true, [F.moneda]: "ARS", [F.estado]: "Activa", [F.requiereUn]: false, [F.requiereProyecto]: false, [F.regularizadora]: false });
+    expect(row(id)!.fields).toEqual({ [F.codigo]: "5.9.9.99", [F.nombre]: "QA smoke", [F.tipo]: "Egreso", [F.imputable]: true, [F.rubroEr]: "Gastos de administración", [F.moneda]: "ARS", [F.estado]: "Activa", [F.requiereUn]: false, [F.requiereProyecto]: false, [F.regularizadora]: false });
     expect(await updateMaestro(SLUG, id, form(id, { nombre: "QA smoke editada", rubroEr: "Gastos de administración" }))).toMatchObject({ ok: true });
     expect(row(id)!.fields[F.nombre]).toBe("QA smoke editada");
     expect(await updateMaestro(SLUG, id, form(id, { estado: "Inactiva" }))).toMatchObject({ ok: true });
@@ -315,6 +316,8 @@ describe("Plan de cuentas · ABM", () => {
     ["cambiar el código", { codigo: "1.1.2.99" }],
     ["desactivar", { estado: "Inactiva" }],
     ["cambiar Imputable", { imputable: false }],
+    ["cambiar el Tipo", { tipo: "PN" }],
+    ["cambiar Regularizadora", { regularizadora: true }],
   ] as const)("cuenta del sistema: %s → 409 sin tocar el registro", (_n, change) => {
     it.each([...CODIGOS_SISTEMA])("%s", async (codigo) => {
       const ids = seedPlan();
@@ -332,17 +335,91 @@ describe("Plan de cuentas · ABM", () => {
     });
   });
 
-  it("cuenta del sistema: los otros campos sí se editan (Observaciones, Rubro, Moneda…)", async () => {
+  it("cuenta del sistema: los otros campos sí se editan (Observaciones, Moneda, Requiere UN/Proyecto)", async () => {
     const id = seedPlan()[CUENTAS_SISTEMA.deudoresPorVentas];
-    expect(await updateMaestro(SLUG, id, form(id, { observaciones: "QA nota", moneda: "ARS" }))).toMatchObject({ ok: true });
-    expect(row(id)!.fields).toMatchObject({ [F.observaciones]: "QA nota", [F.moneda]: "ARS" });
+    expect(await updateMaestro(SLUG, id, form(id, { observaciones: "QA nota", moneda: "ARS", requiereUn: true, requiereProyecto: true }))).toMatchObject({ ok: true });
+    expect(row(id)!.fields).toMatchObject({ [F.observaciones]: "QA nota", [F.moneda]: "ARS", [F.requiereUn]: true, [F.requiereProyecto]: true });
+  });
+
+  it("las seis claves protegidas de cada cuenta del sistema (Moneda no)", () => {
+    for (const r of MAESTRO_SPECS[SLUG].protegido!.reglas) {
+      expect([...r.keys].sort()).toEqual(["codigo", "estado", "imputable", "nombre", "regularizadora", "tipo"]);
+      expect(r.keys).not.toContain("moneda");
+      expect(r.mensaje).toBe(PLAN_DE_CUENTAS_MESSAGES.sistema);
+    }
+    expect(PLAN_DE_CUENTAS_MESSAGES.sistema).toMatch(/renombrar.*código.*desactivar.*Tipo.*Imputable.*Regularizadora/);
+  });
+
+  it("el prefijo de Caja y Bancos no protege cada cuenta del grupo", async () => {
+    const ids = seedPlan();
+    const caja = CODIGOS.find((c) => c.startsWith(CUENTAS_SISTEMA.cajaYBancosPrefijo) && !esCuentaSistema(c))!;
+    expect(await updateMaestro(SLUG, ids[caja], form(ids[caja], { nombre: "QA renombrada", estado: "Inactiva" }))).toMatchObject({ ok: true });
+  });
+
+  describe("Rubro Estado de Resultados (CC-F6-01-FIX)", () => {
+    const sinRubro = { rubroEr: "" };
+    it.each(["4.9.9.98", "5.9.9.98", "6.3.9.98", "6.4.9.98"])("alta imputable %s sin rubro → 400 sin escribir; con rubro → 201", async (codigo) => {
+      seedPlan();
+      fake.calls.length = 0;
+      expect(await createMaestro(SLUG, nueva({ codigo, ...sinRubro }))).toEqual({ ok: false, status: 400, error: "Revisá los campos marcados.", fieldErrors: { rubroEr: PLAN_DE_CUENTAS_MESSAGES.rubroErRequerido } });
+      expect(writes()).toEqual([]);
+      expect(await createMaestro(SLUG, nueva({ codigo, rubroEr: "Otros ingresos y egresos" }))).toMatchObject({ ok: true });
+    });
+
+    it.each([
+      ["1.9.9.98", true],
+      ["2.9.9.98", true],
+      ["3.9.9.98", true],
+      ["6.1.9.98", true],
+      ["6.2.9.98", true],
+      ["4.9", false],
+      ["5.9.9.98", false],
+      ["6.4.9.98", false],
+    ] as const)("alta %s (imputable=%s) sin rubro → se acepta", async (codigo, imputable) => {
+      seedPlan();
+      expect(await createMaestro(SLUG, nueva({ codigo, imputable, ...sinRubro }))).toMatchObject({ ok: true });
+    });
+
+    it("edición: quitar el rubro de una imputable de resultados → 400; de una de balance → OK; pasar a imputable sin rubro → 400", async () => {
+      const ids = seedPlan();
+      const honorarios = ids["4.1.1.01"];
+      const antes = structuredClone(row(honorarios)!.fields);
+      expect(await updateMaestro(SLUG, honorarios, form(honorarios, sinRubro))).toMatchObject({ status: 400, fieldErrors: { rubroEr: PLAN_DE_CUENTAS_MESSAGES.rubroErRequerido } });
+      expect(row(honorarios)!.fields).toEqual(antes);
+      const titulo = ids["5.2"];
+      expect(await updateMaestro(SLUG, titulo, form(titulo, { imputable: true }))).toMatchObject({ status: 400, fieldErrors: { rubroEr: PLAN_DE_CUENTAS_MESSAGES.rubroErRequerido } });
+      expect(await updateMaestro(SLUG, titulo, form(titulo, { observaciones: "QA" }))).toMatchObject({ ok: true });
+      const prestamos = ids["1.1.4.03"];
+      expect(await updateMaestro(SLUG, prestamos, form(prestamos, { observaciones: "QA" }))).toMatchObject({ ok: true });
+    });
+
+    it("las 131 filas del CSV cumplen la regla (alta de cada una en una base vacía)", async () => {
+      for (const r of ROWS) {
+        const v = validateMaestro(MAESTRO_SPECS[SLUG], { ...r, observaciones: "" } as unknown as RawValues, "create");
+        expect(v.errors, r.codigo).toEqual({});
+        expect(requiereRubroEr(r.codigo, r.imputable) ? r.rubroEr !== "" : true, r.codigo).toBe(true);
+      }
+    });
+
+    it("requiereRubroEr", () => {
+      expect(requiereRubroEr("4.1.1.01", true)).toBe(true);
+      expect(requiereRubroEr("6.3.1.01", true)).toBe(true);
+      expect(requiereRubroEr("6.4.1.04", true)).toBe(true);
+      expect(requiereRubroEr("5.1", true)).toBe(true);
+      expect(requiereRubroEr("4.1.1.01", false)).toBe(false);
+      expect(requiereRubroEr("6.1.1.01", true)).toBe(false);
+      expect(requiereRubroEr("6.2.1.02", true)).toBe(false);
+      expect(requiereRubroEr("1.1.1.01", true)).toBe(false);
+      expect(requiereRubroEr("4", true)).toBe(false);
+      expect(requiereRubroEr("6.30.1", true)).toBe(false);
+    });
   });
 
   it("una cuenta del sistema que falta se puede volver a crear (el código no está «reservado»)", async () => {
     const ids = seedPlan();
     const all = fake.rows(PC.id);
     all.splice(all.findIndex((r) => r.id === ids[CUENTAS_SISTEMA.cajaB]), 1);
-    expect(await createMaestro(SLUG, nueva({ codigo: CUENTAS_SISTEMA.cajaB, nombre: "Caja B", tipo: "Activo" }))).toMatchObject({ ok: true });
+    expect(await createMaestro(SLUG, nueva({ codigo: CUENTAS_SISTEMA.cajaB, nombre: "Caja B", tipo: "Activo", rubroEr: "" }))).toMatchObject({ ok: true });
   });
 
   it("el punto de extensión de borrado bloquea con su mensaje (lo llena F6-02)", async () => {

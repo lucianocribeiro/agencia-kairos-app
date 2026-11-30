@@ -11,7 +11,8 @@ export const CODIGO_CUENTA_RE = /^[1-6](?:\.\d+)*$/;
 
 export const PLAN_DE_CUENTAS_MESSAGES = {
   codigoFormato: "El código son números separados por puntos y empieza con un dígito del 1 al 6 (por ejemplo 1.1.1.01).",
-  sistema: "Esta cuenta la usa la contabilidad automática: no se puede renombrar, cambiar su código, desactivar ni cambiar Imputable.",
+  sistema: "Esta cuenta la usa la contabilidad automática: no se puede renombrar, cambiar su código, desactivar ni cambiar su Tipo, Imputable ni Regularizadora.",
+  rubroErRequerido: "Elegí el rubro del Estado de Resultados: es obligatorio en las cuentas imputables de ingresos y egresos (4, 5, 6.3 y 6.4).",
   sistemaBorrar: "Esta cuenta la usa la contabilidad automática: no se puede borrar.",
 } as const;
 
@@ -93,4 +94,12 @@ export function claveDeOrden(codigo: string): string {
 export function etiquetaCuenta(codigo: string, nombre: string | null | undefined): string {
   const n = (nombre ?? "").trim();
   return n ? `${codigo} ${n}` : codigo;
+}
+
+/**
+ * ¿Exige Rubro Estado de Resultados? Sí en las cuentas imputables cuyo código empieza con 4., 5.,
+ * 6.3. o 6.4. (las que agrupan los reportes de resultados); opcional en el resto.
+ */
+export function requiereRubroEr(codigo: string, imputable: boolean): boolean {
+  return imputable && /^(4|5|6\.3|6\.4)\./.test(codigo);
 }

@@ -439,7 +439,8 @@ describe("Plan de cuentas · lista y formulario (CC-F6-01)", () => {
     expect(container.querySelector("h2, h3")?.textContent ?? container.textContent).toContain(`${S.deudoresPorVentas} Deudores por ventas`);
     expect(container.textContent).toContain("la usa la contabilidad automática");
     const disabled = [...container.querySelectorAll("form input, form select")].filter((el) => (el as HTMLInputElement).disabled).map((el) => (el as HTMLInputElement).name || el.id);
-    expect(disabled).toHaveLength(4);
+    // Código, Nombre, Tipo, Imputable, Regularizadora y Estado (CC-F6-01-FIX); Moneda y el resto, no.
+    expect(disabled).toHaveLength(6);
     expect([...container.querySelectorAll("button")].some((b) => b.textContent?.trim() === "Borrar")).toBe(false);
     await act(async () => ([...container.querySelectorAll("button")].find((b) => b.textContent === "Cancelar") as HTMLButtonElement).click());
     await openRow("1.1.1.10 QA Banco diez");

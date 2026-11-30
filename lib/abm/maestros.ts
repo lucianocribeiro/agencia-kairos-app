@@ -1,9 +1,11 @@
 /**
- * Specs de los 10 Maestros: campos, columnas, reglas entre campos y si se
+ * Specs de los 11 Maestros: campos, columnas, reglas entre campos y si se
  * pueden borrar. Client-safe (sin IDs de Airtable): el mapeo a IDs, la
  * unicidad, los links permitidos y las reglas que necesitan la base están en
  * lib/abm/server/maestros-config.ts.
  */
+import { CODIGOS_SISTEMA } from "@/lib/contabilidad/cuentas-sistema";
+import { claveDeOrden, CODIGO_CUENTA_RE, ESTADOS_CUENTA, etiquetaCuenta, MONEDAS_CUENTA, PLAN_DE_CUENTAS_MESSAGES, profundidadDe, RUBROS_ER, TIPOS_CUENTA } from "@/lib/contabilidad/plan-de-cuentas";
 import { formatNumber } from "@/lib/format";
 import { TIPOS_OPERACION, TIPOS_OPERACION_PROTEGIDOS } from "@/lib/tipos-operacion";
 import { CLIENTE_ACTIVO, CLIENTE_ESTADOS } from "./cliente-estado";
@@ -16,6 +18,7 @@ export const MAESTRO_SLUGS = [
   "socios",
   "cuentas",
   "categorias",
+  "plan-de-cuentas",
   "unidades-de-negocio",
   "tipos-de-operacion",
   "tipos-de-comprobante",
@@ -58,6 +61,14 @@ export interface MaestroSpec {
    * hace cumplir; el formulario muestra esos campos bloqueados y no ofrece borrar.
    */
   protegido?: { key: string; reglas: readonly ReglaProtegida[] };
+  /** Filtros extra de la lista (claves de campos select o checkbox), antes del de Estado. */
+  filtros?: readonly string[];
+  /** Orden de la lista (si no, por el campo principal). */
+  ordenarPor?: (values: Values) => string | number;
+  /** Cómo se nombra un registro (título del formulario, botón por fila, confirmación). Si no, el campo principal. */
+  etiqueta?: (values: Values) => string;
+  /** Sangría del campo `key` en la lista según la profundidad que devuelve `nivel` (0 = sin sangría). */
+  jerarquia?: { key: string; nivel: (valor: string, todos: readonly string[]) => number };
 }
 
 export interface ReglaProtegida {
@@ -65,7 +76,8 @@ export interface ReglaProtegida {
   keys: readonly string[];
   mensaje: string;
   borrar: string;
-  reservado: string;
+  /** Si está, ningún otro registro puede tomar ese valor (409). Sin esto alcanza la unicidad. */
+  reservado?: string;
 }
 
 /** La regla que protege a este registro (por su valor actual), o null. */
@@ -96,6 +108,18 @@ function reglaTipoOperacion(nombre: string): ReglaProtegida {
   }
   return { value: nombre, keys: ["nombre", "movimiento", "esDeSocio"], mensaje: TIPO_PROTEGIDO_MESSAGES.reportes, borrar: TIPO_PROTEGIDO_MESSAGES.reportesBorrar, reservado };
 }
+
+/**
+ * Plan de cuentas (CC-F6-01): cada cuenta del sistema (código exacto de CUENTAS_SISTEMA) no se
+ * borra, ni cambia Código, Nombre, Estado ni Imputable. Sin `reservado`: el código ya es único y
+ * así una cuenta del sistema que falte se puede volver a crear.
+ */
+const reglaCuentaSistema = (codigo: string): ReglaProtegida => ({
+  value: codigo,
+  keys: ["codigo", "nombre", "estado", "imputable"],
+  mensaje: PLAN_DE_CUENTAS_MESSAGES.sistema,
+  borrar: PLAN_DE_CUENTAS_MESSAGES.sistemaBorrar,
+});
 
 const CONDICION_IVA_CLIENTE = ["Responsable Inscripto", "Monotributista", "Exento", "Consumidor Final", "Cliente del Exterior"] as const;
 const CONDICION_IVA_PROVEEDOR = ["Responsable Inscripto", "Monotributista", "Exento", "Consumidor Final", "Proveedor del Exterior"] as const;
@@ -234,6 +258,43 @@ export const MAESTRO_SPECS: Record<MaestroSlug, MaestroSpec> = {
       { key: "requiereProyecto", label: "Requiere proyecto", kind: "checkbox" },
     ],
     columns: ["nombre", "tipo", "requiereProyecto"],
+  },
+
+  "plan-de-cuentas": {
+    slug: "plan-de-cuentas",
+    title: "Plan de cuentas",
+    newLabel: "Nueva cuenta contable",
+    primaryKey: "codigo",
+    estadoKey: "estado",
+    // Por ahora se borra cualquier cuenta que no sea del sistema (F6-02 suma el chequeo de líneas de asiento).
+    deletable: true,
+    fields: [
+      {
+        key: "codigo",
+        label: "Código",
+        kind: "text",
+        required: true,
+        pattern: { regex: CODIGO_CUENTA_RE, message: PLAN_DE_CUENTAS_MESSAGES.codigoFormato },
+        hint: "Números separados por puntos; el primero, del 1 al 6. Único.",
+      },
+      { key: "nombre", label: "Nombre", kind: "text", required: true },
+      { key: "tipo", label: "Tipo", kind: "select", required: true, options: TIPOS_CUENTA },
+      { key: "imputable", label: "Imputable", kind: "checkbox" },
+      { key: "rubroEr", label: "Rubro Estado de Resultados", kind: "select", options: RUBROS_ER },
+      { key: "requiereUn", label: "Requiere UN", kind: "checkbox" },
+      { key: "requiereProyecto", label: "Requiere proyecto", kind: "checkbox" },
+      { key: "moneda", label: "Moneda", kind: "select", required: true, options: MONEDAS_CUENTA },
+      { key: "regularizadora", label: "Regularizadora", kind: "checkbox" },
+      { key: "estado", label: "Estado", kind: "select", required: true, options: ESTADOS_CUENTA },
+      { key: "observaciones", label: "Observaciones", kind: "multiline" },
+    ],
+    columns: ["codigo", "nombre", "tipo", "imputable", "rubroEr", "moneda", "estado"],
+    filtros: ["tipo", "imputable"],
+    // Por segmentos numéricos: 1.1.1.10 va después de 1.1.1.9.
+    ordenarPor: (v) => claveDeOrden(typeof v.codigo === "string" ? v.codigo : ""),
+    etiqueta: (v) => etiquetaCuenta(typeof v.codigo === "string" ? v.codigo : "", typeof v.nombre === "string" ? v.nombre : ""),
+    jerarquia: { key: "codigo", nivel: profundidadDe },
+    protegido: { key: "codigo", reglas: CODIGOS_SISTEMA.map(reglaCuentaSistema) },
   },
 
   "unidades-de-negocio": {

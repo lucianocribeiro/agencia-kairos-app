@@ -6,6 +6,7 @@ import { REFERENCE_FIELDS, TABLES, type FieldId, type TableKey } from "@/lib/air
 import type { FieldErrors, Mode, Values } from "@/lib/abm/fields";
 import { isClienteActivo } from "@/lib/abm/cliente-estado";
 import { MAESTRO_SPECS, type MaestroSlug, type MaestroSpec } from "@/lib/abm/maestros";
+import { cuentaConLineasDeAsiento } from "@/lib/contabilidad/server/plan-de-cuentas";
 import { ROL_CLIENTE } from "@/lib/roles";
 import type { CheckConflict } from "./compensation";
 
@@ -78,6 +79,11 @@ export interface MaestroConfig {
    */
   referencedMessage?: (refs: readonly { fieldId: string; count: number }[]) => string;
   beforeWrite?: (ctx: WriteContext) => Promise<WritePlan>;
+  /**
+   * Chequeo de borrado propio de la tabla, además de las referencias: devuelve el mensaje del 409
+   * o null si se puede borrar. Corre en el aviso previo y otra vez justo antes del delete.
+   */
+  bloqueoDeBorrado?: (id: string) => Promise<string | null>;
 }
 
 const T = TABLES;
@@ -397,6 +403,28 @@ export const MAESTRO_CONFIGS: Record<MaestroSlug, MaestroConfig> = {
     fieldIds: { nombre: T.categorias.fields.nombre, tipo: T.categorias.fields.tipo, requiereProyecto: T.categorias.fields.requiereProyecto },
     unique: ["nombre"],
     references: REFERENCE_FIELDS.categorias,
+  },
+
+  // CC-F6-01. Las cuentas del sistema las protege `spec.protegido` (CUENTAS_SISTEMA).
+  "plan-de-cuentas": {
+    spec: MAESTRO_SPECS["plan-de-cuentas"],
+    table: "planDeCuentas",
+    fieldIds: {
+      codigo: T.planDeCuentas.fields.codigo,
+      nombre: T.planDeCuentas.fields.nombre,
+      tipo: T.planDeCuentas.fields.tipo,
+      imputable: T.planDeCuentas.fields.imputable,
+      rubroEr: T.planDeCuentas.fields.rubroEr,
+      requiereUn: T.planDeCuentas.fields.requiereUn,
+      requiereProyecto: T.planDeCuentas.fields.requiereProyecto,
+      moneda: T.planDeCuentas.fields.moneda,
+      regularizadora: T.planDeCuentas.fields.regularizadora,
+      estado: T.planDeCuentas.fields.estado,
+      observaciones: T.planDeCuentas.fields.observaciones,
+    },
+    unique: ["codigo"],
+    references: REFERENCE_FIELDS.planDeCuentas,
+    bloqueoDeBorrado: cuentaConLineasDeAsiento,
   },
 
   "unidades-de-negocio": {

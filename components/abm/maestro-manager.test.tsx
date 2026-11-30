@@ -368,3 +368,82 @@ describe("Clientes · Traer datos de ARCA (F5-05 · CC-F5-18)", () => {
     });
   });
 });
+
+describe("Plan de cuentas · lista y formulario (CC-F6-01)", () => {
+  const cuenta = (id: string, codigo: string, nombre: string, tipo: string, imputable: boolean, estado = "Activa") => ({
+    id,
+    values: { codigo, nombre, tipo, imputable, rubroEr: null, requiereUn: false, requiereProyecto: false, moneda: "ARS", regularizadora: false, estado, observaciones: null },
+  });
+
+  async function renderPlan() {
+    const { CUENTAS_SISTEMA } = await import("@/lib/contabilidad/cuentas-sistema");
+    act(() => root.unmount());
+    root = createRoot(container);
+    const data: AbmData = {
+      records: [
+        cuenta("recPC000000000010", "1.1.1.10", "QA Banco diez", "Activo", true),
+        cuenta("recPC000000000009", "1.1.1.9", "QA Banco nueve", "Activo", true, "Inactiva"),
+        cuenta("recPC000000000003", "3.1.1.01", "Capital social", "PN", true),
+        cuenta("recPC000000000031", "3.1", "Aportes de los Propietarios", "PN", false),
+        cuenta("recPC000000000001", "1", "ACTIVO", "Activo", false),
+        cuenta("recPC000000000011", "1.1", "Activo Corriente", "Activo", false),
+        cuenta("recPC000000000111", "1.1.1", "Caja y Bancos", "Activo", false),
+        cuenta("recPC000000000201", CUENTAS_SISTEMA.deudoresPorVentas, "Deudores por ventas", "Activo", true),
+        cuenta("recPC000000000300", "3", "PATRIMONIO NETO", "PN", false),
+      ],
+      labels: {},
+      options: {},
+    };
+    act(() =>
+      root.render(
+        <ToastProvider>
+          <MaestroManager slug="plan-de-cuentas" data={data} />
+        </ToastProvider>,
+      ),
+    );
+    return CUENTAS_SISTEMA;
+  }
+  const codes = () => [...container.querySelectorAll("tbody tr td:first-child")].map((td) => td.textContent);
+  const levels = () => [...container.querySelectorAll("tbody tr td:first-child [data-nivel]")].map((el) => Number(el.getAttribute("data-nivel")));
+  const choose = (label: string, value: string) =>
+    act(() => {
+      const select = [...container.querySelectorAll("label")].find((l) => l.textContent?.startsWith(label))!.querySelector("select")!;
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+  it("ordena por código numérico (1.1.1.10 después de 1.1.1.9) con sangría por la jerarquía (saltos de nivel)", async () => {
+    const S = await renderPlan();
+    expect(codes()).toEqual(["1", "1.1", "1.1.1", "1.1.1.9", "1.1.1.10", S.deudoresPorVentas, "3", "3.1", "3.1.1.01"]);
+    // 1.1.2.01 cuelga de 1.1 (no hay 1.1.2) y 3.1.1.01 de 3.1 (no hay 3.1.1)
+    expect(levels()).toEqual([0, 1, 2, 3, 3, 2, 0, 1, 2]);
+  });
+
+  it("filtros de Tipo, Imputable y Estado", async () => {
+    await renderPlan();
+    const labels = [...container.querySelectorAll("label span.text-xs")].map((s) => s.textContent);
+    expect(labels).toEqual(["Tipo", "Imputable", "Estado"]);
+    await choose("Tipo", "PN");
+    expect(codes()).toEqual(["3", "3.1", "3.1.1.01"]);
+    await choose("Imputable", "Sí");
+    expect(codes()).toEqual(["3.1.1.01"]);
+    await choose("Tipo", "");
+    await choose("Estado", "Inactiva");
+    expect(codes()).toEqual(["1.1.1.9"]);
+  });
+
+  it("cada cuenta se nombra «código nombre»; una del sistema muestra los campos bloqueados y no ofrece borrar", async () => {
+    const S = await renderPlan();
+    const openRow = (name: string) => act(() => (container.querySelector(`button[aria-label="Editar ${name}"]`) as HTMLButtonElement).click());
+    await openRow(`${S.deudoresPorVentas} Deudores por ventas`);
+    expect(container.querySelector("h2, h3")?.textContent ?? container.textContent).toContain(`${S.deudoresPorVentas} Deudores por ventas`);
+    expect(container.textContent).toContain("la usa la contabilidad automática");
+    const disabled = [...container.querySelectorAll("form input, form select")].filter((el) => (el as HTMLInputElement).disabled).map((el) => (el as HTMLInputElement).name || el.id);
+    expect(disabled).toHaveLength(4);
+    expect([...container.querySelectorAll("button")].some((b) => b.textContent?.trim() === "Borrar")).toBe(false);
+    await act(async () => ([...container.querySelectorAll("button")].find((b) => b.textContent === "Cancelar") as HTMLButtonElement).click());
+    await openRow("1.1.1.10 QA Banco diez");
+    expect([...container.querySelectorAll("form input, form select")].filter((el) => (el as HTMLInputElement).disabled)).toHaveLength(0);
+    expect([...container.querySelectorAll("button")].some((b) => b.textContent?.trim() === "Borrar")).toBe(true);
+  });
+});

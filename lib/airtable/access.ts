@@ -1,11 +1,13 @@
 import "server-only";
 
 import type { Role } from "@/lib/roles";
-import { RESTRICTED_FIELDS, SECRET_FIELDS } from "./schema";
+import { CONTABLE_FIELDS, RESTRICTED_FIELDS, SECRET_FIELDS } from "./schema";
 
 /** ¿Puede este rol ver este campo? */
 export function canReadField(fieldId: string, role: Role): boolean {
   if (SECRET_FIELDS.has(fieldId)) return false;
+  // Tablas contables (Fase 6): solo Admin. Empleado y Cliente no leen ninguna.
+  if (role !== "Admin" && CONTABLE_FIELDS.has(fieldId)) return false;
   if (role === "Empleado" && RESTRICTED_FIELDS.has(fieldId)) return false;
   return true;
 }

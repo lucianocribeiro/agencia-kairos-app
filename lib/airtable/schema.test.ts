@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { canReadField, readableFields, redactFields } from "./access";
-import { COMPUTED_FIELDS, FIELD_TABLE, INVERSE_ONLY_FIELDS, READ_ONLY_FIELDS, REFERENCE_FIELDS, RESTRICTED_FIELDS, TABLES } from "./schema";
+import { COMPUTED_FIELDS, CONTABLE_FIELDS, FIELD_TABLE, INVERSE_ONLY_FIELDS, READ_ONLY_FIELDS, REFERENCE_FIELDS, RESTRICTED_FIELDS, TABLES } from "./schema";
 
 const H = TABLES.horas.fields;
 const U = TABLES.usuarios.fields;
@@ -23,8 +23,9 @@ describe("schema", () => {
     expect(FIELD_TABLE.size).toBe(fieldIds.length);
   });
 
-  it("incluye las 19 tablas (Leads desde CC-F4-06, Sincronizaciones ARCA desde CC-F5-03, Comprobantes emitidos desde CC-F5-10)", () => {
-    expect(Object.keys(TABLES)).toHaveLength(19);
+  it("incluye las 20 tablas (Leads desde CC-F4-06, Sincronizaciones ARCA desde CC-F5-03, Comprobantes emitidos desde CC-F5-10, Plan de cuentas desde CC-F6-01)", () => {
+    expect(Object.keys(TABLES)).toHaveLength(20);
+    expect(TABLES.planDeCuentas.id).toBe("tblUULwrSfkwV1IT6");
     expect(TABLES.comprobantesEmitidos.id).toBe("tbllqb380hkGEuJTc");
     expect(TABLES.leads.id).toBe("tblZfsKxIckVSNRlV");
     expect(TABLES.sincronizacionesArca.id).toBe("tblxWFfPyzwSgggpc");
@@ -62,7 +63,14 @@ describe("schema", () => {
   it("campos restringidos", () => {
     const sync = Object.values(TABLES.sincronizacionesArca.fields);
     const emitidos = Object.values(TABLES.comprobantesEmitidos.fields);
-    expect([...RESTRICTED_FIELDS].sort()).toEqual([U.passwordHash, P.valorHora, P.monedaValorHora, P.cliente, H.estadoFacturacion, U.sincronizacionesArca, ...sync, U.comprobantesEmitidos, H.comprobantesEmitidos, ...emitidos].sort());
+    const plan = Object.values(TABLES.planDeCuentas.fields);
+    expect([...RESTRICTED_FIELDS].sort()).toEqual([U.passwordHash, P.valorHora, P.monedaValorHora, P.cliente, H.estadoFacturacion, U.sincronizacionesArca, ...sync, U.comprobantesEmitidos, H.comprobantesEmitidos, ...emitidos, ...plan].sort());
+  });
+
+  it("CC-F6-01: tablas contables = todos los campos del Plan de cuentas; nadie lo referencia todavía (F6-02)", () => {
+    expect([...CONTABLE_FIELDS].sort()).toEqual(Object.values(TABLES.planDeCuentas.fields).sort());
+    expect(REFERENCE_FIELDS.planDeCuentas).toEqual([]);
+    for (const id of CONTABLE_FIELDS) expect(FIELD_TABLE.get(id)).toBe(TABLES.planDeCuentas.id);
   });
 
   it("CC-F5-10: los inversos de Comprobantes emitidos bloquean borrados (Clientes, Ventas, Horas, Usuarios) y son de solo lectura", () => {
@@ -94,6 +102,27 @@ describe("access", () => {
     expect(canReadField(P.cliente, "Admin")).toBe(true);
     expect(readableFields([P.codigo, P.estado, P.cliente], "Empleado")).toEqual([P.codigo, P.estado]);
     expect(redactFields({ [P.codigo]: "QZ - Uno", [P.cliente]: ["recCLIENTE0000000"] }, "Empleado")).toEqual({ [P.codigo]: "QZ - Uno" });
+  });
+
+  it("CC-F6-01: Empleado y Cliente no leen ninguna tabla contable (Plan de cuentas); Admin sí", () => {
+    const plan = Object.values(TABLES.planDeCuentas.fields);
+    for (const id of plan) {
+      expect(canReadField(id, "Admin")).toBe(true);
+      expect(canReadField(id, "Empleado")).toBe(false);
+      expect(canReadField(id, "Cliente")).toBe(false);
+    }
+    expect(readableFields([H.fecha, ...plan], "Empleado")).toEqual([H.fecha]);
+    expect(readableFields([...plan], "Cliente")).toEqual([]);
+    expect(readableFields([...plan], "Admin")).toEqual(plan);
+    const row = Object.fromEntries(plan.map((id) => [id, "x"]));
+    expect(redactFields(row, "Empleado")).toEqual({});
+    expect(redactFields(row, "Cliente")).toEqual({});
+  });
+
+  it("Empleado no recibe ningún campo restringido (incluye las tablas contables)", () => {
+    const all = Object.values(TABLES).flatMap((t) => Object.values(t.fields as Record<string, string>));
+    const empleado = readableFields(all, "Empleado");
+    expect(empleado.filter((id) => RESTRICTED_FIELDS.has(id) || CONTABLE_FIELDS.has(id))).toEqual([]);
   });
 
   it("redactFields saca campos no permitidos", () => {

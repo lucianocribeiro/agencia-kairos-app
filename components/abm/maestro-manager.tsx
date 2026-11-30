@@ -77,14 +77,25 @@ export function MaestroManager({ slug, data, padron }: { slug: MaestroSlug; data
     return f ? formatForDisplay(f, v, data.labels[key]) : String(v ?? "");
   };
 
+  /** Nombre de un registro: la etiqueta del spec (p. ej. «código nombre») o el campo principal. */
+  const label = (r: RecordDTO) => (spec.etiqueta ? spec.etiqueta(r.values) : display(r, spec.primaryKey));
+
+  // Jerarquía (Plan de cuentas): sangría según la profundidad en el árbol de todos los registros.
+  const jerarquia = spec.jerarquia;
+  const todos = jerarquia ? data.records.map((r) => String(r.values[jerarquia.key] ?? "")) : [];
   const columns: Column[] = spec.columns.map((key) => ({
     key,
     label: fieldByKey[key]?.label ?? key,
     text: (r) => display(r, key),
     numeric: ["number", "integer", "percent"].includes(fieldByKey[key]?.kind ?? ""),
+    ...(jerarquia?.key === key ? { indent: (r: RecordDTO) => jerarquia.nivel(String(r.values[key] ?? ""), todos) } : {}),
   }));
 
-  const filters: Filter[] = spec.estadoKey
+  const extraFilters: Filter[] = (spec.filtros ?? []).map((key) => {
+    const f = fieldByKey[key];
+    return { key, label: f?.label ?? key, options: f?.kind === "checkbox" ? ["Sí", "No"] : (f?.options ?? []), value: (r: RecordDTO) => display(r, key) };
+  });
+  const estadoFilter: Filter[] = spec.estadoKey
     ? [
         {
           key: spec.estadoKey,
@@ -98,6 +109,7 @@ export function MaestroManager({ slug, data, padron }: { slug: MaestroSlug; data
         },
       ]
     : [];
+  const filters: Filter[] = [...extraFilters, ...estadoFilter];
 
   const warning = slug === "socios" ? sociosSumWarning(data.records.map((r) => r.values.porcentajeRetiros as number | null)) : null;
 
@@ -217,7 +229,7 @@ export function MaestroManager({ slug, data, padron }: { slug: MaestroSlug; data
     router.refresh();
   }
 
-  const title = editing?.mode === "edit" ? display(editing.record, spec.primaryKey) || "Editar" : spec.newLabel;
+  const title = editing?.mode === "edit" ? label(editing.record) || "Editar" : spec.newLabel;
   const protegido = editing?.mode === "edit" ? reglaProtegida(spec, editing.record.values) : null;
   const bloqueado = editing?.mode === "edit" && (editing.record.referenceCount ?? 0) > 0 ? (spec.bloqueadoConReferencias ?? null) : null;
   const canDelete = spec.deletable && editing?.mode === "edit" && !protegido;
@@ -301,7 +313,7 @@ export function MaestroManager({ slug, data, padron }: { slug: MaestroSlug; data
 
       <ConfirmDialog
         open={confirmDelete && editing?.mode === "edit"}
-        title={`¿Borrar ${editing?.mode === "edit" ? display(editing.record, spec.primaryKey) || "este registro" : "este registro"}?`}
+        title={`¿Borrar ${editing?.mode === "edit" ? label(editing.record) || "este registro" : "este registro"}?`}
         confirmLabel="Sí, borrar"
         busy={saving}
         busyLabel="Borrando…"
@@ -315,9 +327,9 @@ export function MaestroManager({ slug, data, padron }: { slug: MaestroSlug; data
         records={data.records}
         columns={columns}
         filters={filters}
-        sortBy={(r) => (spec.primaryNumeric ? Number(r.values[spec.primaryKey] ?? 0) : display(r, spec.primaryKey))}
+        sortBy={(r) => (spec.ordenarPor ? spec.ordenarPor(r.values) : spec.primaryNumeric ? Number(r.values[spec.primaryKey] ?? 0) : display(r, spec.primaryKey))}
         onEdit={(r) => open({ mode: "edit", record: r })}
-        rowLabel={(r) => display(r, spec.primaryKey)}
+        rowLabel={label}
       />
     </div>
   );

@@ -91,6 +91,7 @@ export const ASIENTO_MESSAGES = {
   // 7
   tcInvalido: (n: number) => enLinea(n, "una línea en USD necesita un tipo de cambio mayor a 0 y con hasta 4 decimales."),
   importeOriginalInvalido: (n: number) => enLinea(n, "el importe en moneda original tiene que ser mayor a 0."),
+  desborde: (n: number) => enLinea(n, "el importe en pesos (importe original por tipo de cambio) es demasiado grande para registrarse."),
   conversion: (n: number) => enLinea(n, "el importe en pesos no coincide con el importe en moneda original por el tipo de cambio."),
   arsTc: (n: number) => enLinea(n, "una línea en pesos tiene tipo de cambio 1 y el importe original igual al Debe o al Haber."),
   // 8
@@ -116,6 +117,18 @@ export function convertirAPesos(importeOriginal: number, tc: number): number {
 }
 
 /**
+ * Como convertirAPesos, pero null si el resultado no es un entero seguro de centavos (producto
+ * infinito o más allá de Number.MAX_SAFE_INTEGER): ese importe no se puede registrar sin perder
+ * precisión. Lo usan la regla 7 y aplicarDinero.
+ */
+export function convertirAPesosSeguro(importeOriginal: number, tc: number): number | null {
+  const x = (importeOriginal / 100) * tc;
+  if (!Number.isFinite(x)) return null;
+  const cents = toCents(x);
+  return Number.isSafeInteger(cents) ? cents : null;
+}
+
+/**
  * Valida un asiento. Devuelve OK o el PRIMER error, en este orden fijo:
  * 1. al menos 2 líneas; cada una con Debe o Haber > 0, nunca los dos;
  * 2. Σ Debe = Σ Haber (centavos de ARS);
@@ -123,7 +136,8 @@ export function convertirAPesos(importeOriginal: number, tc: number): number {
  * 4. rubro 6 cerrado: si una línea es del rubro 6, todas;
  * 5. rubro 6 solo con origen Tesorería «Otros» (nunca Venta, Compra, Migración, Apertura ni Cierre);
  * 6. Requiere UN / Requiere Proyecto;
- * 7. moneda: USD con TC > 0 y hasta 4 decimales (`esTcValido`) y Debe/Haber = ROUND(original × TC; 2);
+ * 7. moneda: USD con TC > 0 y hasta 4 decimales (`esTcValido`), un importe en pesos que sea un entero
+ *    seguro de centavos, y Debe/Haber = ROUND(original × TC; 2);
  *    ARS con TC 1 y original = Debe/Haber;
  * 8. Deudores por ventas exige Cliente y Proveedores exige Proveedor.
  */
@@ -158,7 +172,9 @@ export function validarAsiento(lineas: readonly Linea[], origen: Origen, cuentas
     }
     if (!esTcValido(l.tc)) return fallo(7, ASIENTO_MESSAGES.tcInvalido(n), n);
     if (!esCentavos(l.importeOriginal) || l.importeOriginal === 0) return fallo(7, ASIENTO_MESSAGES.importeOriginalInvalido(n), n);
-    if (convertirAPesos(l.importeOriginal, l.tc) !== pesos) return fallo(7, ASIENTO_MESSAGES.conversion(n), n);
+    const convertido = convertirAPesosSeguro(l.importeOriginal, l.tc);
+    if (convertido === null) return fallo(7, ASIENTO_MESSAGES.desborde(n), n);
+    if (convertido !== pesos) return fallo(7, ASIENTO_MESSAGES.conversion(n), n);
   }
 
   // 8

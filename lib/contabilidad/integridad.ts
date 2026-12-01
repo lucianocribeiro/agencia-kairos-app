@@ -1,11 +1,14 @@
 /**
- * Integridad de los asientos por origen (CC-F6-02b-FIX). Client-safe, puro y SIN imports: también lo
- * importa `npm run setup:asientos -- --verify` con `node --experimental-strip-types` (solo sintaxis
- * TypeScript borrable).
+ * Integridad de los asientos por origen (CC-F6-02b-FIX, CC-F6-02b-FIX2). Client-safe, puro y SIN
+ * imports: también lo importa `npm run setup:asientos -- --verify` con `node --experimental-strip-types`
+ * (solo sintaxis TypeScript borrable).
  *
  * Invariante: un origen (Venta, Compra o movimiento de Tesorería) tiene a lo sumo UN asiento Vigente.
  * Airtable no tiene locks: si alguna vez hay varios, se converge con la regla «gana el más nuevo»
  * (createdTime del registro y, como desempate, el ID); los demás pasan a Anulado y se desvinculan.
+ *
+ * `detectarInconsistencias` es el detector operativo de `--verify`: solo informa, nunca decide
+ * reparar (la reparación la hace un prompt posterior, nunca algo automático).
  */
 
 export interface AsientoEstado {
@@ -13,6 +16,8 @@ export interface AsientoEstado {
   /** createdTime del registro (ISO). */
   createdTime: string;
   estado: string | null;
+  /** Origen del asiento (Venta, Compra, Tesorería, Migración, Apertura, Cierre). Opcional para elegirVigente. */
+  origen?: string | null;
   venta: readonly string[];
   compra: readonly string[];
   tesoreria: readonly string[];
@@ -21,6 +26,9 @@ export interface AsientoEstado {
 export interface LineaEstado {
   id: string;
   asiento: readonly string[];
+  /** Pesos tal como los guarda Airtable (2 decimales). Opcional: sin importes no se chequea el balance. */
+  debe?: number | null;
+  haber?: number | null;
 }
 
 /** Más viejo primero: createdTime (como instante) y, si coincide, el ID. */
@@ -51,19 +59,41 @@ export interface Duplicado {
 }
 
 export interface Inconsistencias {
-  /** Orígenes con más de un asiento Vigente (error). */
+  // ── Errores (--verify → 1) ──
+  /** Orígenes con más de un asiento Vigente. */
   duplicados: Duplicado[];
-  /** Borradores huérfanos: Anulado, sin vincular a ningún origen y con más de 10 minutos (aviso). */
+  /** Vigentes de origen Venta, Compra o Tesorería sin el link a su registro de origen. */
+  vigentesSinOrigen: string[];
+  /** Vigentes con menos de 2 líneas. */
+  vigentesConPocasLineas: string[];
+  /** Vigentes cuyas líneas no cumplen Debe = Haber en centavos de ARS. */
+  vigentesDesbalanceados: string[];
+  // ── Avisos (--verify → 0) ──
+  /** Borradores huérfanos: Anulado, sin vincular a ningún origen y con más de 10 minutos. */
   borradores: string[];
-  /** Líneas sin asiento (aviso). */
+  /** Líneas sin asiento. */
   lineasSueltas: string[];
+  /** Líneas cuyo link apunta a un asiento que no existe. */
+  lineasColgadas: string[];
+}
+
+const ORIGEN_CON_REGISTRO: Record<string, "venta" | "compra" | "tesoreria"> = { Venta: "venta", Compra: "compra", Tesorería: "tesoreria" };
+/** Pesos con 2 decimales → centavos enteros (los valores guardados ya tienen 2 decimales). */
+const centavos = (v: number | null | undefined) => (typeof v === "number" && Number.isFinite(v) ? Math.round(v * 100) : 0);
+
+/** ¿Hay algún error (lo que hace fallar --verify)? */
+export function hayErrores(i: Inconsistencias): boolean {
+  return i.duplicados.length + i.vigentesSinOrigen.length + i.vigentesConPocasLineas.length + i.vigentesDesbalanceados.length > 0;
 }
 
 /**
- * Lo que hay que mirar en la base: duplicados (rompen el invariante) y restos de escrituras que no
- * se pudieron deshacer del todo. Solo informa; nunca decide borrar.
+ * Lo que hay que mirar en la base. Errores: duplicados, Vigentes sin origen, con menos de 2 líneas o
+ * desbalanceados. Avisos: restos de escrituras que no se pudieron deshacer del todo (borradores
+ * huérfanos, líneas sin asiento o que apuntan a un asiento inexistente). Los links se cruzan contra
+ * el conjunto de IDs de asientos existentes. Solo informa; nunca decide borrar ni reparar.
  */
 export function detectarInconsistencias(asientos: readonly AsientoEstado[], lineas: readonly LineaEstado[], ahora: number): Inconsistencias {
+  const existentes = new Set(asientos.map((a) => a.id));
   const porOrigen = new Map<string, { tabla: Duplicado["tabla"]; origen: string; asientos: AsientoEstado[] }>();
   for (const a of asientos) {
     if (a.estado !== "Vigente") continue;
@@ -80,6 +110,44 @@ export function detectarInconsistencias(asientos: readonly AsientoEstado[], line
     .filter((g) => g.asientos.length > 1)
     .map((g) => ({ tabla: g.tabla, origen: g.origen, asientos: [...g.asientos].sort(compararAntiguedad).map((a) => a.id) }))
     .sort((x, y) => (x.tabla + x.origen < y.tabla + y.origen ? -1 : 1));
+
+  // Líneas por asiento existente (y las que no apuntan a ninguno que exista).
+  const lineasDe = new Map<string, LineaEstado[]>();
+  const lineasSueltas: string[] = [];
+  const lineasColgadas: string[] = [];
+  for (const l of lineas) {
+    if (l.asiento.length === 0) {
+      lineasSueltas.push(l.id);
+      continue;
+    }
+    const vivos = l.asiento.filter((id) => existentes.has(id));
+    if (vivos.length < l.asiento.length) lineasColgadas.push(l.id);
+    for (const id of vivos) {
+      if (!lineasDe.has(id)) lineasDe.set(id, []);
+      lineasDe.get(id)!.push(l);
+    }
+  }
+
+  const vigentes = asientos.filter((a) => a.estado === "Vigente");
+  const vigentesSinOrigen = vigentes
+    .filter((a) => {
+      const campo = a.origen ? ORIGEN_CON_REGISTRO[a.origen] : undefined;
+      return campo !== undefined && a[campo].length === 0;
+    })
+    .map((a) => a.id)
+    .sort();
+  const vigentesConPocasLineas = vigentes
+    .filter((a) => (lineasDe.get(a.id) ?? []).length < 2)
+    .map((a) => a.id)
+    .sort();
+  const vigentesDesbalanceados = vigentes
+    .filter((a) => {
+      const ls = lineasDe.get(a.id) ?? [];
+      return ls.reduce((s, l) => s + centavos(l.debe), 0) !== ls.reduce((s, l) => s + centavos(l.haber), 0);
+    })
+    .map((a) => a.id)
+    .sort();
+
   const borradores = asientos
     .filter((a) => a.estado === "Anulado" && a.venta.length + a.compra.length + a.tesoreria.length === 0)
     .filter((a) => {
@@ -88,9 +156,13 @@ export function detectarInconsistencias(asientos: readonly AsientoEstado[], line
     })
     .map((a) => a.id)
     .sort();
-  const lineasSueltas = lineas
-    .filter((l) => l.asiento.length === 0)
-    .map((l) => l.id)
-    .sort();
-  return { duplicados, borradores, lineasSueltas };
+  return {
+    duplicados,
+    vigentesSinOrigen,
+    vigentesConPocasLineas,
+    vigentesDesbalanceados,
+    borradores,
+    lineasSueltas: lineasSueltas.sort(),
+    lineasColgadas: lineasColgadas.sort(),
+  };
 }

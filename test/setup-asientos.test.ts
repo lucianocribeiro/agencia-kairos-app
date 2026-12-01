@@ -146,11 +146,19 @@ describe("setup-asientos · --verify", () => {
 
   describe("datos (CC-F6-02b-FIX): duplicados = error, restos = aviso; solo GET", () => {
     const AF = TABLES.asientos.fields;
-    const asiento = (id: string, createdTime: string, estado: string, tesoreria: string[] = []) => ({ id, createdTime, fields: { [AF.estado]: estado, ...(tesoreria.length ? { [AF.tesoreria]: tesoreria } : {}) } });
+    const LF = TABLES.lineasAsiento.fields;
+    const asiento = (id: string, createdTime: string, estado: string, tesoreria: string[] = [], origen = "Tesorería") => ({
+      id,
+      createdTime,
+      fields: { [AF.estado]: estado, [AF.origen]: origen, ...(tesoreria.length ? { [AF.tesoreria]: tesoreria } : {}) },
+    });
+    const linea = (id: string, asientoId: string | null, debe: number, haber: number) => ({ id, createdTime: "2026-07-01T10:00:00.000Z", fields: { ...(asientoId ? { [LF.asiento]: [asientoId] } : {}), [LF.debe]: debe, [LF.haber]: haber } });
+    /** Dos líneas balanceadas para cada asiento. */
+    const pares = (...ids: string[]) => ids.flatMap((id) => [linea(`recL${id}a`, id, 10, 0), linea(`recL${id}b`, id, 0, 10)]);
 
     it("un origen con dos Vigentes → 1, con el origen y los IDs (el último es el que gana)", async () => {
       const asientos = [asiento("recA1", "2026-07-01T10:00:00.000Z", "Vigente", ["recT1"]), asiento("recA2", "2026-07-01T11:00:00.000Z", "Vigente", ["recT1"]), asiento("recA3", "2026-07-01T11:00:00.000Z", "Vigente", ["recT2"])];
-      const r = await run(fakeAirtable(fullBase(), fullParams(), { asientos }), true);
+      const r = await run(fakeAirtable(fullBase(), fullParams(), { asientos, lineas: pares("recA1", "recA2", "recA3") }), true);
       expect(r.code).toBe(1);
       expect(r.writes).toEqual([]);
       expect(r.err).toContain("Orígenes con más de un asiento Vigente");
@@ -160,14 +168,31 @@ describe("setup-asientos · --verify", () => {
 
     it("borradores huérfanos y líneas sueltas → avisos con los IDs, 0", async () => {
       const asientos = [asiento("recB1", "2026-07-01T11:00:00.000Z", "Anulado"), asiento("recB2", "2026-07-01T11:58:00.000Z", "Anulado"), asiento("recV1", "2026-07-01T10:00:00.000Z", "Vigente", ["recT1"])];
-      const lineas = [{ id: "recL1", createdTime: "2026-07-01T10:00:00.000Z", fields: {} }];
+      const lineas = [...pares("recV1"), linea("recL1", null, 1, 0), linea("recLcolgada", "recNOEXISTE0001", 1, 0)];
       const r = await run(fakeAirtable(fullBase(), fullParams(), { asientos, lineas }), true);
       expect(r.code).toBe(0);
       expect(r.writes).toEqual([]);
       expect(r.out).toContain("⚠ Borrador huérfano (Anulado, sin vincular, de más de 10 minutos): recB1");
       expect(r.out).not.toContain("recB2");
       expect(r.out).toContain("⚠ Línea de asiento sin asiento: recL1");
-      expect(r.out).toContain("ningún origen con más de un asiento Vigente (hay avisos arriba)");
+      expect(r.out).toContain("⚠ Línea de asiento que apunta a un asiento que no existe: recLcolgada");
+      expect(r.out).toContain("(hay avisos arriba)");
+    });
+
+    it.each([
+      ["un Vigente de Tesorería sin link a su origen (y sin líneas)", [asiento("recS1", "2026-07-01T10:00:00.000Z", "Vigente")], [], ["sin el link a su origen: recS1", "menos de 2 líneas: recS1"]],
+      ["un Vigente con una sola línea", [asiento("recP1", "2026-07-01T10:00:00.000Z", "Vigente", ["recT1"])], [linea("recL1", "recP1", 0, 0)], ["menos de 2 líneas: recP1"]],
+      ["un Vigente desbalanceado", [asiento("recD1", "2026-07-01T10:00:00.000Z", "Vigente", ["recT1"])], [linea("recL1", "recD1", 100, 0), linea("recL2", "recD1", 0, 99.99)], ["Debe ≠ Haber: recD1"]],
+    ])("%s → 1, con los IDs; solo GET", async (_n, asientos, lineas, mensajes) => {
+      const r = await run(fakeAirtable(fullBase(), fullParams(), { asientos, lineas }), true);
+      expect(r.code).toBe(1);
+      expect(r.writes).toEqual([]);
+      for (const m of mensajes) expect(r.err).toContain(m);
+    });
+
+    it("un Vigente de Migración sin link no es error (no tiene registro de origen)", async () => {
+      const r = await run(fakeAirtable(fullBase(), fullParams(), { asientos: [asiento("recM1", "2026-07-01T10:00:00.000Z", "Vigente", [], "Migración")], lineas: pares("recM1") }), true);
+      expect(r.code).toBe(0);
     });
 
     it("sin datos → 0 sin avisos; sin --verify no se revisan los datos", async () => {

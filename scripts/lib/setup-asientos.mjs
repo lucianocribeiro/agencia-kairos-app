@@ -12,15 +12,16 @@
  * - Parámetros: se crea el Concepto si falta; si existe con el Valor vacío se completa; si tiene
  *   otro Valor no se pisa (se informa).
  * - `--verify`: solo GET. Compara la base con este spec y con lib/airtable/schema.ts y, si coincide,
- *   revisa los datos (CC-F6-02b-FIX, `detectarInconsistencias` de lib/contabilidad/integridad.ts):
- *   un origen con más de un asiento Vigente → ✖ (→ 1, con el origen y los IDs); borradores
- *   huérfanos (Anulado, sin vincular, > 10 min) y líneas sin asiento → ⚠ aviso (→ 0). Solo informa:
- *   nunca borra ni corrige nada. Se corre con `node --experimental-strip-types` para importar el .ts.
+ *   revisa los datos (CC-F6-02b-FIX/FIX2, `detectarInconsistencias` de lib/contabilidad/integridad.ts):
+ *   ✖ (→ 1, con los IDs): un origen con más de un asiento Vigente; un Vigente de Venta/Compra/Tesorería
+ *   sin el link a su origen; un Vigente con menos de 2 líneas; un Vigente con Debe ≠ Haber.
+ *   ⚠ aviso (→ 0): borradores huérfanos (Anulado, sin vincular, > 10 min), líneas sin asiento y
+ *   líneas que apuntan a un asiento que no existe. Solo informa: nunca borra ni corrige nada. Se corre con `node --experimental-strip-types` para importar el .ts.
  * - Si algo se creó, imprime los IDs y → 1 («Actualizá schema.ts…»), como los demás setup.
  *
  * Nunca imprime el token. Pedidos espaciados (≤ 4 por segundo; el límite de Airtable es 5).
  */
-import { detectarInconsistencias } from "../../lib/contabilidad/integridad.ts";
+import { detectarInconsistencias, hayErrores } from "../../lib/contabilidad/integridad.ts";
 import { schemaTable } from "./schema-ids.mjs";
 
 export const UPDATE_SCHEMA_MESSAGE = "Actualizá schema.ts con estos IDs antes de usar la app.";
@@ -342,15 +343,22 @@ export async function revisarDatos(request, baseId, schemaSource, ahora) {
   const A = schemaTable("asientos", schemaSource);
   const L = schemaTable("lineasAsiento", schemaSource);
   const F = A.fields;
-  const asientos = (await readRecords(request, baseId, A.id, [F.estado, F.venta, F.compra, F.tesoreria])).map((r) => ({
+  const asientos = (await readRecords(request, baseId, A.id, [F.estado, F.origen, F.venta, F.compra, F.tesoreria])).map((r) => ({
     id: r.id,
     createdTime: r.createdTime,
     estado: typeof r.fields?.[F.estado] === "string" ? r.fields[F.estado] : null,
+    origen: typeof r.fields?.[F.origen] === "string" ? r.fields[F.origen] : null,
     venta: idsOf(r.fields?.[F.venta]),
     compra: idsOf(r.fields?.[F.compra]),
     tesoreria: idsOf(r.fields?.[F.tesoreria]),
   }));
-  const lineas = (await readRecords(request, baseId, L.id, [L.fields.asiento])).map((r) => ({ id: r.id, asiento: idsOf(r.fields?.[L.fields.asiento]) }));
+  const num = (v) => (typeof v === "number" ? v : null);
+  const lineas = (await readRecords(request, baseId, L.id, [L.fields.asiento, L.fields.debe, L.fields.haber])).map((r) => ({
+    id: r.id,
+    asiento: idsOf(r.fields?.[L.fields.asiento]),
+    debe: num(r.fields?.[L.fields.debe]),
+    haber: num(r.fields?.[L.fields.haber]),
+  }));
   return { ...detectarInconsistencias(asientos, lineas, ahora), asientos: asientos.length, lineas: lineas.length };
 }
 
@@ -475,11 +483,18 @@ export async function setupAsientos({
   }
   for (const id of datos.borradores) log(`⚠ Borrador huérfano (Anulado, sin vincular, de más de 10 minutos): ${id}`);
   for (const id of datos.lineasSueltas) log(`⚠ Línea de asiento sin asiento: ${id}`);
-  if (datos.duplicados.length > 0) {
-    error(`✖ Orígenes con más de un asiento Vigente (gana el más nuevo, el último de la lista; corregir con reconciliarOrigen):`);
-    for (const d of datos.duplicados) error(`  - ${d.tabla} ${d.origen}: ${d.asientos.join(", ")}`);
+  for (const id of datos.lineasColgadas) log(`⚠ Línea de asiento que apunta a un asiento que no existe: ${id}`);
+  if (hayErrores(datos)) {
+    if (datos.duplicados.length > 0) {
+      error(`✖ Orígenes con más de un asiento Vigente (gana el más nuevo, el último de la lista; corregir con reconciliarOrigen):`);
+      for (const d of datos.duplicados) error(`  - ${d.tabla} ${d.origen}: ${d.asientos.join(", ")}`);
+    }
+    if (datos.vigentesSinOrigen.length > 0) error(`✖ Asientos Vigentes de Venta, Compra o Tesorería sin el link a su origen: ${datos.vigentesSinOrigen.join(", ")}`);
+    if (datos.vigentesConPocasLineas.length > 0) error(`✖ Asientos Vigentes con menos de 2 líneas: ${datos.vigentesConPocasLineas.join(", ")}`);
+    if (datos.vigentesDesbalanceados.length > 0) error(`✖ Asientos Vigentes con Debe ≠ Haber: ${datos.vigentesDesbalanceados.join(", ")}`);
     return 1;
   }
-  log(`✔ Datos: ${datos.asientos} asientos y ${datos.lineas} líneas; ningún origen con más de un asiento Vigente${datos.borradores.length + datos.lineasSueltas.length > 0 ? " (hay avisos arriba)" : ""}.`);
+  const avisos = datos.borradores.length + datos.lineasSueltas.length + datos.lineasColgadas.length;
+  log(`✔ Datos: ${datos.asientos} asientos y ${datos.lineas} líneas; ningún origen con más de un asiento Vigente y todos los Vigentes con origen, 2 o más líneas y Debe = Haber${avisos > 0 ? " (hay avisos arriba)" : ""}.`);
   return 0;
 }

@@ -12,7 +12,7 @@
  */
 import { toCents } from "@/lib/ventas-compras/money";
 
-import { convertirAPesos, type MonedaLinea } from "./asientos";
+import { convertirAPesos, convertirAPesosSeguro, type MonedaLinea } from "./asientos";
 import { CUENTAS_SISTEMA } from "./cuentas-sistema";
 import { esTcValido } from "./tipo-cambio";
 
@@ -66,6 +66,7 @@ export const MONEDA_MESSAGES = {
   tc: "Falta el tipo de cambio o no es válido: tiene que ser mayor a 0 y tener hasta 4 decimales.",
   tcComprobante: "El tipo de cambio del comprobante en USD no es válido: tiene que ser mayor a 0 y tener hasta 4 decimales.",
   muyChico: "El importe es demasiado chico para aplicarlo con ese tipo de cambio.",
+  desborde: "El importe convertido a pesos es demasiado grande para registrarse.",
 } as const;
 
 
@@ -95,16 +96,22 @@ export function aplicarDinero(operacion: Operacion, comprobante: ComprobanteMone
       cajaLinea = { monedaOriginal: "ARS", importeOriginal: caja, tc: 1 };
     } else {
       aplicado = dinero.importe;
-      caja = convertirAPesos(dinero.importe, dinero.tc);
+      const c = convertirAPesosSeguro(dinero.importe, dinero.tc);
+      if (c === null) return { ok: false, error: MONEDA_MESSAGES.desborde };
+      caja = c;
       cajaLinea = { monedaOriginal: "USD", importeOriginal: dinero.importe, tc: dinero.tc };
     }
     if (aplicado <= 0 || caja <= 0) return { ok: false, error: MONEDA_MESSAGES.muyChico };
-    cancelado = convertirAPesos(aplicado, comprobante.tc);
+    const cn = convertirAPesosSeguro(aplicado, comprobante.tc);
+    if (cn === null) return { ok: false, error: MONEDA_MESSAGES.desborde };
+    cancelado = cn;
     if (cancelado <= 0) return { ok: false, error: MONEDA_MESSAGES.muyChico };
     contraLinea = { monedaOriginal: "USD", importeOriginal: aplicado, tc: comprobante.tc };
   } else if (dinero.moneda === "USD") {
     if (!esTcValido(dinero.tc)) return { ok: false, error: MONEDA_MESSAGES.tc };
-    aplicado = convertirAPesos(dinero.importe, dinero.tc);
+    const a = convertirAPesosSeguro(dinero.importe, dinero.tc);
+    if (a === null) return { ok: false, error: MONEDA_MESSAGES.desborde };
+    aplicado = a;
     if (aplicado <= 0) return { ok: false, error: MONEDA_MESSAGES.muyChico };
     caja = aplicado;
     cancelado = aplicado;

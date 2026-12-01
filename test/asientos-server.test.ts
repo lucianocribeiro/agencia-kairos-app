@@ -148,7 +148,9 @@ describe("guardarAsiento", () => {
   });
 
   it("rubro 6 con Tesorería «Otros» → Clase «No documentado»; USD guarda moneda, importe original y TC", async () => {
-    const r6 = await guardarAsiento(input(10_00, { lineas: [ars("6.4.1.01", 10_00, 0, 1, { unidadNegocio: "recUN000000000001", proyecto: "recPROY0000000001" }), ars(CUENTAS_SISTEMA.cajaB, 0, 10_00, 2)] }), ACTOR, sinEsperar);
+    const un = fake.seed(TABLES.unidadesNegocio.id, { [TABLES.unidadesNegocio.fields.nombre]: "QA UN" });
+    const proyecto = fake.seed(TABLES.proyectos.id, { [TABLES.proyectos.fields.codigo]: "QA - P" });
+    const r6 = await guardarAsiento(input(10_00, { lineas: [ars("6.4.1.01", 10_00, 0, 1, { unidadNegocio: un, proyecto }), ars(CUENTAS_SISTEMA.cajaB, 0, 10_00, 2)] }), ACTOR, sinEsperar);
     expect(r6).toMatchObject({ ok: true });
     expect(asientos()[0].fields[A.fields.clase]).toBe("No documentado");
     const usdLinea: Linea = { ...ars("1.1.1.02", 1_050_500_00, 0, 1), monedaOriginal: "USD", importeOriginal: 1_000_00, tc: 1050.5 };
@@ -220,7 +222,7 @@ describe("guardarAsiento", () => {
       ["la verificación encuentra un TC distinto en una línea", () => fake.alterarAlCrear(L.id, (f, i) => (i === 3 ? { ...f, [L.fields.tc]: 1.0001 } : f)), "noVerificado"],
       ["la verificación encuentra un importe distinto en una línea", () => fake.alterarAlCrear(L.id, (f, i) => (i === 0 ? { ...f, [L.fields.debe]: 1.01 } : f)), "noVerificado"],
       ["la verificación encuentra otro importe original", () => fake.alterarAlCrear(L.id, (f, i) => (i === 1 ? { ...f, [L.fields.importeMonedaOriginal]: 2 } : f)), "noVerificado"],
-      ["la verificación no encuentra todas las líneas", () => fake.hide(L.id, () => huboUpdate()), "noVerificado"],
+      ["la verificación no encuentra todas las líneas", () => fake.hide(L.id, (r) => r.fields[L.fields.orden] === 3), "noVerificado"],
     ];
     it.each(casos)("%s → 503, no queda nada", async (_n, inyectar, codigo) => {
       inyectar();
@@ -243,12 +245,13 @@ describe("guardarAsiento", () => {
       expect(vigentesDelOrigen()).toHaveLength(1);
     });
 
-    it("sin poder releer el asiento → 500 y se borra lo propio (el alta vuelve a cero Vigentes)", async () => {
+    it("sin poder releer el asiento activado: se intenta anular 3 veces; sin confirmarlo → 500 con los IDs (nunca OK)", async () => {
       fake.failWhen((c) => c.method === "list" && c.tableId === A.id && huboUpdate());
       expect(await guardarAsiento(input(), ACTOR, sinEsperar)).toMatchObject({ ok: false, status: 500, codigo: "incompleto" });
-      expect(asientos()).toEqual([]);
-      expect(lineas()).toEqual([]);
-      expect(errorLogs().some((c) => String(c[0]).includes("ASIENTO INCOMPLETO"))).toBe(true);
+      expect(fake.calls.filter((c) => c.method === "update" && c.tableId === A.id)).toHaveLength(1 + 3);
+      const log = errorLogs().find((c) => String(c[0]).includes("ASIENTO INCOMPLETO"));
+      expect(log![1]).toMatchObject({ asiento: asientos()[0].id, origen: tesoreriaId });
+      expect(JSON.stringify(errorLogs())).not.toContain(ACTOR.email);
     });
 
     it("alta del asiento aplicada pero respondida con error: no hay Vigente, queda un borrador huérfano que informa --verify; log sin datos personales", async () => {
@@ -369,9 +372,28 @@ describe("regenerarAsiento", () => {
       expect(vigentesDelOrigen().map((a) => a.id)).toEqual([(r as { data: { id: string } }).data.id]);
     });
 
-    it("se aplicaron los dos pero el nuevo no quedó como se mandó → se anula, se restaura el anterior → 503", async () => {
+    it("una línea nueva distinta de la enviada se detecta en el borrador: el cambio nunca se manda y el anterior sigue → 503", async () => {
       const { viejo } = await conAsiento();
       fake.alterarAlCrear(L.id, (f, i) => (i === 0 ? { ...f, [L.fields.tc]: 2 } : f));
+      expect(await regenerarAsiento(ref(), input(250_00), ACTOR, sinEsperar)).toMatchObject({ ok: false, status: 503, codigo: "noVerificado" });
+      expect(fake.calls.filter((c) => c.method === "update" && c.tableId === A.id)).toEqual([]);
+      expect(vigentesDelOrigen().map((a) => a.id)).toEqual([viejo]);
+      expect(asientos()).toHaveLength(1);
+    });
+
+    /** En el pedido de cambio, el nuevo queda además vinculado a una Venta (activado mal vinculado). */
+    const malVinculado = () =>
+      fake.failWhen((c, i) => {
+        if (swap(c, i)) {
+          const nuevo = (c as { payload: { id: string }[] }).payload[1].id;
+          fake.rows(A.id).find((r) => r.id === nuevo)!.fields[A.fields.venta] = [ventaId];
+        }
+        return false;
+      });
+
+    it("el nuevo quedó Vigente pero mal vinculado → se anula, se restaura el anterior → 503", async () => {
+      const { viejo } = await conAsiento();
+      malVinculado();
       expect(await regenerarAsiento(ref(), input(250_00), ACTOR, sinEsperar)).toMatchObject({ ok: false, status: 503, codigo: "noVerificado" });
       expect(vigentesDelOrigen().map((a) => a.id)).toEqual([viejo]);
       expect(asientos()).toHaveLength(1);
@@ -379,7 +401,7 @@ describe("regenerarAsiento", () => {
 
     it("…y la restauración del anterior falla → 500 con log; nunca dos Vigentes", async () => {
       await conAsiento();
-      fake.alterarAlCrear(L.id, (f, i) => (i === 0 ? { ...f, [L.fields.tc]: 2 } : f));
+      malVinculado();
       fake.failWhen((c, i) => c.method === "update" && c.tableId === A.id && i >= 2); // restaurar el anterior
       expect(await regenerarAsiento(ref(), input(250_00), ACTOR, sinEsperar)).toMatchObject({ ok: false, status: 500, codigo: "incompleto" });
       expect(vigentesDelOrigen().length).toBeLessThanOrEqual(1);
@@ -777,5 +799,171 @@ describe("guards de Maestros con líneas de asiento", () => {
       expect(REFERENCE_FIELDS[t] as readonly string[]).not.toContain(TABLES[t].fields.aplicaciones);
     }
     expect(MAESTRO_CONFIGS.clientes.references).toContain(TABLES.clientes.fields.lineasDeAsiento);
+  });
+});
+
+// ── CC-F6-02b-FIX2 ───────────────────────────────────────────────────────────
+
+describe("FIX2 · líneas verificadas ANTES de activar (nunca se anula un Vigente por una línea)", () => {
+  const updatesA = () => fake.calls.filter((c) => c.method === "update" && c.tableId === A.id);
+  const casos: [string, (f: Record<string, unknown>) => Record<string, unknown>][] = [
+    ["TC", (f) => ({ ...f, [L.fields.tc]: 1.5 })],
+    ["Debe", (f) => ({ ...f, [L.fields.debe]: Number(f[L.fields.debe]) + 0.01 })],
+    ["Haber", (f) => ({ ...f, [L.fields.haber]: 0.01 })],
+    ["Importe en moneda original", (f) => ({ ...f, [L.fields.importeMonedaOriginal]: 99 })],
+    ["Cuenta", (f) => ({ ...f, [L.fields.cuenta]: [cuentas["1.1.1.03"] ?? cuentas["1.1.1.02"]] })],
+    ["Orden", (f) => ({ ...f, [L.fields.orden]: 7 })],
+  ];
+  it.each(casos)("%s distinto → el borrador se descarta, la activación nunca se manda, nunca hay Vigente", async (_n, alterar) => {
+    fake.alterarAlCrear(L.id, (f, i) => (i === 0 ? alterar(f) : f));
+    const r = await guardarAsiento(input(), ACTOR, sinEsperar);
+    expect(r).toMatchObject({ ok: false, status: 503, codigo: "noVerificado" });
+    expect(updatesA()).toEqual([]);
+    expect(asientos()).toEqual([]);
+    expect(lineas()).toEqual([]);
+  });
+
+  describe("los 4 links opcionales (UN, Proyecto, Cliente, Proveedor) también se comparan", () => {
+    let links: { unidadNegocio: string; proyecto: string; cliente: string; proveedor: string };
+    let otros: typeof links;
+    const nuevos = () => ({
+      unidadNegocio: fake.seed(TABLES.unidadesNegocio.id, { [TABLES.unidadesNegocio.fields.nombre]: "QA UN" }),
+      proyecto: fake.seed(TABLES.proyectos.id, { [TABLES.proyectos.fields.codigo]: "QA - P" }),
+      cliente: fake.seed(TABLES.clientes.id, { [TABLES.clientes.fields.nombre]: "QA Cliente" }),
+      proveedor: fake.seed(TABLES.proveedores.id, { [TABLES.proveedores.fields.cuit]: "20123456786" }),
+    });
+    const conLinks = () => input(100_00, { lineas: [ars("1.1.1.01", 100_00, 0, 1, links), ars("3.1.1.01", 0, 100_00, 2)] });
+    const campo = { unidadNegocio: L.fields.unidadNegocio, proyecto: L.fields.proyecto, cliente: L.fields.cliente, proveedor: L.fields.proveedor };
+
+    beforeEach(() => {
+      links = nuevos();
+      otros = nuevos();
+    });
+
+    it("se guardan y se conservan los 4", async () => {
+      expect(await guardarAsiento(conLinks(), ACTOR, sinEsperar)).toMatchObject({ ok: true });
+      expect(lineas()[0].fields).toMatchObject({ [campo.unidadNegocio]: [links.unidadNegocio], [campo.proyecto]: [links.proyecto], [campo.cliente]: [links.cliente], [campo.proveedor]: [links.proveedor] });
+      expect(lineas()[1].fields[campo.cliente]).toBeUndefined();
+    });
+
+    for (const k of ["unidadNegocio", "proyecto", "cliente", "proveedor"] as const) {
+      it(`${k}: si se pierde → se descarta el borrador`, async () => {
+        fake.alterarAlCrear(L.id, (f, i) => {
+          if (i !== 0) return f;
+          const { [campo[k]]: _fuera, ...resto } = f;
+          void _fuera;
+          return resto;
+        });
+        expect(await guardarAsiento(conLinks(), ACTOR, sinEsperar)).toMatchObject({ ok: false, status: 503, codigo: "noVerificado" });
+        expect(updatesA()).toEqual([]);
+        expect(asientos()).toEqual([]);
+      });
+      it(`${k}: si cambia → se descarta el borrador`, async () => {
+        fake.alterarAlCrear(L.id, (f, i) => (i === 0 ? { ...f, [campo[k]]: [otros[k]] } : f));
+        expect(await guardarAsiento(conLinks(), ACTOR, sinEsperar)).toMatchObject({ ok: false, status: 503, codigo: "noVerificado" });
+        expect(asientos()).toEqual([]);
+      });
+      it(`${k}: si no se mandó y vuelve con valor → se descarta el borrador`, async () => {
+        fake.alterarAlCrear(L.id, (f, i) => (i === 1 ? { ...f, [campo[k]]: [otros[k]] } : f));
+        expect(await guardarAsiento(conLinks(), ACTOR, sinEsperar)).toMatchObject({ ok: false, status: 503 });
+        expect(asientos()).toEqual([]);
+      });
+    }
+  });
+
+  it("un Vigente innecesario cuya anulación falla 3 veces → 500 con los IDs, nunca OK", async () => {
+    // La activación queda además vinculada a una Venta: hay que anularla, y la anulación no se aplica nunca.
+    fake.failWhen((c, i) => {
+      if (c.method === "update" && c.tableId === A.id && i === 0) {
+        const id = (c.payload as { id: string }[])[0].id;
+        fake.rows(A.id).find((r) => r.id === id)!.fields[A.fields.venta] = [ventaId];
+      }
+      return c.method === "update" && c.tableId === A.id && i >= 1;
+    });
+    const r = await guardarAsiento(input(), ACTOR, sinEsperar);
+    expect(r).toMatchObject({ ok: false, status: 500, codigo: "incompleto" });
+    expect(updatesA()).toHaveLength(1 + 3);
+    const log = errorLogs().find((c) => String(c[0]).includes("ASIENTO INCOMPLETO"));
+    expect(log![1]).toMatchObject({ asiento: asientos()[0].id, origen: tesoreriaId });
+  });
+
+  it("relectura final antes del OK: si otra operación dejó un Vigente más nuevo → 409 (regenerar)", async () => {
+    await guardarAsiento(input(), ACTOR, sinEsperar);
+    const viejo = asientos()[0].id;
+    fake.calls.length = 0;
+    let ajeno = "";
+    fake.failWhen((c) => {
+      // Mientras se borra el asiento anterior, otra instancia activa un asiento más nuevo.
+      if (c.method === "delete" && c.tableId === A.id && !ajeno) ajeno = fake.seed(A.id, { [A.fields.estado]: "Vigente", [A.fields.tesoreria]: [tesoreriaId], [A.fields.fecha]: "2026-07-20" });
+      return false;
+    });
+    const r = await regenerarAsiento(ref(), input(250_00), ACTOR, sinEsperar);
+    expect(r).toMatchObject({ ok: false, status: 409, codigo: "concurrente" });
+    expect(vigentesDelOrigen().map((a) => a.id)).toEqual([ajeno]);
+    expect(asientos().map((a) => a.id)).not.toContain(viejo);
+  });
+});
+
+describe("FIX2 · descartarBorrador no pierde líneas desconocidas", () => {
+  it("si el borrador no se puede releer: se conserva el asiento (Anulado, sin vincular), se borran solo las líneas conocidas, se loguean los IDs", async () => {
+    fake.alterarAlCrear(L.id, (f, i) => (i === 0 ? { ...f, [L.fields.tc]: 3 } : f)); // falla la verificación del borrador
+    fake.failWhen((c, i) => c.method === "list" && c.tableId === A.id && i >= 1); // la relectura del descarte falla 2 veces
+    const r = await guardarAsiento(input(), ACTOR, sinEsperar);
+    expect(r).toMatchObject({ ok: false, status: 503, codigo: "noVerificado" });
+    expect(asientos()).toHaveLength(1);
+    expect(asientos()[0].fields[A.fields.estado]).toBe("Anulado");
+    expect(asientos()[0].fields[A.fields.tesoreria]).toBeUndefined();
+    expect(lineas()).toEqual([]);
+    const log = errorLogs().find((c) => String(c[0]).includes("se conserva el asiento"));
+    expect(log![1]).toMatchObject({ asiento: asientos()[0].id });
+    expect((log![1] as { lineas: string[] }).lineas).toHaveLength(2);
+    const todo = JSON.stringify(errorLogs());
+    expect(todo).not.toContain(ACTOR.email);
+    expect(todo).not.toContain("QA asiento");
+  });
+});
+
+describe("FIX2 · borrar: relectura final y borrados en cada estado", () => {
+  it("un asiento ajeno se crea y activa entre el último chequeo y el borrado → no se toca, 409", async () => {
+    await guardarAsiento(input(), ACTOR, sinEsperar);
+    const nuestro = asientos()[0].id;
+    let ajeno = "";
+    fake.failWhen((c) => {
+      if (c.method === "delete" && c.tableId === L.id && !ajeno) ajeno = fake.seed(A.id, { [A.fields.estado]: "Vigente", [A.fields.tesoreria]: [tesoreriaId], [A.fields.fecha]: "2026-07-20" });
+      return false;
+    });
+    const r = await borrarAsientoDeOrigen(ref(), sinEsperar);
+    expect(r).toMatchObject({ ok: false, status: 409, codigo: "concurrente" });
+    expect(vigentesDelOrigen().map((a) => a.id)).toEqual([ajeno]);
+    expect(asientos().map((a) => a.id)).not.toContain(nuestro);
+  });
+
+  const estados: [string, () => void][] = [
+    ["no se aplica nada (y el reintento sí)", () => fake.failWhen((c, i) => c.method === "delete" && c.tableId === L.id && i === 0)],
+    ["se aplica en parte y responde error", () => fake.failAfter((c, i) => c.method === "delete" && c.tableId === L.id && i === 0, 1)],
+    ["se aplica entero y responde error (ambiguo)", () => fake.failAfter((c, i) => c.method === "delete" && c.tableId === L.id && i === 0, "todo")],
+    ["el delete del asiento se aplica entero y responde error", () => fake.failAfter((c, i) => c.method === "delete" && c.tableId === A.id && i === 0, "todo")],
+  ];
+  it.each(estados)("borrarAsientoDeOrigen, delete que %s → se relee y queda todo borrado", async (_n, inyectar) => {
+    await guardarAsiento(input(), ACTOR, sinEsperar);
+    inyectar();
+    expect(await borrarAsientoDeOrigen(ref(), sinEsperar)).toMatchObject({ ok: true });
+    expect(asientos()).toEqual([]);
+    expect(lineas()).toEqual([]);
+  });
+
+  it.each(estados)("descartarBorrador (borrador que no se activa), delete que %s → no queda nada", async (_n, inyectar) => {
+    fake.alterarAlCrear(L.id, (f, i) => (i === 0 ? { ...f, [L.fields.tc]: 3 } : f));
+    inyectar();
+    expect(await guardarAsiento(input(), ACTOR, sinEsperar)).toMatchObject({ ok: false, status: 503 });
+    expect(asientos()).toEqual([]);
+    expect(lineas()).toEqual([]);
+  });
+
+  it("si el delete de las líneas no se aplica nunca → borrar 500 con IDs; no queda ningún Vigente", async () => {
+    await guardarAsiento(input(), ACTOR, sinEsperar);
+    fake.failAfter((c) => c.method === "delete" && c.tableId === L.id, 0);
+    expect(await borrarAsientoDeOrigen(ref(), sinEsperar)).toMatchObject({ ok: false, status: 500, codigo: "incompleto" });
+    expect(vigentesDelOrigen()).toEqual([]);
   });
 });

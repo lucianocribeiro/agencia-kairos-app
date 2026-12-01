@@ -18,7 +18,7 @@ import {
 } from "@/lib/contabilidad/asientos";
 import { CODIGOS_SISTEMA, CUENTAS_SISTEMA } from "@/lib/contabilidad/cuentas-sistema";
 import { aplicarDinero, convertirAPesos, MONEDA_MESSAGES, type Aplicacion } from "@/lib/contabilidad/moneda";
-import { BORRADOR_HUERFANO_MS, compararAntiguedad, detectarInconsistencias, elegirVigente } from "@/lib/contabilidad/integridad";
+import { BORRADOR_HUERFANO_MS, compararAntiguedad, detectarInconsistencias, elegirVigente, hayErrores } from "@/lib/contabilidad/integridad";
 import { ejercicioDe, NUMERACION_MESSAGES, numerarAsientos, parseCierreEjercicio, type AsientoParaNumerar } from "@/lib/contabilidad/numeracion";
 import { esTcValido } from "@/lib/contabilidad/tipo-cambio";
 
@@ -493,31 +493,57 @@ describe("integridad por origen: gana el más nuevo; duplicados y restos", () =>
     expect(compararAntiguedad({ id: "recA", createdTime: "2026-07-01T10:00:01.000Z" }, { id: "recB", createdTime: "2026-07-01T10:00:00.000Z" })).toBeGreaterThan(0);
   });
 
-  it("detectarInconsistencias: orígenes con más de un Vigente; borradores huérfanos de más de 10 minutos; líneas sueltas", () => {
+  it("detectarInconsistencias: errores (duplicados, sin origen, menos de 2 líneas, desbalanceado) y avisos (borradores, líneas sueltas y colgadas)", () => {
     const ahora = Date.parse("2026-07-01T12:00:00.000Z");
+    const v = (id: string, createdTime: string, origen: string, tesoreria: string[] = [], venta: string[] = []) => ({ ...a(id, createdTime, "Vigente", tesoreria, venta), origen });
     const asientos = [
-      a("rec1", "2026-07-01T10:00:00.000Z", "Vigente", ["recT1"]),
-      a("rec2", "2026-07-01T11:00:00.000Z", "Vigente", ["recT1"]),
-      a("rec3", "2026-07-01T10:00:00.000Z", "Vigente", ["recT2"]),
-      a("rec4", "2026-07-01T10:00:00.000Z", "Vigente", [], ["recV1"]),
-      a("rec5", "2026-07-01T10:30:00.000Z", "Vigente", [], ["recV1"]),
+      v("rec1", "2026-07-01T10:00:00.000Z", "Tesorería", ["recT1"]),
+      v("rec2", "2026-07-01T11:00:00.000Z", "Tesorería", ["recT1"]),
+      v("rec3", "2026-07-01T10:00:00.000Z", "Tesorería", ["recT2"]),
+      v("rec4", "2026-07-01T10:00:00.000Z", "Venta", [], ["recV1"]),
+      v("rec5", "2026-07-01T10:30:00.000Z", "Venta", [], ["recV1"]),
+      v("rec9", "2026-07-01T10:30:00.000Z", "Venta"), // Vigente de Venta sin link → error
+      v("rec10", "2026-07-01T10:30:00.000Z", "Migración"), // Migración sin link: está bien
       a("rec6", "2026-07-01T11:00:00.000Z", "Anulado"), // borrador huérfano (1 h)
       a("rec7", "2026-07-01T11:55:00.000Z", "Anulado"), // 5 minutos: todavía no
       a("rec8", "2026-07-01T09:00:00.000Z", "Anulado", ["recT3"]), // anulado pero vinculado: no es borrador
     ];
+    const par = (asiento: string, debe: number, haber: number) => [
+      { id: `recL${asiento}a`, asiento: [asiento], debe, haber: 0 },
+      { id: `recL${asiento}b`, asiento: [asiento], debe: 0, haber },
+    ];
     const lineas = [
-      { id: "recL1", asiento: ["rec1"] },
-      { id: "recL2", asiento: [] },
+      ...par("rec1", 100.5, 100.5),
+      ...par("rec2", 10, 10),
+      ...par("rec4", 1, 1),
+      ...par("rec5", 1, 1),
+      ...par("rec9", 1, 1),
+      ...par("rec10", 1234.56, 1234.56),
+      ...par("rec3", 100, 99.99), // desbalanceado
+      { id: "recLsuelta", asiento: [] },
+      { id: "recLcolgada", asiento: ["recNOEXISTE"], debe: 1, haber: 0 },
     ];
     expect(detectarInconsistencias(asientos, lineas, ahora)).toEqual({
       duplicados: [
         { tabla: "tesoreria", origen: "recT1", asientos: ["rec1", "rec2"] },
         { tabla: "ventas", origen: "recV1", asientos: ["rec4", "rec5"] },
       ],
+      vigentesSinOrigen: ["rec9"],
+      vigentesConPocasLineas: [],
+      vigentesDesbalanceados: ["rec3"],
       borradores: ["rec6"],
-      lineasSueltas: ["recL2"],
+      lineasSueltas: ["recLsuelta"],
+      lineasColgadas: ["recLcolgada"],
     });
-    expect(detectarInconsistencias([], [], ahora)).toEqual({ duplicados: [], borradores: [], lineasSueltas: [] });
+    // Menos de 2 líneas (una o ninguna) es error; el balance se mira en centavos.
+    const pocas = detectarInconsistencias([v("recX", "2026-07-01T10:00:00.000Z", "Migración"), v("recY", "2026-07-01T10:00:00.000Z", "Migración")], [{ id: "recL1", asiento: ["recX"], debe: 1, haber: 0 }], ahora);
+    expect(pocas.vigentesConPocasLineas).toEqual(["recX", "recY"]);
+    expect(pocas.vigentesDesbalanceados).toEqual(["recX"]);
+    expect(hayErrores(pocas)).toBe(true);
+    const vacio = detectarInconsistencias([], [], ahora);
+    expect(vacio).toEqual({ duplicados: [], vigentesSinOrigen: [], vigentesConPocasLineas: [], vigentesDesbalanceados: [], borradores: [], lineasSueltas: [], lineasColgadas: [] });
+    expect(hayErrores(vacio)).toBe(false);
+    expect(hayErrores({ ...vacio, borradores: ["rec1"], lineasSueltas: ["recL"], lineasColgadas: ["recL"] })).toBe(false);
     expect(BORRADOR_HUERFANO_MS).toBe(10 * 60 * 1000);
   });
 });
@@ -528,5 +554,32 @@ describe("cierre del ejercicio 02-29", () => {
     expect(NUMERACION_MESSAGES.cierre29Febrero).toMatch(/no puede ser 02-29/);
     expect(numerarAsientos([asiento("rec1", "2026-07-01")], "02-29")).toEqual({ ok: false, error: NUMERACION_MESSAGES.cierre29Febrero });
     expect(parseCierreEjercicio("02-28")).toEqual({ ok: true, data: { mes: 2, dia: 28 } });
+  });
+});
+
+describe("FIX2 · TC sin máximo arbitrario; el desborde se controla en la conversión", () => {
+  it("esTcValido: exactamente finito, > 0 y hasta 4 decimales (1e21 pasa)", () => {
+    expect(esTcValido(1e15)).toBe(true);
+    expect(esTcValido(1e21)).toBe(true);
+    expect(esTcValido(1.5e300)).toBe(true);
+    expect(esTcValido(Number.MAX_VALUE)).toBe(true);
+    expect(esTcValido(1.23456)).toBe(false);
+  });
+
+  it("regla 7: si el importe en pesos no es un entero seguro de centavos → error, en la misma posición", () => {
+    const enorme = { ...usd(C.cajaUsd, "debe", 100_00, 1), tc: 1e21, debe: 1 };
+    falla([enorme, ars(C.capital, 0, 1)], OTROS, 7, ASIENTO_MESSAGES.desborde(1), 1);
+    const infinito = { ...usd(C.cajaUsd, "debe", 100_00, 1), tc: Number.MAX_VALUE, debe: 1 };
+    falla([infinito, ars(C.capital, 0, 1)], OTROS, 7, ASIENTO_MESSAGES.desborde(1), 1);
+    // Valores comunes: sin cambios.
+    ok([usd(C.cajaUsd, "debe", 1_000_00, 1050.25), ars(C.capital, 0, 1_050_250_00)]);
+  });
+
+  it("aplicarDinero: el mismo control en los tres casos con conversión", () => {
+    expect(aplicarDinero("cobranza", { moneda: "USD", tc: 1000 }, { moneda: "USD", importe: 100_00, tc: 1e21 })).toEqual({ ok: false, error: MONEDA_MESSAGES.desborde });
+    expect(aplicarDinero("cobranza", { moneda: "USD", tc: 1e21 }, { moneda: "USD", importe: 100_00, tc: 1000 })).toEqual({ ok: false, error: MONEDA_MESSAGES.desborde });
+    expect(aplicarDinero("pago", { moneda: "ARS", tc: 1 }, { moneda: "USD", importe: 100_00, tc: Number.MAX_VALUE })).toEqual({ ok: false, error: MONEDA_MESSAGES.desborde });
+    expect(aplicarDinero("cobranza", { moneda: "USD", tc: 1e21 }, { moneda: "ARS", importe: 100_00, tc: 1000 })).toEqual({ ok: false, error: MONEDA_MESSAGES.desborde });
+    expect(aplicarDinero("cobranza", { moneda: "USD", tc: 1000 }, { moneda: "USD", importe: 1_000_00, tc: 980 }).ok).toBe(true);
   });
 });

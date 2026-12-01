@@ -38,21 +38,33 @@ import { verificarMesAbierto } from "./cierre";
  * - Nunca se restaura a ciegas: antes de volver a Vigente un asiento anterior se relee el origen, y si
  *   hay otro Vigente (que no sea el que se deshace) no se restaura → 409.
  *
- * Cómo se arma un asiento:
+ * Cómo se arma un asiento (CC-F6-02b-FIX2: todo se verifica ANTES de activar):
  * 1. se crea el asiento como «Anulado» y SIN el link al origen (un borrador: no cuenta en los libros);
  * 2. se crean las líneas en lotes de 10, a no más de 4 pedidos por segundo;
- * 3. se releen las cuentas usadas y se vuelven a correr sus reglas (3 a 6): si cambiaron → 409;
- * 4. se lo pasa a Vigente y se lo vincula (al regenerar, en el mismo pedido el anterior pasa a Anulado
+ * 3. se verifica el BORRADOR: sigue Anulado y sin vincular, y CADA línea es igual a lo que se mandó
+ *    (Cuenta, Debe, Haber, Moneda original, Importe en moneda original, TC, Orden, UN, Proyecto,
+ *    Cliente y Proveedor) y balancea. Si no → se descarta el borrador (el origen queda como estaba);
+ * 4. se releen las cuentas usadas y se vuelven a correr sus reglas (3 a 6): si cambiaron → 409;
+ * 5. se lo pasa a Vigente y se lo vincula (al regenerar, en el mismo pedido el anterior pasa a Anulado
  *    y se desvincula; cualquier combinación aplicada se resuelve releyendo);
- * 5. verificación: el asiento y CADA línea tal como se mandaron (Cuenta, Debe, Haber, Moneda original,
- *    Importe en moneda original, TC, Orden), y la convergencia del origen.
+ * 6. después de activar se relee SOLO el asiento (Vigente, vinculado solo con su origen, cantidad de
+ *    líneas) y el origen converge; una última relectura del origen confirma antes de responder OK.
  *
- * Contrato ante fallas (fail-closed): nunca queda Vigente un asiento a medio armar; se deshace lo que
- * se SABE que se creó (también las líneas que un create aplicó aunque respondió con error: se releen
- * desde el borrador); lo que no se puede deshacer se loguea solo por ID de registro y queda detectable
- * con `npm run setup:asientos -- --verify` (orígenes con más de un Vigente = error; borradores
- * huérfanos y líneas sueltas = aviso). No se promete un rollback total: un create de asiento que
- * Airtable aplicó pero respondió con error deja un borrador que no conocemos (lo informa --verify).
+ * Una línea distinta de la enviada termina siempre en «descartar el borrador», nunca en «anular un
+ * Vigente». Si después de activar hay que anular un Vigente (mal vinculado, sin poder confirmarlo), se
+ * intenta 3 veces; si no se confirma → 500 con los IDs del asiento y del origen (nunca OK) y lo
+ * detecta --verify.
+ *
+ * Riesgo residual ACEPTADO: una cuenta puede cambiar (pasar a Inactiva, cambiar Moneda o Imputable)
+ * entre la relectura del paso 4 y el pedido de activación. No se puede cerrar sin un lock compartido
+ * con las escrituras del Plan de cuentas, y desactivar una cuenta con líneas está permitido a
+ * propósito. Ver AGENTS.md («Motor contable»).
+ *
+ * Contrato ante fallas (fail-closed): se deshace lo que se SABE que se creó (también las líneas que un
+ * create aplicó aunque respondió con error: se releen desde el borrador); si el borrador no se puede
+ * releer, se conserva el asiento (borrador huérfano) y se borran solo las líneas conocidas; lo que no
+ * se puede deshacer se loguea solo por ID de registro y queda detectable con
+ * `npm run setup:asientos -- --verify`. No se promete un rollback total.
  *
  * Todo pasa antes por verificarMesAbierto (server/cierre.ts).
  */
@@ -301,11 +313,15 @@ interface LineaLeida {
   importeOriginal: number | null;
   tc: unknown;
   orden: unknown;
+  unidadNegocio: string[];
+  proyecto: string[];
+  cliente: string[];
+  proveedor: string[];
 }
 
 async function leerLineas(lineaIds: readonly string[]): Promise<LineaLeida[]> {
   const F = L.fields;
-  const records = await leerPorIds(L.id, lineaIds, [F.asiento, F.cuenta, F.debe, F.haber, F.monedaOriginal, F.importeMonedaOriginal, F.tc, F.orden]);
+  const records = await leerPorIds(L.id, lineaIds, [F.asiento, F.cuenta, F.debe, F.haber, F.monedaOriginal, F.importeMonedaOriginal, F.tc, F.orden, F.unidadNegocio, F.proyecto, F.cliente, F.proveedor]);
   const cents = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? toCents(v) : null);
   return records.map((r) => ({
     id: r.id,
@@ -317,6 +333,10 @@ async function leerLineas(lineaIds: readonly string[]): Promise<LineaLeida[]> {
     importeOriginal: cents(r.fields[F.importeMonedaOriginal]),
     tc: r.fields[F.tc],
     orden: r.fields[F.orden],
+    unidadNegocio: ids(r.fields[F.unidadNegocio]),
+    proyecto: ids(r.fields[F.proyecto]),
+    cliente: ids(r.fields[F.cliente]),
+    proveedor: ids(r.fields[F.proveedor]),
   }));
 }
 
@@ -505,28 +525,47 @@ async function crearBorrador(b: Borrador, p: Preparado, input: AsientoInput, dep
   }
 }
 
+type Descarte = "ok" | "incompleto";
+
 /**
- * Borra un borrador (que ya NO es Vigente ni está vinculado): relee sus líneas desde el asiento (así
- * se borran también las que un create aplicó aunque respondió con error) y borra todo con relectura
- * y un reintento. Lo que no se puede borrar se loguea por ID. Nunca lanza.
+ * Borra un borrador (que NO es Vigente ni está vinculado). Relee sus líneas desde el asiento (así se
+ * borran también las que un create aplicó aunque respondió con error) y borra todo con relectura y
+ * un reintento. Si el asiento NO se puede releer, no se borra el contenedor (podría tener líneas que
+ * no conocemos): se borran solo las líneas conocidas, se loguean los IDs y queda como borrador
+ * huérfano (Anulado, sin vincular) para --verify → «incompleto». Nunca lanza.
  */
-async function descartarBorrador(b: Borrador, deps: Deps, label: string): Promise<boolean> {
+async function descartarBorrador(b: Borrador, deps: Deps, label: string): Promise<Descarte> {
   if (!b.asiento) {
-    if (b.lineas.length === 0) {
-      log(`${label}: el alta del asiento falló; si Airtable igual lo creó, queda como borrador huérfano (Anulado, sin vincular: lo informa --verify)`, { asiento: null });
-    }
-    return true;
+    log(`${label}: el alta del asiento falló; si Airtable igual lo creó, queda como borrador huérfano (Anulado, sin vincular: lo informa --verify)`, { asiento: null });
+    return "incompleto";
   }
   const leido = await conReintento(() => leerAsiento(b.asiento!));
-  const lineas = [...new Set([...b.lineas, ...(leido?.lineas ?? [])])];
+  if (!leido) {
+    const r = await borrarRegistros(b.lineas, [], deps);
+    log(`${label}: no se pudo releer el borrador; se conserva el asiento (borrador huérfano para --verify) y se borran solo las líneas conocidas`, {
+      asiento: b.asiento,
+      lineas: b.lineas,
+      ...(r.ok ? {} : { quedan: r.quedan }),
+    });
+    return "incompleto";
+  }
+  const lineas = [...new Set([...b.lineas, ...leido.lineas])];
   const r = await borrarRegistros(lineas, [b.asiento], deps);
-  if (!r.ok) log(`${label}: quedaron registros del borrador sin borrar (Anulados y sin vincular)`, { ids: r.quedan });
-  return r.ok;
+  if (!r.ok) {
+    log(`${label}: quedaron registros del borrador sin borrar (Anulados y sin vincular)`, { ids: r.quedan });
+    return "incompleto";
+  }
+  return "ok";
 }
 
-/** Pasa un asiento propio a Anulado y lo desvincula (un registro), con relectura y un reintento. */
-async function anular(id: string): Promise<boolean> {
-  for (let intento = 0; intento < 2; intento++) {
+/**
+ * Pasa un asiento propio a Anulado y lo desvincula (un registro por pedido), con hasta 3 intentos
+ * espaciados (≤ 4 pedidos/s) y relectura después de cada uno. true solo si la relectura lo confirma.
+ */
+async function anular(id: string, deps: Deps): Promise<boolean> {
+  const turno = ritmo(deps);
+  for (let intento = 0; intento < 3; intento++) {
+    await turno();
     try {
       await getAirtableClient().update(A.id, [{ id, fields: { [A.fields.estado]: "Anulado", ...SIN_VINCULOS } }], { returnFields: [] });
     } catch {
@@ -573,93 +612,139 @@ async function restaurarSiSeguro(ref: OrigenRef, anteriorId: string, deshaciendo
   return "fallo";
 }
 
+/** Un link opcional de la línea: sin valor enviado tiene que volver vacío; con valor, exactamente ese. */
+const mismoLink = (leido: readonly string[], esperado: string | null | undefined) => (esperado ? leido.length === 1 && leido[0] === esperado : leido.length === 0);
+
+/** ¿La línea guardada es exactamente la que se mandó? (todos los campos escritos, también los 4 links opcionales) */
+function lineaIgual(l: LineaLeida, e: Linea, asientoId: string): boolean {
+  return (
+    mismoLink(l.asiento, asientoId) &&
+    mismoLink(l.cuenta, e.cuenta) &&
+    l.debe === e.debe &&
+    l.haber === e.haber &&
+    l.monedaOriginal === e.monedaOriginal &&
+    l.importeOriginal === e.importeOriginal &&
+    l.tc === e.tc &&
+    l.orden === e.orden &&
+    mismoLink(l.unidadNegocio, e.unidadNegocio) &&
+    mismoLink(l.proyecto, e.proyecto) &&
+    mismoLink(l.cliente, e.cliente) &&
+    mismoLink(l.proveedor, e.proveedor)
+  );
+}
+
 /**
- * Verifica el asiento propio ya Vigente: vinculado solo con su origen, con exactamente las líneas
- * creadas y cada una igual a lo que se mandó (Cuenta, Debe, Haber, Moneda original, Importe en moneda
- * original, TC, Orden), y balanceado. Devuelve el motivo o null. Si una lectura falla, lanza.
+ * Verifica el BORRADOR antes de activarlo: sigue Anulado y sin vincular, tiene exactamente las líneas
+ * creadas y cada una es igual a lo que se mandó (Cuenta, Debe, Haber, Moneda original, Importe en
+ * moneda original, TC, Orden, UN, Proyecto, Cliente y Proveedor), y balancea. Devuelve el motivo o
+ * null. Si una lectura falla, lanza.
  */
-async function verificarPropio(propio: AsientoLeido, ref: OrigenRef | null, b: Borrador, esperadas: readonly Linea[]): Promise<string | null> {
-  const vinculos = [...propio.venta, ...propio.compra, ...propio.tesoreria];
-  if (ref ? vinculos.length !== 1 || propio[LINK[ref.tabla].clave][0] !== ref.id : vinculos.length !== 0) return "vinculo";
-  if (b.lineas.length !== esperadas.length || propio.lineas.length !== b.lineas.length || propio.lineas.some((id) => !b.lineas.includes(id))) return "lineas";
+async function verificarBorrador(b: Borrador, esperadas: readonly Linea[]): Promise<string | null> {
+  const id = b.asiento!;
+  const a = await leerAsiento(id);
+  if (!a) return "asiento";
+  if (a.estado === "Vigente" || a.venta.length + a.compra.length + a.tesoreria.length > 0) return "estado";
+  if (b.lineas.length !== esperadas.length || a.lineas.length !== b.lineas.length || a.lineas.some((x) => !b.lineas.includes(x))) return "lineas";
   const leidas = await leerLineas(b.lineas);
   if (leidas.length !== esperadas.length) return "lineas";
-  const porId = new Map(b.lineas.map((id, i) => [id, esperadas[i]]));
+  const porId = new Map(b.lineas.map((x, i) => [x, esperadas[i]]));
   for (const l of leidas) {
     const e = porId.get(l.id);
     if (!e) return "lineas";
-    const igual =
-      l.asiento.length === 1 &&
-      l.asiento[0] === propio.id &&
-      l.cuenta.length === 1 &&
-      l.cuenta[0] === e.cuenta &&
-      l.debe === e.debe &&
-      l.haber === e.haber &&
-      l.monedaOriginal === e.monedaOriginal &&
-      l.importeOriginal === e.importeOriginal &&
-      l.tc === e.tc &&
-      l.orden === e.orden;
-    if (!igual) return `linea:${e.orden}`;
+    if (!lineaIgual(l, e, id)) return `linea:${e.orden}`;
   }
   if (leidas.reduce((s, l) => s + l.debe, 0) !== leidas.reduce((s, l) => s + l.haber, 0)) return "balance";
   return null;
 }
 
+/** verificarBorrador con un reintento si la lectura falla; si sigue fallando, «lectura». */
+async function comprobarBorrador(b: Borrador, esperadas: readonly Linea[]): Promise<string | null> {
+  for (let intento = 0; intento < 2; intento++) {
+    try {
+      return await verificarBorrador(b, esperadas);
+    } catch {
+      // se reintenta una vez
+    }
+  }
+  return "lectura";
+}
+
 /**
- * Después del pedido que activa el asiento (y, al regenerar, anula el anterior) se resuelve según lo
- * que de verdad quedó, sin suponer que el pedido se aplicó entero o nada:
- * - el propio no quedó Vigente (no se aplicó, o solo se aplicó lo del anterior): se restaura el
- *   anterior si hace falta y es seguro, y se borra el borrador → 503 (409 si otra operación ganó);
- * - el propio quedó Vigente pero no es lo que se mandó: se anula, se restaura el anterior si es
- *   seguro y se borra → 503 (409 si otra operación ganó);
- * - el propio quedó Vigente y bien: el origen converge (gana el más nuevo); si ganó otro más nuevo, el
- *   propio quedó anulado y se borra → 409.
+ * Todo lo que va antes de activar: crear el borrador, verificarlo línea por línea y releer las
+ * cuentas. Cualquier falla descarta el borrador y deja el origen exactamente como estaba. Si el
+ * descarte queda incompleto (restos Anulados y sin vincular), se loguea y se responde igual con el
+ * error de origen: el origen no cambió y los restos los informa --verify.
  */
-async function resolverActivacion(b: Borrador, p: Preparado, input: AsientoInput, deps: Deps, anteriorId: string | null, label: string): Promise<ResultadoAsiento<{ id: string }>> {
+async function armarYVerificar(p: Preparado, input: AsientoInput, deps: Deps, label: string): Promise<{ ok: true; b: Borrador } | FalloAsiento> {
+  const b: Borrador = { asiento: null, lineas: [] };
+  try {
+    await crearBorrador(b, p, input, deps);
+  } catch {
+    await descartarBorrador(b, deps, label);
+    return fallo(503, "revertido", ASIENTO_SERVER_MESSAGES.revertido);
+  }
+  const motivo = await comprobarBorrador(b, input.lineas);
+  if (motivo) {
+    log(`${label}: el borrador no quedó como se mandó; no se activa`, { asiento: b.asiento, motivo });
+    await descartarBorrador(b, deps, label);
+    return fallo(503, "noVerificado", ASIENTO_SERVER_MESSAGES.noVerificado);
+  }
+  const cambio = await revalidarCuentas(p, input);
+  if (cambio) {
+    await descartarBorrador(b, deps, label);
+    return cambio;
+  }
+  return { ok: true, b };
+}
+
+/**
+ * Después del pedido que activa el asiento (y, al regenerar, anula el anterior) se relee SOLO el
+ * asiento (las líneas ya se verificaron en el borrador) y se resuelve según lo que de verdad quedó, sin
+ * suponer que el pedido se aplicó entero o nada:
+ * - no se puede releer: en un alta se intenta anular lo propio (3 intentos) y descartarlo; si no se
+ *   confirma → 500. Al regenerar no se toca nada (no se restaura a ciegas) → 500;
+ * - el propio no quedó Vigente (no se aplicó, o solo se aplicó lo del anterior): se restaura el
+ *   anterior si hace falta y es seguro, y se descarta el borrador → 503 (409 si otra operación ganó);
+ * - el propio quedó Vigente pero mal vinculado o con otra cantidad de líneas: se anula (3 intentos;
+ *   si no se confirma → 500 con los IDs), se restaura el anterior si es seguro y se descarta → 503;
+ * - el propio quedó Vigente y bien: el origen converge (gana el más nuevo); si no converge → 500; si
+ *   ganó otro más nuevo, el propio quedó anulado y se descarta → 409.
+ */
+async function resolverActivacion(b: Borrador, p: Preparado, n: number, deps: Deps, anteriorId: string | null, label: string): Promise<ResultadoAsiento<{ id: string }>> {
   const id = b.asiento!;
   const ref = p.ref;
-  const propio = await conReintento(() => leerAsiento(id));
-  if (!propio) {
-    // Sin relectura no se sabe qué quedó. En un alta (sin anterior) borrar lo propio es seguro: el origen
-    // vuelve a cero Vigentes, que es de donde partió. Al regenerar no se toca nada (no se restaura a ciegas).
-    if (!anteriorId) await borrarRegistros(b.lineas, [id], deps);
-    return incompleto(label, { asiento: id, lineas: b.lineas, anterior: anteriorId });
-  }
+  const ids = { asiento: id, origen: ref?.id ?? null, anterior: anteriorId };
 
-  const deshacer = async (codigo: "revertido" | "noVerificado"): Promise<FalloAsiento> => {
+  const deshacer = async (codigo: "revertido" | "noVerificado", activado: boolean): Promise<FalloAsiento> => {
     const restauracion: Restauracion = ref && anteriorId ? await restaurarSiSeguro(ref, anteriorId, id, label) : "intacto";
-    await descartarBorrador(b, deps, label);
+    const descarte = await descartarBorrador(b, deps, label);
     const conv = await converger(ref, deps, label);
     if (restauracion === "conflicto") return fallo(409, "concurrente", ASIENTO_SERVER_MESSAGES.concurrente);
-    if (restauracion === "fallo" || (conv && !conv.ok)) return incompleto(label, { asiento: id, anterior: anteriorId });
+    if (restauracion === "fallo" || (conv && !conv.ok) || (activado && descarte === "incompleto")) return incompleto(label, ids);
     return fallo(503, codigo, ASIENTO_SERVER_MESSAGES[codigo]);
   };
 
-  if (propio.estado !== "Vigente") return deshacer("revertido");
-
-  let motivo: string | null;
-  try {
-    motivo = await verificarPropio(propio, ref, b, input.lineas);
-  } catch {
-    try {
-      const otra = await leerAsiento(id);
-      motivo = otra ? await verificarPropio(otra, ref, b, input.lineas) : "asiento";
-    } catch {
-      motivo = "lectura";
-    }
+  const propio = await conReintento(() => leerAsiento(id));
+  if (!propio) {
+    if (anteriorId || !(await anular(id, deps))) return incompleto(label, ids);
+    return deshacer("noVerificado", true);
   }
-  if (motivo) {
-    log(`${label}: verificación posterior fallida`, { asiento: id, motivo });
-    if (!(await anular(id))) return incompleto(label, { asiento: id, lineas: b.lineas, anterior: anteriorId });
-    return deshacer("noVerificado");
+  if (propio.estado !== "Vigente") return deshacer("revertido", false);
+
+  const vinculos = [...propio.venta, ...propio.compra, ...propio.tesoreria];
+  const malVinculado = ref ? vinculos.length !== 1 || propio[LINK[ref.tabla].clave][0] !== ref.id : vinculos.length !== 0;
+  if (malVinculado || propio.lineas.length !== n) {
+    log(`${label}: el asiento activado no quedó como se esperaba`, { ...ids, motivo: malVinculado ? "vinculo" : "lineas" });
+    if (!(await anular(id, deps))) return incompleto(label, ids);
+    return deshacer("noVerificado", true);
   }
 
   if (ref) {
     const conv = await converger(ref, deps, label);
-    if (!conv || !conv.ok) return incompleto(label, { asiento: id, anterior: anteriorId });
+    if (!conv || !conv.ok) return incompleto(label, ids);
     if (conv.vigente !== id) {
       // Ganó otro asiento más nuevo (otra instancia): el propio quedó Anulado y desvinculado.
-      log(`${label}: otra operación ganó en el mismo origen`, { origen: ref.id, asiento: id, vigente: conv.vigente });
+      log(`${label}: otra operación ganó en el mismo origen`, { ...ids, vigente: conv.vigente });
       await descartarBorrador(b, deps, label);
       return fallo(409, "concurrente", ASIENTO_SERVER_MESSAGES.concurrente);
     }
@@ -667,12 +752,35 @@ async function resolverActivacion(b: Borrador, p: Preparado, input: AsientoInput
   return { ok: true, data: { id } };
 }
 
+/**
+ * Última relectura del origen antes de responder OK: tiene que quedar exactamente un Vigente, el
+ * propio. Si hay más de uno converge; si el propio no ganó (otra operación lo reemplazó) → 409 y el
+ * propio (ya anulado) se descarta. Sin poder releer no se responde OK → 500.
+ */
+async function confirmarAntesDeOk(ref: OrigenRef | null, b: Borrador, deps: Deps, label: string): Promise<FalloAsiento | null> {
+  if (!ref) return null;
+  const id = b.asiento!;
+  const asientos = await conReintento(() => leerAsientosDeOrigen(ref));
+  if (asientos === null) return incompleto(label, { asiento: id, origen: ref.id, motivo: "relectura final" });
+  const vigentes = asientos.filter((a) => a.estado === "Vigente").map((a) => a.id);
+  if (vigentes.length === 1 && vigentes[0] === id) return null;
+  if (vigentes.length > 1) {
+    const conv = await converger(ref, deps, label);
+    if (!conv?.ok) return incompleto(label, { asiento: id, origen: ref.id, motivo: "relectura final" });
+    if (conv.vigente === id) return null;
+  }
+  log(`${label}: en la relectura final otra operación cambió el origen`, { asiento: id, origen: ref.id, vigentes });
+  if (!vigentes.includes(id) || vigentes.length > 1) await descartarBorrador(b, deps, label);
+  return fallo(409, "concurrente", ASIENTO_SERVER_MESSAGES.concurrente);
+}
+
 // ── Escrituras ──────────────────────────────────────────────────────────────
 
 /**
  * Guarda un asiento nuevo. Valida todo antes de escribir (400). Si el origen ya tiene un asiento
- * Vigente → 409 `yaTieneAsiento` sin escribir nada. Si una cuenta cambió en el medio → 409
- * `cuentaModificada`. Fail-closed: ante cualquier falla nunca queda Vigente un asiento a medio armar.
+ * Vigente → 409 `yaTieneAsiento` sin escribir nada. El borrador se verifica línea por línea ANTES de
+ * activarlo; si una cuenta cambió en el medio → 409 `cuentaModificada`. Fail-closed: un asiento con
+ * líneas distintas de las enviadas nunca se activa.
  */
 export async function guardarAsiento(input: AsientoInput, actor: Actor, deps: Deps = {}): Promise<ResultadoAsiento<{ id: string; lineas: number }>> {
   return porOrigen(origenDe(input.vinculos), () => guardar(input, actor, deps));
@@ -690,33 +798,28 @@ async function guardar(input: AsientoInput, actor: Actor, deps: Deps): Promise<R
     if (existentes.some((a) => a.estado === "Vigente")) return fallo(409, "yaTieneAsiento", ASIENTO_SERVER_MESSAGES.yaTieneAsiento);
   }
 
-  const b: Borrador = { asiento: null, lineas: [] };
-  try {
-    await crearBorrador(b, p, input, deps);
-  } catch {
-    await descartarBorrador(b, deps, label);
-    return fallo(503, "revertido", ASIENTO_SERVER_MESSAGES.revertido);
-  }
-  const cambio = await revalidarCuentas(p, input);
-  if (cambio) {
-    await descartarBorrador(b, deps, label);
-    return cambio;
-  }
+  const armado = await armarYVerificar(p, input, deps, label);
+  if (!armado.ok) return armado;
+  const { b } = armado;
   try {
     await getAirtableClient().update(A.id, [{ id: b.asiento!, fields: p.activar }], { returnFields: [] });
   } catch {
     // puede haberse aplicado igual: lo decide la relectura
   }
-  const r = await resolverActivacion(b, p, input, deps, null, label);
-  return r.ok ? { ok: true, data: { id: r.data.id, lineas: input.lineas.length } } : r;
+  const r = await resolverActivacion(b, p, input.lineas.length, deps, null, label);
+  if (!r.ok) return r;
+  const final = await confirmarAntesDeOk(p.ref, b, deps, label);
+  if (final) return final;
+  return { ok: true, data: { id: r.data.id, lineas: input.lineas.length } };
 }
 
 /**
- * Reemplaza el asiento Vigente de un origen por uno nuevo. El nuevo se arma completo como borrador;
- * después, en un pedido, el anterior pasa a Anulado y se desvincula y el nuevo pasa a Vigente y se
- * vincula. Ese pedido puede aplicarse entero, en parte o nada (y responder con error igual): se relee
- * y se resuelve (`resolverActivacion`). Si el origen tenía varios Vigentes, primero converge. Al final
- * se borran el anterior y sus líneas; si eso falla quedan Anulados y desvinculados (log + --verify).
+ * Reemplaza el asiento Vigente de un origen por uno nuevo. El nuevo se arma como borrador y se
+ * verifica línea por línea; después, en un pedido, el anterior pasa a Anulado y se desvincula y el
+ * nuevo pasa a Vigente y se vincula. Ese pedido puede aplicarse entero, en parte o nada (y responder
+ * con error igual): se relee y se resuelve (`resolverActivacion`). Si el origen tenía varios
+ * Vigentes, primero converge. Se borran el anterior y sus líneas (si falla, quedan Anulados y
+ * desvinculados: log + --verify) y una última relectura del origen confirma el resultado.
  */
 export async function regenerarAsiento(
   ref: OrigenRef,
@@ -749,18 +852,9 @@ async function regenerar(ref: OrigenRef, input: AsientoInput, actor: Actor, deps
   const p = await preparar(input, actor);
   if ("ok" in p) return p;
 
-  const b: Borrador = { asiento: null, lineas: [] };
-  try {
-    await crearBorrador(b, p, input, deps);
-  } catch {
-    await descartarBorrador(b, deps, label);
-    return fallo(503, "revertido", ASIENTO_SERVER_MESSAGES.revertido);
-  }
-  const cambio = await revalidarCuentas(p, input);
-  if (cambio) {
-    await descartarBorrador(b, deps, label);
-    return cambio;
-  }
+  const armado = await armarYVerificar(p, input, deps, label);
+  if (!armado.ok) return armado;
+  const { b } = armado;
   const link = LINK[ref.tabla].enAsiento;
   try {
     await getAirtableClient().update(
@@ -774,7 +868,7 @@ async function regenerar(ref: OrigenRef, input: AsientoInput, actor: Actor, deps
   } catch {
     // entero, en parte o nada: lo decide la relectura
   }
-  const r = await resolverActivacion(b, p, input, deps, anterior.id, label);
+  const r = await resolverActivacion(b, p, input.lineas.length, deps, anterior.id, label);
   if (!r.ok) return r;
 
   // El anterior perdió (está Anulado y desvinculado): se borra con sus líneas.
@@ -787,6 +881,8 @@ async function regenerar(ref: OrigenRef, input: AsientoInput, actor: Actor, deps
   } else if (!viejo) {
     log(`${label}: no se pudo releer el asiento anterior para borrarlo`, { anterior: anterior.id });
   }
+  const final = await confirmarAntesDeOk(ref, b, deps, label);
+  if (final) return final;
   return { ok: true, data: { id: r.data.id, anterior: anterior.id, limpieza: limpio ? "ok" : "pendiente" } };
 }
 
@@ -876,9 +972,12 @@ async function borrar(ref: OrigenRef, deps: Deps): Promise<ResultadoAsiento<{ id
     deps,
   );
   if (!resultado.ok) return incompleto(label, { origen: ref.id, quedan: resultado.quedan });
-  if (ajenos.length > 0) {
-    log(`${label}: otra operación dejó un asiento Vigente nuevo en el origen (no se toca)`, { origen: ref.id, ajenos: ajenos.map((a) => a.id) });
-    await converger(ref, deps, label);
+  // Relectura final: si apareció un Vigente que no es nuestro (antes o durante el borrado), no se toca → 409.
+  const final = await conReintento(() => leerAsientosDeOrigen(ref));
+  if (final === null) return incompleto(label, { origen: ref.id, motivo: "relectura final", asientos: [...nuestros] });
+  const ajenosFinal = final.filter((a) => !nuestros.has(a.id) && a.estado === "Vigente");
+  if (ajenos.length > 0 || ajenosFinal.length > 0) {
+    log(`${label}: otra operación dejó un asiento Vigente nuevo en el origen (no se toca)`, { origen: ref.id, ajenos: [...new Set([...ajenos, ...ajenosFinal].map((a) => a.id))] });
     return fallo(409, "concurrente", ASIENTO_SERVER_MESSAGES.concurrente);
   }
   return { ok: true, data: { ids: [...nuestros] } };

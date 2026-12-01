@@ -115,11 +115,14 @@ export function createFakeAirtable() {
       return rec ? { ...rec, fields: pick(rec.fields, options.fields) } : null;
     },
     async delete(tableId: string, ids: readonly string[]) {
-      calls.push({ method: "delete", tableId, payload: ids });
-      maybeFail("delete", tableId);
+      const call: FakeCall = { method: "delete", tableId, payload: ids };
+      calls.push(call);
+      const parcial = partialFor(call);
+      if (!parcial) maybeFail("delete", tableId, call);
+      const aplicar = aplicados(parcial, ids.length);
       const list = rows(tableId);
       const deleted: string[] = [];
-      for (const id of ids) {
+      for (const id of ids.filter((_, i) => aplicar.has(i))) {
         const i = list.findIndex((r) => r.id === id);
         if (i >= 0) {
           list.splice(i, 1);
@@ -127,6 +130,7 @@ export function createFakeAirtable() {
         }
       }
       syncInverses();
+      if (parcial) throw parcial.error;
       return deleted;
     },
     async create(tableId: string, records: Fields[]) {
@@ -189,8 +193,9 @@ export function createFakeAirtable() {
       rules.push({ when, error });
     },
     /**
-     * La llamada que cumpla `when` aplica parte del lote (los primeros N registros, o esos índices) o
-     * todo ("todo") y DESPUÉS lanza: simula un lote aplicado en parte o un error ambiguo.
+     * La llamada (create, update o delete) que cumpla `when` aplica parte del lote (los primeros N
+     * registros, o esos índices) o todo ("todo") y DESPUÉS lanza: simula un lote aplicado en parte o un
+     * error ambiguo.
      */
     failAfter(when: (call: FakeCall, index: number) => boolean, aplicar: number | number[] | "todo", error: Error = new Error("falla después de aplicar")) {
       partials.push({ when, aplicar, error });

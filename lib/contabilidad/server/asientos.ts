@@ -93,6 +93,10 @@ const LINK: Record<TablaOrigen, { enAsiento: string; inverso: string; clave: key
 };
 const LINKS_ASIENTO = [A.fields.venta, A.fields.compra, A.fields.tesoreria];
 const SIN_VINCULOS: Fields = { [A.fields.venta]: [], [A.fields.compra]: [], [A.fields.tesoreria]: [] };
+/** El Origen que corresponde a cada tabla de origen. */
+const ORIGEN_DE_TABLA: Record<TablaOrigen, string> = { ventas: "Venta", compras: "Compra", tesoreria: "Tesorería" };
+/** Lo que se escribe al volver un asiento a Vigente: los TRES links explícitos (solo el de `ref`). */
+const restaurarComoVigente = (ref: OrigenRef): Fields => ({ [A.fields.estado]: "Vigente", ...SIN_VINCULOS, [LINK[ref.tabla].enAsiento]: [ref.id] });
 
 export interface AsientoInput {
   /** AAAA-MM-DD */
@@ -644,15 +648,34 @@ async function anular(id: string, deps: Deps): Promise<boolean> {
 type Restauracion = "intacto" | "restaurado" | "conflicto" | "fallo";
 
 /**
+ * Precondición estricta para restaurar (CC-F6-02b-FIX5): el Origen es exactamente el de la tabla de
+ * `ref`, y los tres links están vacíos o tienen solo `ref.id` en el link de su tabla (el estado de un
+ * cambio aplicado a medias). Cualquier otro valor, en cualquiera de los tres, no es seguro.
+ */
+function restaurable(a: AsientoLeido, ref: OrigenRef): boolean {
+  if (a.origen !== ORIGEN_DE_TABLA[ref.tabla]) return false;
+  return (Object.keys(LINK) as TablaOrigen[]).every((t) => {
+    const v = a[LINK[t].clave];
+    return v.length === 0 || (t === ref.tabla && v.length === 1 && v[0] === ref.id);
+  });
+}
+
+/**
  * ¿El asiento quedaría sano si se lo vuelve a Vigente vinculado a `ref`? Relee el asiento por ID y sus
- * líneas. «ilegible» si alguna lectura no estuvo disponible (no se adivina).
+ * líneas. «ilegible» si alguna lectura no estuvo disponible (no se adivina). «noSano» si no cumple la
+ * precondición de `restaurable` (Origen y links) o sus líneas no están sanas. El candidato se arma con
+ * un juego de links limpio (solo el de `ref`): no hereda nada de lo guardado.
  */
 async function saludComoVigente(ref: OrigenRef, id: string): Promise<"sano" | "noSano" | "ilegible"> {
   const a = await conReintento(() => leerAsiento(id));
   if (!a) return "ilegible";
+  if (!restaurable(a, ref)) {
+    log("restaurar: el Origen o los links del asiento no coinciden con el origen; no se restaura", { asiento: id, origen: ref.id });
+    return "noSano";
+  }
   const lectura = await leerLineasDe(a);
   if (lectura === null) return "ilegible";
-  const comoVigente = { ...a, estado: "Vigente", [LINK[ref.tabla].clave]: [ref.id] };
+  const comoVigente = { ...a, estado: "Vigente", venta: [], compra: [], tesoreria: [], [LINK[ref.tabla].clave]: [ref.id] };
   return esVigenteSano({ asiento: comoVigente, lineas: lectura.completas ? lectura.lineas : null }, ref.id) ? "sano" : "noSano";
 }
 
@@ -662,7 +685,6 @@ async function saludComoVigente(ref: OrigenRef, id: string): Promise<"sano" | "n
  * anterior sigue Vigente no hace nada («intacto»).
  */
 async function restaurarSiSeguro(ref: OrigenRef, anteriorId: string, deshaciendo: string, label: string): Promise<Restauracion> {
-  const link = LINK[ref.tabla].enAsiento;
   const asientos = await conReintento(() => leerAsientosDeOrigen(ref));
   if (asientos === null) {
     log(`${label}: no se pudo releer el origen antes de restaurar; no se restaura`, { origen: ref.id, anterior: anteriorId });
@@ -674,7 +696,8 @@ async function restaurarSiSeguro(ref: OrigenRef, anteriorId: string, deshaciendo
     return "conflicto";
   }
   if (vigentes.some((a) => a.id === anteriorId)) return "intacto";
-  // Restaurar es una activación: el anterior tiene que estar sano como Vigente (CC-F6-02b-FIX4).
+  // Restaurar es una activación: el anterior tiene que estar sano como Vigente (CC-F6-02b-FIX4), con su
+  // Origen y sus links exactamente como corresponde (FIX5); el PATCH escribe los tres links.
   const salud = await saludComoVigente(ref, anteriorId);
   if (salud !== "sano") {
     log(`${label}: el asiento anterior no se puede restaurar (${salud === "ilegible" ? "no se pudo leer" : "no está sano"}); no se restaura`, { origen: ref.id, anterior: anteriorId });
@@ -682,7 +705,7 @@ async function restaurarSiSeguro(ref: OrigenRef, anteriorId: string, deshaciendo
   }
   for (let intento = 0; intento < 2; intento++) {
     try {
-      await getAirtableClient().update(A.id, [{ id: anteriorId, fields: { [A.fields.estado]: "Vigente", [link]: [ref.id] } }], { returnFields: [] });
+      await getAirtableClient().update(A.id, [{ id: anteriorId, fields: restaurarComoVigente(ref) }], { returnFields: [] });
     } catch {
       // lo decide la relectura
     }
@@ -1040,7 +1063,7 @@ async function borrar(ref: OrigenRef, deps: Deps): Promise<ResultadoAsiento<{ id
       try {
         await getAirtableClient().update(
           A.id,
-          lote.map((a) => ({ id: a.id, fields: { [A.fields.estado]: a.estado, [link]: [ref.id] } })),
+          lote.map((a) => ({ id: a.id, fields: a.estado === "Vigente" ? restaurarComoVigente(ref) : { [A.fields.estado]: a.estado, [link]: [ref.id] } })),
           { returnFields: [] },
         );
       } catch {

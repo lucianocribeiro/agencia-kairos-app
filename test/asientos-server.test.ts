@@ -1345,3 +1345,119 @@ describe("FIX4 · anular confirma exactamente «Anulado»", () => {
     expect(fake.calls.filter((c) => c.method === "update" && c.tableId === A.id)).toHaveLength(1 + 3);
   });
 });
+
+// ── CC-F6-02b-FIX5 ───────────────────────────────────────────────────────────
+
+describe("FIX5 · restaurar exige Origen y links exactos y escribe los tres links", () => {
+  type Payload = { id: string; fields: Record<string, unknown> }[];
+  /** Todo pedido que vuelve `id` a Vigente (sobre el log completo de escrituras). */
+  const aVigente = (id: string) => writes().filter((c) => c.method === "update" && c.tableId === A.id && (c.payload as Payload).some((r) => r.id === id && r.fields[A.fields.estado] === "Vigente"));
+  const fila = (id: string) => asientos().find((a) => a.id === id)!;
+  const conCompra = () => fake.seed(TABLES.compras.id, {});
+  /** Las alteraciones que hace «a mano» otra persona sobre el asiento anterior, antes de restaurarlo. */
+  const mutaciones: [string, (f: Record<string, unknown>) => void][] = [
+    ["Origen vacío", (f) => void delete f[A.fields.origen]],
+    ["Origen cambiado a otro válido (Venta)", (f) => void (f[A.fields.origen] = "Venta")],
+    ["un link de más a una Venta", (f) => void (f[A.fields.venta] = [ventaId])],
+    ["un link de más a una Compra", (f) => void (f[A.fields.compra] = [conCompra()])],
+  ];
+
+  describe("restaurarSiSeguro (regenerarAsiento con el cambio aplicado a medias)", () => {
+    async function conAsiento() {
+      await guardarAsiento(input(100_00), ACTOR, sinEsperar);
+      const viejo = asientos()[0].id;
+      fake.calls.length = 0;
+      return viejo;
+    }
+    const swap = (c: { method: string; tableId: string }, i: number) => c.method === "update" && c.tableId === A.id && i === 0;
+
+    it.each(mutaciones)("%s → no se restaura (ningún pedido a Vigente), 500, el origen queda como está", async (_n, mutar) => {
+      const viejo = await conAsiento();
+      // Se aplica solo la mitad del anterior (Anulado y desvinculado) y, en ese momento, alguien lo altera.
+      fake.failAfter((c, i) => {
+        if (!swap(c, i)) return false;
+        mutar(fila(viejo).fields);
+        return true;
+      }, 1);
+      const r = await regenerarAsiento(ref(), input(250_00), ACTOR, sinEsperar);
+      expect(r).toMatchObject({ ok: false, status: 500, codigo: "incompleto" });
+      expect(aVigente(viejo)).toEqual([]);
+      expect(vigentesDelOrigen()).toEqual([]);
+      expect(fila(viejo).fields[A.fields.estado]).toBe("Anulado");
+      expect(errorLogs().some((c) => String(c[0]).includes("el Origen o los links del asiento no coinciden"))).toBe(true);
+    });
+
+    it("el anterior conservó solo el link de su origen (Anulado a medias) y está sano → se restaura y el PATCH vacía los otros dos links", async () => {
+      const viejo = await conAsiento();
+      // El pedido de cambio no se aplica, pero el anterior quedó Anulado conservando el link a su origen.
+      fake.failWhen((c, i) => {
+        if (!swap(c, i)) return false;
+        fila(viejo).fields[A.fields.estado] = "Anulado";
+        return true;
+      });
+      expect(await regenerarAsiento(ref(), input(250_00), ACTOR, sinEsperar)).toMatchObject({ ok: false, status: 503 });
+      expect(vigentesDelOrigen().map((a) => a.id)).toEqual([viejo]);
+      const pedidos = aVigente(viejo);
+      expect(pedidos).toHaveLength(1);
+      expect((pedidos[0].payload as Payload).find((p) => p.id === viejo)!.fields).toEqual({
+        [A.fields.estado]: "Vigente",
+        [A.fields.venta]: [],
+        [A.fields.compra]: [],
+        [A.fields.tesoreria]: [tesoreriaId],
+      });
+    });
+
+    it("una restauración normal y sana sigue funcionando (503) y escribe los tres links", async () => {
+      const viejo = await conAsiento();
+      fake.failAfter(swap, 1);
+      expect(await regenerarAsiento(ref(), input(250_00), ACTOR, sinEsperar)).toMatchObject({ ok: false, status: 503 });
+      expect(vigentesDelOrigen().map((a) => a.id)).toEqual([viejo]);
+      const f = (aVigente(viejo)[0].payload as Payload).find((p) => p.id === viejo)!.fields;
+      expect(f).toEqual({ [A.fields.estado]: "Vigente", [A.fields.venta]: [], [A.fields.compra]: [], [A.fields.tesoreria]: [tesoreriaId] });
+    });
+  });
+
+  describe("la vuelta atrás de borrarAsientoDeOrigen", () => {
+    const detach = (c: { method: string; tableId: string }) => c.method === "update" && c.tableId === A.id;
+    /** Dos Vigentes; el primer lote aplica solo el primero (desvinculado) y el reintento falla → hay que restaurarlo. */
+    async function aMedias(mutar?: (f: Record<string, unknown>) => void) {
+      await guardarAsiento(input(), ACTOR, sinEsperar);
+      sembrarVigente("2026-07-16");
+      fake.calls.length = 0;
+      let desvinculado = "";
+      fake.failAfter((c, i) => {
+        if (!(detach(c) && i === 0)) return false;
+        desvinculado = (c as unknown as { payload: Payload }).payload[0].id;
+        if (mutar) mutar(fila(desvinculado).fields);
+        return true;
+      }, 1);
+      fake.failWhen((c, i) => detach(c) && i === 1);
+      const r = await borrarAsientoDeOrigen(ref(), sinEsperar);
+      return { r, desvinculado };
+    }
+
+    it.each(mutaciones)("%s → no se restaura (ningún pedido a Vigente), 500, el origen queda como está", async (_n, mutar) => {
+      const { r, desvinculado } = await aMedias(mutar);
+      expect(r).toMatchObject({ ok: false, status: 500, codigo: "incompleto" });
+      expect(aVigente(desvinculado)).toEqual([]);
+      expect(fila(desvinculado).fields[A.fields.estado]).toBe("Anulado");
+      expect(vigentesDelOrigen().map((a) => a.id)).not.toContain(desvinculado);
+      expect(vigentesDelOrigen()).toHaveLength(1);
+      expect(errorLogs().some((c) => String(c[0]).includes("el Origen o los links del asiento no coinciden"))).toBe(true);
+    });
+
+    it("el desvinculado (links vacíos, el estado de un cambio a medias) está sano → se restaura y el PATCH escribe los tres links (503)", async () => {
+      const { r, desvinculado } = await aMedias();
+      expect(r).toMatchObject({ ok: false, status: 503 });
+      const pedidos = aVigente(desvinculado);
+      expect(pedidos.length).toBeGreaterThanOrEqual(1);
+      expect((pedidos[0].payload as Payload).find((p) => p.id === desvinculado)!.fields).toEqual({
+        [A.fields.estado]: "Vigente",
+        [A.fields.venta]: [],
+        [A.fields.compra]: [],
+        [A.fields.tesoreria]: [tesoreriaId],
+      });
+      expect(vigentesDelOrigen()).toHaveLength(1);
+    });
+  });
+});

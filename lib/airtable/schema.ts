@@ -87,6 +87,8 @@ export const TABLES = {
       ventas: "fld4csMflNzYGAg7B",
       /** Link inverso (solo lectura): Compras.unidad de negocio. */
       compras: "fldaxfL91AtohiLrU",
+      /** Link inverso «Líneas de asiento» (Líneas de asiento.UN, CC-F6-02a). Contable: solo Admin; nunca se lee, muestra ni escribe fuera de lib/contabilidad. */
+      lineasDeAsiento: "fldEpwmqtLazTtFZd",
     },
   },
 
@@ -179,6 +181,8 @@ export const TABLES = {
       domicilioComercial: "fldocW1udVBgSf8v3",
       /** Link inverso "Comprobantes emitidos" (Comprobantes emitidos.cliente, CC-F5-10). Solo lectura; bloquea el borrado. */
       comprobantesEmitidos: "fldrPkv9FS40Vwlqt",
+      /** Link inverso «Líneas de asiento» (Líneas de asiento.Cliente, CC-F6-02a). Contable: solo Admin; nunca se lee, muestra ni escribe fuera de lib/contabilidad. */
+      lineasDeAsiento: "fldCT65PToMPRkXMl",
     },
     choices: {
       estado: ["Activo", "Inactivo"],
@@ -236,6 +240,8 @@ export const TABLES = {
       compras: "fldcyBqMayWdN3TXv",
       /** Link inverso (solo lectura): Horas.proyecto. */
       horas: "fldAuFs9t1ZXiScGp",
+      /** Link inverso «Líneas de asiento» (Líneas de asiento.Proyecto, CC-F6-02a). Contable: solo Admin; nunca se lee, muestra ni escribe fuera de lib/contabilidad. */
+      lineasDeAsiento: "fldirwfs1L3tf48yM",
     },
     choices: {
       monedaValorHora: ["ARS", "USD"],
@@ -261,6 +267,8 @@ export const TABLES = {
       compras: "fldoVdDyGjRq8kakf",
       /** Link inverso (solo lectura): Tesorería.proveedor. */
       tesoreria: "fldqI92QpqZ9FJXCx",
+      /** Link inverso «Líneas de asiento» (Líneas de asiento.Proveedor, CC-F6-02a). Contable: solo Admin; nunca se lee, muestra ni escribe fuera de lib/contabilidad. */
+      lineasDeAsiento: "fldTFazXV6dTKndNc",
     },
     choices: {
       condicionIva: [
@@ -328,6 +336,10 @@ export const TABLES = {
       observaciones: "fld0RYRhVnGh7Ss9l",
       /** Link inverso "Comprobantes emitidos" (Comprobantes emitidos.venta, CC-F5-10). Solo lectura; bloquea el borrado. */
       comprobantesEmitidos: "fldbdsNyDkkGYUCuh",
+      /** Link inverso «Asientos» (Asientos.Venta, CC-F6-02a). Contable: solo Admin; nunca se lee, muestra ni escribe fuera de lib/contabilidad. */
+      asientos: "fldjfZxntTSkj4emy",
+      /** Link inverso «Aplicaciones» (Aplicaciones.Venta, CC-F6-02a). Contable: solo Admin; nunca se lee, muestra ni escribe fuera de lib/contabilidad. */
+      aplicaciones: "fld9q0rcp0G6its7d",
     },
   },
 
@@ -382,6 +394,10 @@ export const TABLES = {
       observaciones: "fldgUTLTZwcWuLWpw",
       /** link → Proveedores; por CUIT (Nro. Doc. Emisor), lo setea la app */
       proveedor: "fldc2aAKhaT2ipH72",
+      /** Link inverso «Asientos» (Asientos.Compra, CC-F6-02a). Contable: solo Admin; nunca se lee, muestra ni escribe fuera de lib/contabilidad. */
+      asientos: "fldMRf1mzlH1WxOL2",
+      /** Link inverso «Aplicaciones» (Aplicaciones.Compra, CC-F6-02a). Contable: solo Admin; nunca se lee, muestra ni escribe fuera de lib/contabilidad. */
+      aplicaciones: "fldP0d0SCyfI7jdHb",
     },
   },
 
@@ -421,6 +437,10 @@ export const TABLES = {
       descripcion: "fldiiy3Ff9kkrpnFb",
       /** ID compartido por los 2 registros de una transferencia propia (lo escribe la app) */
       transferencia: "fldx7UFCK79B1XzIr",
+      /** Link inverso «Asientos» (Asientos.Tesorería, CC-F6-02a). Contable: solo Admin; nunca se lee, muestra ni escribe fuera de lib/contabilidad. */
+      asientos: "fldQhDpa3csMBj0ex",
+      /** Link inverso «Aplicaciones» (Aplicaciones.Movimiento de Tesorería, CC-F6-02a). Contable: solo Admin; nunca se lee, muestra ni escribe fuera de lib/contabilidad. */
+      aplicaciones: "fldhWjbS4209laMM6",
     },
     choices: {
       movimiento: ["Cobranza", "Pago"],
@@ -668,6 +688,8 @@ export const TABLES = {
       regularizadora: "fld0aRcXGiOaY5lcC",
       /** singleSelect: ver `choices.estado` */
       estado: "fldAYeghknlLQw4lh",
+      /** Link inverso «Líneas de asiento» (Líneas de asiento.Cuenta, CC-F6-02a). Contable: solo Admin; nunca se lee, muestra ni escribe fuera de lib/contabilidad. */
+      lineasDeAsiento: "fldxxZjC7k8bMJXVE",
     },
     choices: {
       tipo: ["Activo", "Pasivo", "PN", "Ingreso", "Egreso"],
@@ -683,6 +705,119 @@ export const TABLES = {
       ],
       moneda: ["ARS", "USD", "Ambas"],
       estado: ["Activa", "Inactiva"],
+    },
+  },
+  /**
+   * Asientos (CC-F6-02a, `scripts/setup-asientos.mjs`, `--verify`). Solo Admin (CONTABLE_FIELDS).
+   * El número de asiento NO se guarda: se calcula al leer, por Fecha y después por el `createdTime`
+   * del registro (la Meta API no crea campos createdTime, y la API lo devuelve en todo registro).
+   * Venta, Compra y Tesorería: a lo sumo uno de los tres por asiento (regla de la app).
+   */
+  asientos: {
+    id: "tblGesiLfVCJvcXSj",
+    name: "Asientos",
+    fields: {
+      /** primario */
+      concepto: "fldX0TP2gGnfpxeau",
+      /** date */
+      fecha: "fldH0w9VewyQRiMW1",
+      /** singleSelect: ver `choices.origen` */
+      origen: "fld5a4YS29yoozIdJ",
+      /** link → Ventas (un solo registro, regla de la app) */
+      venta: "fldZsb17WUuhnETyO",
+      /** link → Compras */
+      compra: "fldcz3eOqqgQdPQBe",
+      /** link → Tesorería */
+      tesoreria: "fldO8fFJQbTTpC0dR",
+      /** singleSelect: ver `choices.estado` */
+      estado: "fldmSPdLQy0XZfy0h",
+      /** singleSelect: ver `choices.clase` */
+      clase: "fldkbWBz7GM8EQ7KD",
+      /** email del usuario que lo creó (lo escribe el servidor) */
+      creadoPor: "fldweN68YdOXn2p5d",
+      /** Link inverso (solo lectura): Líneas de asiento.asiento. */
+      lineas: "fldYXKv3xuRaWO0zc",
+      /** Link inverso (solo lectura): Cierres mensuales.asientoAjuste. */
+      cierresMensuales: "fldR37lMO9o1l0cnz",
+    },
+    choices: {
+      origen: ["Venta", "Compra", "Tesorería", "Migración", "Apertura", "Cierre"],
+      estado: ["Vigente", "Anulado"],
+      clase: ["Normal", "No documentado"],
+    },
+  },
+
+  /** Líneas de asiento (CC-F6-02a): Debe y Haber en pesos (number, 2 decimales, como los importes de Ventas). Solo Admin. */
+  lineasAsiento: {
+    id: "tblrmgYGuKCuyS7fV",
+    name: "Líneas de asiento",
+    fields: {
+      /** primario; number entero */
+      orden: "fldxDUXm9ElAxSr3c",
+      /** link → Asientos */
+      asiento: "fld4KsTgOwA7hDzIk",
+      /** link → Plan de cuentas */
+      cuenta: "fldqxIWnvnNtXMwOr",
+      /** number, 2 decimales (ARS) */
+      debe: "fldG7eFwgATIhUnYo",
+      /** number, 2 decimales (ARS) */
+      haber: "fldNf5WWVe7re4lBB",
+      /** singleSelect: ver `choices.monedaOriginal` */
+      monedaOriginal: "fldAia4enyJlUg5uf",
+      /** number, 2 decimales */
+      importeMonedaOriginal: "fldq22BmhTaeywMKX",
+      /** number, 4 decimales (como Tipo Cambio de Ventas/Compras) */
+      tc: "fld5arEFrqtHaBDww",
+      /** link → Unidades de negocio («UN») */
+      unidadNegocio: "fldOIgizOZ4KXPwCO",
+      /** link → Proyectos */
+      proyecto: "fldfIVXlBiBExCYQ2",
+      /** link → Clientes */
+      cliente: "fldndaTp42QWGW6Dm",
+      /** link → Proveedores */
+      proveedor: "fldZhRrcU0Z9BtXAy",
+    },
+    choices: {
+      monedaOriginal: ["ARS", "USD"],
+    },
+  },
+
+  /** Aplicaciones (CC-F6-02a): un movimiento de Tesorería aplicado a una Venta o Compra. Solo Admin. */
+  aplicaciones: {
+    id: "tblgOcd3WtBn3XY8Z",
+    name: "Aplicaciones",
+    fields: {
+      /** primario; number, 2 decimales */
+      importeAplicado: "fldfx3oRoKqcRL6xr",
+      /** link → Tesorería */
+      movimientoTesoreria: "fldnglfhAYi4lTSqF",
+      /** link → Ventas */
+      venta: "fldVwMbow8QeYmWcM",
+      /** link → Compras */
+      compra: "fldZJUD9MwG4siiiI",
+    },
+  },
+
+  /** Cierres mensuales (CC-F6-02a). Solo Admin. */
+  cierresMensuales: {
+    id: "tblcKjoRVrqerO5dP",
+    name: "Cierres mensuales",
+    fields: {
+      /** primario; "AAAA-MM" (la convención de mes de la app) */
+      mes: "fldj0fqnjPwffYh54",
+      /** number, 4 decimales */
+      tcCierre: "fldDzYGODfNM7rhW2",
+      /** link → Asientos */
+      asientoAjuste: "fldQQrpK86F6bGyx6",
+      /** singleSelect: ver `choices.estado` */
+      estado: "fldajqYGioNViOo8s",
+      /** email del usuario que cerró (lo escribe el servidor) */
+      cerradoPor: "fldMTEgKdKBhwlp1E",
+      /** date */
+      fechaCierre: "fldaLxu1ykW0sPcUf",
+    },
+    choices: {
+      estado: ["Cerrado", "Reabierto"],
     },
   },
 } as const;
@@ -756,9 +891,14 @@ export const REFERENCE_FIELDS = {
   sincronizacionesArca: [],
   // Una factura corregida por una Nota de Crédito no se borra (la app no borra facturas autorizadas).
   comprobantesEmitidos: [TABLES.comprobantesEmitidos.fields.corregidoPor],
-  // Nadie apunta al Plan de cuentas todavía. F6-02: el inverso de las líneas de asiento bloquea el
-  // borrado (ver `cuentaConLineasDeAsiento` en lib/contabilidad/server/plan-de-cuentas.ts).
+  // El inverso «Líneas de asiento» existe desde CC-F6-02a (CONTABLE_INVERSE_FIELDS) pero todavía no
+  // bloquea el borrado: CC-F6-02b (ver `cuentaConLineasDeAsiento` en lib/contabilidad/server/plan-de-cuentas.ts).
   planDeCuentas: [],
+  // Tablas contables (CC-F6-02a): sin referencias todavía. Las reglas de borrado de Fase 6 van en CC-F6-02b.
+  asientos: [],
+  lineasAsiento: [],
+  aplicaciones: [],
+  cierresMensuales: [],
 } as const satisfies Record<TableKey, readonly FieldId[]>;
 
 /**
@@ -767,8 +907,38 @@ export const REFERENCE_FIELDS = {
  */
 export const INVERSE_ONLY_FIELDS = [TABLES.clientes.fields.leads] as const satisfies readonly FieldId[];
 
+/**
+ * Links inversos que crearon las tablas contables (CC-F6-02a): 11 en tablas existentes (Plan de
+ * cuentas, Ventas, Compras, Tesorería, Unidades de negocio, Proyectos, Clientes, Proveedores) y 2
+ * dentro de Asientos. Airtable los crea solo; no se borran ni se renombran. Son contables (solo
+ * Admin), de solo lectura, y ninguna pantalla, ABM, lista, exportación ni reporte existente los lee
+ * ni los muestra (test/tablas-contables.test.ts). No bloquean borrados (todavía; ver CC-F6-02b).
+ */
+export const CONTABLE_INVERSE_FIELDS = [
+  TABLES.planDeCuentas.fields.lineasDeAsiento,
+  TABLES.ventas.fields.asientos,
+  TABLES.ventas.fields.aplicaciones,
+  TABLES.compras.fields.asientos,
+  TABLES.compras.fields.aplicaciones,
+  TABLES.tesoreria.fields.asientos,
+  TABLES.tesoreria.fields.aplicaciones,
+  TABLES.unidadesNegocio.fields.lineasDeAsiento,
+  TABLES.proyectos.fields.lineasDeAsiento,
+  TABLES.clientes.fields.lineasDeAsiento,
+  TABLES.proveedores.fields.lineasDeAsiento,
+  TABLES.asientos.fields.lineas,
+  TABLES.asientos.fields.cierresMensuales,
+] as const satisfies readonly FieldId[];
+
+/** Tablas contables de Fase 6: todos sus campos son solo Admin (CONTABLE_FIELDS). */
+export const CONTABLE_TABLES = ["planDeCuentas", "asientos", "lineasAsiento", "aplicaciones", "cierresMensuales"] as const satisfies readonly TableKey[];
+
 /** Links inversos que se leen pero nunca se escriben desde la app. */
-export const READ_ONLY_FIELDS: ReadonlySet<string> = new Set<FieldId>([...Object.values(REFERENCE_FIELDS).flat(), ...INVERSE_ONLY_FIELDS]);
+export const READ_ONLY_FIELDS: ReadonlySet<string> = new Set<FieldId>([
+  ...Object.values(REFERENCE_FIELDS).flat(),
+  ...INVERSE_ONLY_FIELDS,
+  ...CONTABLE_INVERSE_FIELDS,
+]);
 
 /** Campos que nunca se devuelven a nadie (ni Admin ni Empleado). */
 export const SECRET_FIELDS: ReadonlySet<string> = new Set<FieldId>([F.usuarios.passwordHash]);
@@ -792,15 +962,19 @@ export const RESTRICTED_FIELDS: ReadonlySet<string> = new Set<FieldId>([
   F.usuarios.comprobantesEmitidos,
   F.horas.comprobantesEmitidos,
   ...(Object.values(TABLES.comprobantesEmitidos.fields) as FieldId[]),
-  /** Plan de cuentas (CC-F6-01): contable, solo Admin (además de CONTABLE_FIELDS). */
-  ...(Object.values(TABLES.planDeCuentas.fields) as FieldId[]),
+  /** Tablas contables (CC-F6-01, CC-F6-02a) y sus inversos: solo Admin (además de CONTABLE_FIELDS). */
+  ...CONTABLE_TABLES.flatMap((t) => Object.values(TABLES[t].fields) as FieldId[]),
+  ...CONTABLE_INVERSE_FIELDS,
 ]);
 
 /**
  * Campos de tablas contables (Fase 6): solo los lee un Admin. Empleado y Cliente no leen
  * ninguna tabla contable (`canReadField`, lib/airtable/access.ts). Cada tabla contable nueva va acá.
  */
-export const CONTABLE_FIELDS: ReadonlySet<string> = new Set<FieldId>([...(Object.values(TABLES.planDeCuentas.fields) as FieldId[])]);
+export const CONTABLE_FIELDS: ReadonlySet<string> = new Set<FieldId>([
+  ...CONTABLE_TABLES.flatMap((t) => Object.values(TABLES[t].fields) as FieldId[]),
+  ...CONTABLE_INVERSE_FIELDS,
+]);
 
 /** fieldId → tableId, para validar que un campo pertenece a la tabla que se escribe. */
 export const FIELD_TABLE: ReadonlyMap<string, TableId> = new Map(

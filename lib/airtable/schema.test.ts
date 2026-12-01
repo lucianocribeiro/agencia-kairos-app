@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { canReadField, readableFields, redactFields } from "./access";
-import { COMPUTED_FIELDS, CONTABLE_FIELDS, FIELD_TABLE, INVERSE_ONLY_FIELDS, READ_ONLY_FIELDS, REFERENCE_FIELDS, RESTRICTED_FIELDS, TABLES } from "./schema";
+import { COMPUTED_FIELDS, CONTABLE_FIELDS, CONTABLE_INVERSE_FIELDS, FIELD_TABLE, INVERSE_ONLY_FIELDS, READ_ONLY_FIELDS, REFERENCE_FIELDS, RESTRICTED_FIELDS, TABLES } from "./schema";
 
 const H = TABLES.horas.fields;
 const U = TABLES.usuarios.fields;
@@ -23,8 +23,12 @@ describe("schema", () => {
     expect(FIELD_TABLE.size).toBe(fieldIds.length);
   });
 
-  it("incluye las 20 tablas (Leads desde CC-F4-06, Sincronizaciones ARCA desde CC-F5-03, Comprobantes emitidos desde CC-F5-10, Plan de cuentas desde CC-F6-01)", () => {
-    expect(Object.keys(TABLES)).toHaveLength(20);
+  it("incluye las 24 tablas (Leads desde CC-F4-06, Sincronizaciones ARCA desde CC-F5-03, Comprobantes emitidos desde CC-F5-10, Plan de cuentas desde CC-F6-01, las 4 contables desde CC-F6-02a)", () => {
+    expect(Object.keys(TABLES)).toHaveLength(24);
+    expect(TABLES.asientos.id).toBe("tblGesiLfVCJvcXSj");
+    expect(TABLES.lineasAsiento.id).toBe("tblrmgYGuKCuyS7fV");
+    expect(TABLES.aplicaciones.id).toBe("tblgOcd3WtBn3XY8Z");
+    expect(TABLES.cierresMensuales.id).toBe("tblcKjoRVrqerO5dP");
     expect(TABLES.planDeCuentas.id).toBe("tblUULwrSfkwV1IT6");
     expect(TABLES.comprobantesEmitidos.id).toBe("tbllqb380hkGEuJTc");
     expect(TABLES.leads.id).toBe("tblZfsKxIckVSNRlV");
@@ -39,7 +43,7 @@ describe("schema", () => {
     for (const id of [U.horasReverse, U.horas2Reverse, P.usuarios, TABLES.clientes.fields.proyectos, TABLES.categorias.fields.proveedores]) {
       expect(READ_ONLY_FIELDS.has(id)).toBe(true);
     }
-    expect(READ_ONLY_FIELDS.size).toBe(Object.values(REFERENCE_FIELDS).flat().length + INVERSE_ONLY_FIELDS.length);
+    expect(READ_ONLY_FIELDS.size).toBe(Object.values(REFERENCE_FIELDS).flat().length + INVERSE_ONLY_FIELDS.length + CONTABLE_INVERSE_FIELDS.length);
     // los links que sí se escriben no son de solo lectura
     for (const id of [P.cliente, TABLES.usuarios.fields.proyectosAsignados, TABLES.proveedores.fields.categoriaPorDefecto]) {
       expect(READ_ONLY_FIELDS.has(id)).toBe(false);
@@ -63,14 +67,18 @@ describe("schema", () => {
   it("campos restringidos", () => {
     const sync = Object.values(TABLES.sincronizacionesArca.fields);
     const emitidos = Object.values(TABLES.comprobantesEmitidos.fields);
-    const plan = Object.values(TABLES.planDeCuentas.fields);
-    expect([...RESTRICTED_FIELDS].sort()).toEqual([U.passwordHash, P.valorHora, P.monedaValorHora, P.cliente, H.estadoFacturacion, U.sincronizacionesArca, ...sync, U.comprobantesEmitidos, H.comprobantesEmitidos, ...emitidos, ...plan].sort());
+    const contables = [...CONTABLE_FIELDS];
+    expect([...RESTRICTED_FIELDS].sort()).toEqual([U.passwordHash, P.valorHora, P.monedaValorHora, P.cliente, H.estadoFacturacion, U.sincronizacionesArca, ...sync, U.comprobantesEmitidos, H.comprobantesEmitidos, ...emitidos, ...contables].sort());
   });
 
-  it("CC-F6-01: tablas contables = todos los campos del Plan de cuentas; nadie lo referencia todavía (F6-02)", () => {
-    expect([...CONTABLE_FIELDS].sort()).toEqual(Object.values(TABLES.planDeCuentas.fields).sort());
-    expect(REFERENCE_FIELDS.planDeCuentas).toEqual([]);
-    for (const id of CONTABLE_FIELDS) expect(FIELD_TABLE.get(id)).toBe(TABLES.planDeCuentas.id);
+  it("CC-F6-01 / CC-F6-02a: contables = todos los campos de las 5 tablas contables + los inversos que crearon; nadie las referencia todavía", () => {
+    const tablas = [TABLES.planDeCuentas, TABLES.asientos, TABLES.lineasAsiento, TABLES.aplicaciones, TABLES.cierresMensuales];
+    expect([...CONTABLE_FIELDS].sort()).toEqual([...new Set([...tablas.flatMap((t) => Object.values(t.fields)), ...CONTABLE_INVERSE_FIELDS])].sort());
+    for (const key of ["planDeCuentas", "asientos", "lineasAsiento", "aplicaciones", "cierresMensuales"] as const) expect(REFERENCE_FIELDS[key]).toEqual([]);
+    const contableIds = new Set<string>(tablas.map((t) => t.id));
+    for (const id of CONTABLE_FIELDS) {
+      if (!(CONTABLE_INVERSE_FIELDS as readonly string[]).includes(id)) expect(contableIds.has(FIELD_TABLE.get(id)!)).toBe(true);
+    }
   });
 
   it("CC-F5-10: los inversos de Comprobantes emitidos bloquean borrados (Clientes, Ventas, Horas, Usuarios) y son de solo lectura", () => {

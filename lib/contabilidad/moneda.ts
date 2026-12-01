@@ -92,6 +92,8 @@ export function aplicarDinero(operacion: Operacion, comprobante: ComprobanteMone
     if (!esTcValido(dinero.tc)) return { ok: false, error: MONEDA_MESSAGES.tc };
     if (dinero.moneda === "ARS") {
       aplicado = toCents(dinero.importe / 100 / dinero.tc);
+      // La división puede dar un aplicado enorme (TC chico): se rechaza antes de usarlo en una línea.
+      if (!Number.isSafeInteger(aplicado)) return { ok: false, error: MONEDA_MESSAGES.desborde };
       caja = dinero.importe;
       cajaLinea = { monedaOriginal: "ARS", importeOriginal: caja, tc: 1 };
     } else {

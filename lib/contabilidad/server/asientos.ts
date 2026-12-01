@@ -18,7 +18,7 @@ import {
   type ReglaAsiento,
   type VinculosAsiento,
 } from "../asientos";
-import { elegirVigente } from "../integridad";
+import { elegirVigenteSano, type Candidato, type LineaEstado } from "../integridad";
 import { esFechaIso, numerarAsientos, PARAM_CIERRE_EJERCICIO } from "../numeracion";
 import { verificarMesAbierto } from "./cierre";
 
@@ -34,7 +34,7 @@ import { verificarMesAbierto } from "./cierre";
  *   intercalarse.
  * - Después de cada escritura que cambia qué asiento es Vigente se RELEE el origen y se actúa según lo
  *   que de verdad quedó (no según lo que se mandó). Si hay más de un Vigente se converge con «gana el
- *   más nuevo» (`reconciliarOrigen`, regla pura `elegirVigente`).
+ *   más nuevo SANO» (`reconciliarOrigen`, regla pura `elegirVigenteSano`; si ninguno es sano no se anula nada).
  * - Nunca se restaura a ciegas: antes de volver a Vigente un asiento anterior se relee el origen, y si
  *   hay otro Vigente (que no sea el que se deshace) no se restaura → 409.
  *
@@ -369,10 +369,39 @@ export async function leerAsientosNumerados(): Promise<{ ok: true; data: Asiento
 
 export type Reconciliacion = { ok: true; vigente: string | null; anulados: string[] } | { ok: false; anulados: string[] };
 
+/** Los Vigentes de un origen con sus líneas, para elegir el sano más nuevo. Líneas ilegibles → null. */
+async function candidatosDe(asientos: readonly AsientoLeido[], turno: () => Promise<void>): Promise<Candidato[]> {
+  const out: Candidato[] = [];
+  for (const a of asientos.filter((x) => x.estado === "Vigente")) {
+    await turno();
+    let lineas: LineaEstado[] | null;
+    try {
+      const leidas = a.lineas.length > 0 ? await leerPorIds(L.id, a.lineas, [L.fields.asiento, L.fields.debe, L.fields.haber]) : [];
+      // Una línea del inverso que no se pudo leer → no se adivina: el candidato no es sano.
+      lineas =
+        leidas.length === new Set(a.lineas).size
+          ? leidas.map((r) => ({
+              id: r.id,
+              asiento: ids(r.fields[L.fields.asiento]),
+              debe: typeof r.fields[L.fields.debe] === "number" ? (r.fields[L.fields.debe] as number) : null,
+              haber: typeof r.fields[L.fields.haber] === "number" ? (r.fields[L.fields.haber] as number) : null,
+            }))
+          : null;
+    } catch {
+      lineas = null;
+    }
+    out.push({ asiento: a, lineas });
+  }
+  return out;
+}
+
 /**
- * Converge un origen al invariante: si tiene más de un asiento Vigente, gana el más nuevo
- * (`elegirVigente`: createdTime y después ID) y los demás pasan a Anulado y se desvinculan (lotes de
- * 10, ≤ 4 pedidos/s). Después relee y exige exactamente un Vigente (o ninguno). Nunca lanza.
+ * Converge un origen al invariante con «gana el más nuevo SANO» (CC-F6-02b-FIX3): si tiene más de un
+ * asiento Vigente, se leen las líneas de cada uno (pausado y en tandas) y se elige con
+ * `elegirVigenteSano`: el sano más nuevo queda y todos los demás Vigentes pasan a Anulado y se
+ * desvinculan (lotes de 10, ≤ 4 pedidos/s). Si NINGUNO es sano no se anula nada: ok: false, se
+ * loguean los IDs y queda para --verify y la reparación manual. Relee hasta que queda uno. Con un
+ * solo Vigente (o ninguno) no hay nada que converger. Nunca lanza.
  */
 export async function reconciliarOrigen(ref: OrigenRef, deps: Deps = {}): Promise<Reconciliacion> {
   const link = LINK[ref.tabla].enAsiento;
@@ -384,13 +413,24 @@ export async function reconciliarOrigen(ref: OrigenRef, deps: Deps = {}): Promis
       log("reconciliarOrigen: no se pudo leer el origen", { origen: ref.id });
       return { ok: false, anulados };
     }
-    const { ganador, perdedores } = elegirVigente(asientos);
-    if (perdedores.length === 0) return { ok: true, vigente: ganador, anulados };
+    const vigentes = asientos.filter((a) => a.estado === "Vigente");
+    if (vigentes.length <= 1) return { ok: true, vigente: vigentes[0]?.id ?? null, anulados };
     if (intento === 2) {
-      log("reconciliarOrigen: siguen quedando varios Vigentes", { origen: ref.id, ganador, perdedores });
+      log("reconciliarOrigen: siguen quedando varios Vigentes", { origen: ref.id, vigentes: vigentes.map((a) => a.id) });
       return { ok: false, anulados };
     }
-    log("reconciliarOrigen: más de un Vigente, gana el más nuevo", { origen: ref.id, ganador, perdedores });
+    let candidatos: Candidato[];
+    try {
+      candidatos = await candidatosDe(asientos, turno);
+    } catch {
+      candidatos = vigentes.map((a) => ({ asiento: a, lineas: null }));
+    }
+    const { ganador, perdedores, noSanos, sinSanos } = elegirVigenteSano(candidatos, ref.id);
+    if (sinSanos || !ganador) {
+      log("reconciliarOrigen: ningún Vigente sano; no se anula nada (queda para --verify y reparación manual)", { origen: ref.id, vigentes: vigentes.map((a) => a.id) });
+      return { ok: false, anulados };
+    }
+    log("reconciliarOrigen: más de un Vigente, gana el más nuevo sano", { origen: ref.id, ganador, perdedores, noSanos });
     for (const lote of chunk(perdedores, LOTE)) {
       await turno();
       try {
@@ -528,7 +568,9 @@ async function crearBorrador(b: Borrador, p: Preparado, input: AsientoInput, dep
 type Descarte = "ok" | "incompleto";
 
 /**
- * Borra un borrador (que NO es Vigente ni está vinculado). Relee sus líneas desde el asiento (así se
+ * Borra un borrador. Solo borra algo que, releído, está exactamente Anulado y sin vincular: si está
+ * Vigente, con otro Estado o vacío, o tiene algún link de origen, no borra nada (ni líneas ni el
+ * asiento) → «incompleto» con los IDs. Relee sus líneas desde el asiento (así se
  * borran también las que un create aplicó aunque respondió con error) y borra todo con relectura y
  * un reintento. Si el asiento NO se puede releer, no se borra el contenedor (podría tener líneas que
  * no conocemos): se borran solo las líneas conocidas, se loguean los IDs y queda como borrador
@@ -547,6 +589,11 @@ async function descartarBorrador(b: Borrador, deps: Deps, label: string): Promis
       lineas: b.lineas,
       ...(r.ok ? {} : { quedan: r.quedan }),
     });
+    return "incompleto";
+  }
+  if (leido.estado !== "Anulado" || leido.venta.length + leido.compra.length + leido.tesoreria.length > 0) {
+    // Fail-closed (CC-F6-02b-FIX3): solo se borra algo exactamente Anulado y sin vincular. No se toca nada.
+    log(`${label}: el borrador no está Anulado y sin vincular; no se borra nada`, { asiento: b.asiento, estado: leido.estado, lineas: b.lineas });
     return "incompleto";
   }
   const lineas = [...new Set([...b.lineas, ...leido.lineas])];
@@ -643,7 +690,8 @@ async function verificarBorrador(b: Borrador, esperadas: readonly Linea[]): Prom
   const id = b.asiento!;
   const a = await leerAsiento(id);
   if (!a) return "asiento";
-  if (a.estado === "Vigente" || a.venta.length + a.compra.length + a.tesoreria.length > 0) return "estado";
+  // Exactamente «Anulado» (no vacío ni otro valor) y sin ningún link de origen (CC-F6-02b-FIX3).
+  if (a.estado !== "Anulado" || a.venta.length + a.compra.length + a.tesoreria.length > 0) return "estado";
   if (b.lineas.length !== esperadas.length || a.lineas.length !== b.lineas.length || a.lineas.some((x) => !b.lineas.includes(x))) return "lineas";
   const leidas = await leerLineas(b.lineas);
   if (leidas.length !== esperadas.length) return "lineas";
@@ -707,7 +755,7 @@ async function armarYVerificar(p: Preparado, input: AsientoInput, deps: Deps, la
  *   anterior si hace falta y es seguro, y se descarta el borrador → 503 (409 si otra operación ganó);
  * - el propio quedó Vigente pero mal vinculado o con otra cantidad de líneas: se anula (3 intentos;
  *   si no se confirma → 500 con los IDs), se restaura el anterior si es seguro y se descarta → 503;
- * - el propio quedó Vigente y bien: el origen converge (gana el más nuevo); si no converge → 500; si
+ * - el propio quedó Vigente y bien: el origen converge (gana el más nuevo sano); si no converge → 500; si
  *   ganó otro más nuevo, el propio quedó anulado y se descarta → 409.
  */
 async function resolverActivacion(b: Borrador, p: Preparado, n: number, deps: Deps, anteriorId: string | null, label: string): Promise<ResultadoAsiento<{ id: string }>> {
@@ -743,9 +791,10 @@ async function resolverActivacion(b: Borrador, p: Preparado, n: number, deps: De
     const conv = await converger(ref, deps, label);
     if (!conv || !conv.ok) return incompleto(label, ids);
     if (conv.vigente !== id) {
-      // Ganó otro asiento más nuevo (otra instancia): el propio quedó Anulado y desvinculado.
+      // Ganó otro asiento (otra instancia). El propio se anula con confirmación y se CONSERVA (Anulado,
+      // sin vincular) para revisión: no se borra un registro que alguien más pudo tocar.
       log(`${label}: otra operación ganó en el mismo origen`, { ...ids, vigente: conv.vigente });
-      await descartarBorrador(b, deps, label);
+      if (!(await anular(id, deps))) return incompleto(label, ids);
       return fallo(409, "concurrente", ASIENTO_SERVER_MESSAGES.concurrente);
     }
   }
@@ -754,8 +803,9 @@ async function resolverActivacion(b: Borrador, p: Preparado, n: number, deps: De
 
 /**
  * Última relectura del origen antes de responder OK: tiene que quedar exactamente un Vigente, el
- * propio. Si hay más de uno converge; si el propio no ganó (otra operación lo reemplazó) → 409 y el
- * propio (ya anulado) se descarta. Sin poder releer no se responde OK → 500.
+ * propio. Si hay más de uno converge; si el propio no ganó o ya no aparece en el origen → se anula con
+ * confirmación y se conserva (Anulado, sin vincular) → 409; si no se confirma la anulación → 500 y no
+ * se borra nada. Sin poder releer no se responde OK → 500.
  */
 async function confirmarAntesDeOk(ref: OrigenRef | null, b: Borrador, deps: Deps, label: string): Promise<FalloAsiento | null> {
   if (!ref) return null;
@@ -770,7 +820,9 @@ async function confirmarAntesDeOk(ref: OrigenRef | null, b: Borrador, deps: Deps
     if (conv.vigente === id) return null;
   }
   log(`${label}: en la relectura final otra operación cambió el origen`, { asiento: id, origen: ref.id, vigentes });
-  if (!vigentes.includes(id) || vigentes.length > 1) await descartarBorrador(b, deps, label);
+  // El propio puede seguir Vigente aunque su link haya cambiado (p. ej. editado a mano en Airtable): se
+  // anula con confirmación (3 intentos) y se CONSERVA para revisión; nunca se borra. Sin confirmar → 500.
+  if (!(await anular(id, deps))) return incompleto(label, { asiento: id, origen: ref.id, motivo: "relectura final" });
   return fallo(409, "concurrente", ASIENTO_SERVER_MESSAGES.concurrente);
 }
 
@@ -957,7 +1009,7 @@ async function borrar(ref: OrigenRef, deps: Deps): Promise<ResultadoAsiento<{ id
         // lo decide la relectura
       }
     }
-    // Restaurar puede dejar varios Vigentes (si había duplicados): converge (gana el más nuevo). Vuelve
+    // Restaurar puede dejar varios Vigentes (si había duplicados): converge (gana el más nuevo sano). Vuelve
     // atrás bien si el origen quedó con exactamente un Vigente (o ninguno, si no tenía).
     const conv = await converger(ref, deps, label);
     const habiaVigente = existentes.some((a) => a.estado === "Vigente");

@@ -190,6 +190,23 @@ describe("setup-asientos · --verify", () => {
       for (const m of mensajes) expect(r.err).toContain(m);
     });
 
+    it.each([
+      ["una línea con un importe vacío", [asiento("recI1", "2026-07-01T10:00:00.000Z", "Vigente", [], "Migración")], [linea("recL1", "recI1", 10, 0), { id: "recL2", createdTime: "2026-07-01T10:00:00.000Z", fields: { [TABLES.lineasAsiento.fields.asiento]: ["recI1"], [TABLES.lineasAsiento.fields.haber]: 10 } }], "sin Debe o Haber numérico (no se toma como 0): recI1"],
+      ["Origen vacío", [{ id: "recO1", createdTime: "2026-07-01T10:00:00.000Z", fields: { [AF.estado]: "Vigente" } }], pares("recO1"), "Origen vacío o desconocido: recO1"],
+      ["Origen desconocido", [asiento("recO2", "2026-07-01T10:00:00.000Z", "Vigente", [], "Otra cosa")], pares("recO2"), "Origen vacío o desconocido: recO2"],
+    ])("%s → 1 (fail-closed); solo GET", async (_n, asientos, lineas, mensaje) => {
+      const r = await run(fakeAirtable(fullBase(), fullParams(), { asientos, lineas }), true);
+      expect(r.code).toBe(1);
+      expect(r.writes).toEqual([]);
+      expect(r.err).toContain(mensaje);
+    });
+
+    it("Migración, Apertura y Cierre sin registro de origen → 0", async () => {
+      const asientos = ["Migración", "Apertura", "Cierre"].map((o, i) => asiento(`recK${i}`, "2026-07-01T10:00:00.000Z", "Vigente", [], o));
+      const r = await run(fakeAirtable(fullBase(), fullParams(), { asientos, lineas: pares("recK0", "recK1", "recK2") }), true);
+      expect(r.code).toBe(0);
+    });
+
     it("un Vigente de Migración sin link no es error (no tiene registro de origen)", async () => {
       const r = await run(fakeAirtable(fullBase(), fullParams(), { asientos: [asiento("recM1", "2026-07-01T10:00:00.000Z", "Vigente", [], "Migración")], lineas: pares("recM1") }), true);
       expect(r.code).toBe(0);

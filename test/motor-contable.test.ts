@@ -18,7 +18,7 @@ import {
 } from "@/lib/contabilidad/asientos";
 import { CODIGOS_SISTEMA, CUENTAS_SISTEMA } from "@/lib/contabilidad/cuentas-sistema";
 import { aplicarDinero, convertirAPesos, MONEDA_MESSAGES, type Aplicacion } from "@/lib/contabilidad/moneda";
-import { BORRADOR_HUERFANO_MS, compararAntiguedad, detectarInconsistencias, elegirVigente, hayErrores } from "@/lib/contabilidad/integridad";
+import { BORRADOR_HUERFANO_MS, compararAntiguedad, detectarInconsistencias, elegirVigente, elegirVigenteSano, esVigenteSano, hayErrores } from "@/lib/contabilidad/integridad";
 import { ejercicioDe, NUMERACION_MESSAGES, numerarAsientos, parseCierreEjercicio, type AsientoParaNumerar } from "@/lib/contabilidad/numeracion";
 import { esTcValido } from "@/lib/contabilidad/tipo-cambio";
 
@@ -531,6 +531,8 @@ describe("integridad por origen: gana el más nuevo; duplicados y restos", () =>
       vigentesSinOrigen: ["rec9"],
       vigentesConPocasLineas: [],
       vigentesDesbalanceados: ["rec3"],
+      vigentesConImportesInvalidos: [],
+      vigentesOrigenDesconocido: [],
       borradores: ["rec6"],
       lineasSueltas: ["recLsuelta"],
       lineasColgadas: ["recLcolgada"],
@@ -541,7 +543,7 @@ describe("integridad por origen: gana el más nuevo; duplicados y restos", () =>
     expect(pocas.vigentesDesbalanceados).toEqual(["recX"]);
     expect(hayErrores(pocas)).toBe(true);
     const vacio = detectarInconsistencias([], [], ahora);
-    expect(vacio).toEqual({ duplicados: [], vigentesSinOrigen: [], vigentesConPocasLineas: [], vigentesDesbalanceados: [], borradores: [], lineasSueltas: [], lineasColgadas: [] });
+    expect(vacio).toEqual({ duplicados: [], vigentesSinOrigen: [], vigentesConPocasLineas: [], vigentesDesbalanceados: [], vigentesConImportesInvalidos: [], vigentesOrigenDesconocido: [], borradores: [], lineasSueltas: [], lineasColgadas: [] });
     expect(hayErrores(vacio)).toBe(false);
     expect(hayErrores({ ...vacio, borradores: ["rec1"], lineasSueltas: ["recL"], lineasColgadas: ["recL"] })).toBe(false);
     expect(BORRADOR_HUERFANO_MS).toBe(10 * 60 * 1000);
@@ -581,5 +583,118 @@ describe("FIX2 · TC sin máximo arbitrario; el desborde se controla en la conve
     expect(aplicarDinero("pago", { moneda: "ARS", tc: 1 }, { moneda: "USD", importe: 100_00, tc: Number.MAX_VALUE })).toEqual({ ok: false, error: MONEDA_MESSAGES.desborde });
     expect(aplicarDinero("cobranza", { moneda: "USD", tc: 1e21 }, { moneda: "ARS", importe: 100_00, tc: 1000 })).toEqual({ ok: false, error: MONEDA_MESSAGES.desborde });
     expect(aplicarDinero("cobranza", { moneda: "USD", tc: 1000 }, { moneda: "USD", importe: 1_000_00, tc: 980 }).ok).toBe(true);
+  });
+});
+
+describe("FIX3 · esVigenteSano / elegirVigenteSano (gana el más nuevo SANO)", () => {
+  const asiento = (id: string, createdTime: string, extra: Partial<{ origen: string; tesoreria: string[]; venta: string[]; estado: string }> = {}) => ({
+    id,
+    createdTime,
+    estado: "Vigente",
+    origen: "Tesorería",
+    venta: [] as string[],
+    compra: [] as string[],
+    tesoreria: ["recT1"],
+    ...extra,
+  });
+  const lineas = (id: string, pares: [unknown, unknown][]) => pares.map(([debe, haber], i) => ({ id: `${id}L${i}`, asiento: [id], debe: debe as number, haber: haber as number }));
+  const sano = (id: string, t: string) => ({ asiento: asiento(id, t), lineas: lineas(id, [[10, 0], [0, 10]]) });
+
+  it("definición exacta", () => {
+    expect(esVigenteSano(sano("recA", "2026-07-01T10:00:00.000Z"), "recT1")).toBe(true);
+    const casos = [
+      { asiento: asiento("recA", "x"), lineas: null }, // líneas ilegibles
+      { asiento: asiento("recA", "x"), lineas: [] },
+      { asiento: asiento("recA", "x"), lineas: lineas("recA", [[10, 0]]) },
+      { asiento: asiento("recA", "x"), lineas: lineas("recA", [[10, 0], [0, 9.99]]) },
+      { asiento: asiento("recA", "x"), lineas: lineas("recA", [["10", 0], [0, 10]]) },
+      { asiento: asiento("recA", "x"), lineas: lineas("recA", [[Number.NaN, 0], [0, 10]]) },
+      { asiento: asiento("recA", "x"), lineas: lineas("recA", [[null, 0], [0, 10]]) },
+      { asiento: asiento("recA", "x", { tesoreria: [] }), lineas: lineas("recA", [[10, 0], [0, 10]]) }, // sin link a su origen
+      { asiento: asiento("recA", "x", { origen: "Venta" }), lineas: lineas("recA", [[10, 0], [0, 10]]) }, // Origen Venta sin link a Venta
+      { asiento: asiento("recA", "x"), lineas: [...lineas("recA", [[10, 0]]), { id: "recX", asiento: ["recA", "recB"], debe: 0, haber: 10 }] }, // línea doblemente vinculada
+      { asiento: asiento("recA", "x"), lineas: [...lineas("recA", [[10, 0], [0, 10]]), lineas("recA", [[10, 0]])[0]] }, // línea repetida
+      { asiento: asiento("recA", "x", { estado: "Anulado" }), lineas: lineas("recA", [[10, 0], [0, 10]]) },
+    ];
+    for (const c of casos) expect(esVigenteSano(c, "recT1")).toBe(false);
+    // Con otro registro de origen esperado, tampoco.
+    expect(esVigenteSano(sano("recA", "x"), "recOTRO")).toBe(false);
+    // Migración no tiene registro de origen: sano con sus líneas.
+    expect(esVigenteSano({ asiento: asiento("recM", "x", { origen: "Migración", tesoreria: [] }), lineas: lineas("recM", [[1.23, 0], [0, 1.23]]) })).toBe(true);
+  });
+
+  it("elegirVigenteSano: sano más nuevo; los no sanos pierden aunque sean más nuevos; sin sanos no pierde nadie", () => {
+    const viejo = sano("recA", "2026-07-01T10:00:00.000Z");
+    const malo = { asiento: asiento("recZ", "2026-07-09T10:00:00.000Z"), lineas: [] };
+    expect(elegirVigenteSano([viejo, malo], "recT1")).toEqual({ ganador: "recA", perdedores: ["recZ"], noSanos: ["recZ"], sinSanos: false });
+    const nuevo = sano("recB", "2026-07-02T10:00:00.000Z");
+    expect(elegirVigenteSano([viejo, nuevo, malo], "recT1")).toEqual({ ganador: "recB", perdedores: ["recA", "recZ"], noSanos: ["recZ"], sinSanos: false });
+    const empateX = sano("recX", "2026-07-01T10:00:00.000Z");
+    const empateY = sano("recY", "2026-07-01T10:00:00.000Z");
+    expect(elegirVigenteSano([empateY, empateX]).ganador).toBe("recY");
+    expect(elegirVigenteSano([malo, { asiento: asiento("recW", "2026-07-03T10:00:00.000Z"), lineas: null }])).toEqual({ ganador: null, perdedores: [], noSanos: ["recZ", "recW"], sinSanos: true });
+    expect(elegirVigenteSano([])).toEqual({ ganador: null, perdedores: [], noSanos: [], sinSanos: false });
+  });
+});
+
+describe("FIX3 · --verify: importes faltantes no son 0; Origen desconocido es error", () => {
+  const ahora = Date.parse("2026-07-01T12:00:00.000Z");
+  const v = (id: string, origen: string | null, links: Partial<{ tesoreria: string[]; venta: string[] }> = {}) => ({
+    id,
+    createdTime: "2026-07-01T10:00:00.000Z",
+    estado: "Vigente",
+    origen,
+    venta: links.venta ?? [],
+    compra: [],
+    tesoreria: links.tesoreria ?? [],
+  });
+  const dos = (id: string, a: unknown, b: unknown) => [
+    { id: `${id}a`, asiento: [id], debe: a as number, haber: 0 },
+    { id: `${id}b`, asiento: [id], debe: 0, haber: b as number },
+  ];
+
+  it("una línea con Debe o Haber vacío, nulo o no numérico → error (no se toma como 0); con datos válidos no cambia nada", () => {
+    const asientos = [v("recA", "Migración"), v("recB", "Migración"), v("recC", "Migración"), v("recD", "Migración")];
+    const lineas = [
+      ...dos("recA", 10, 10),
+      { id: "recBa", asiento: ["recB"], debe: 0, haber: 0 },
+      { id: "recBb", asiento: ["recB"], haber: 0 }, // Debe vacío (no viene)
+      ...dos("recC", null, null),
+      ...dos("recD", "10", 10),
+    ];
+    const r = detectarInconsistencias(asientos, lineas, ahora);
+    expect(r.vigentesConImportesInvalidos).toEqual(["recB", "recC", "recD"]);
+    expect(r.vigentesDesbalanceados).toEqual([]);
+    expect(hayErrores(r)).toBe(true);
+    expect(hayErrores(detectarInconsistencias([v("recA", "Migración")], dos("recA", 10, 10), ahora))).toBe(false);
+    // La regla de salud usa el mismo criterio.
+    expect(esVigenteSano({ asiento: v("recB", "Migración"), lineas: lineas.filter((l) => l.asiento[0] === "recB") })).toBe(false);
+  });
+
+  it("Origen vacío o desconocido → error; Migración, Apertura y Cierre sin registro de origen → sin error", () => {
+    const asientos = [v("recN", null), v("recX", "Otra cosa"), v("recM", "Migración"), v("recAp", "Apertura"), v("recCi", "Cierre"), v("recT", "Tesorería", { tesoreria: ["recT1"] })];
+    const lineas = asientos.flatMap((a) => dos(a.id, 5, 5));
+    const r = detectarInconsistencias(asientos, lineas, ahora);
+    expect(r.vigentesOrigenDesconocido).toEqual(["recN", "recX"]);
+    expect(r.vigentesSinOrigen).toEqual([]);
+    expect(hayErrores(r)).toBe(true);
+    expect(hayErrores(detectarInconsistencias(asientos.slice(2), lineas, ahora))).toBe(false);
+  });
+});
+
+describe("FIX3 · aplicarDinero: un aplicado que no es entero seguro se rechaza antes de usarlo", () => {
+  it("caso de la auditoría: $ 1e15 centavos con TC asignado y TC del comprobante 0,0001 → desborde (la división da 1e19)", () => {
+    expect(aplicarDinero("cobranza", { moneda: "USD", tc: 0.0001 }, { moneda: "ARS", importe: 1e15, tc: 0.0001 })).toEqual({ ok: false, error: MONEDA_MESSAGES.desborde });
+    expect(aplicarDinero("pago", { moneda: "USD", tc: 0.0001 }, { moneda: "ARS", importe: 1e15, tc: 0.0001 })).toEqual({ ok: false, error: MONEDA_MESSAGES.desborde });
+  });
+
+  it("un desborde por rama: USD/ARS (división), USD/USD (caja y cancelado), ARS/USD (aplicado); ARS/ARS no convierte", () => {
+    const desborde = { ok: false, error: MONEDA_MESSAGES.desborde };
+    expect(aplicarDinero("cobranza", { moneda: "USD", tc: 1000 }, { moneda: "ARS", importe: 9e15, tc: 0.0001 })).toEqual(desborde);
+    expect(aplicarDinero("cobranza", { moneda: "USD", tc: 1000 }, { moneda: "USD", importe: 9e15, tc: 1000 })).toEqual(desborde);
+    expect(aplicarDinero("cobranza", { moneda: "USD", tc: 1e6 }, { moneda: "USD", importe: 9e12, tc: 1 })).toEqual(desborde);
+    expect(aplicarDinero("cobranza", { moneda: "ARS", tc: 1 }, { moneda: "USD", importe: 9e15, tc: 1000 })).toEqual(desborde);
+    expect(aplicarDinero("cobranza", { moneda: "ARS", tc: 1 }, { moneda: "ARS", importe: 9e15, tc: null }).ok).toBe(true);
+    expect(aplicarDinero("cobranza", { moneda: "USD", tc: 1000 }, { moneda: "ARS", importe: 1_050_000_00, tc: 1050 }).ok).toBe(true);
   });
 });

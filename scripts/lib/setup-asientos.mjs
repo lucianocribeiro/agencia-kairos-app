@@ -14,7 +14,9 @@
  * - `--verify`: solo GET. Compara la base con este spec y con lib/airtable/schema.ts y, si coincide,
  *   revisa los datos (CC-F6-02b-FIX/FIX2, `detectarInconsistencias` de lib/contabilidad/integridad.ts):
  *   ✖ (→ 1, con los IDs): un origen con más de un asiento Vigente; un Vigente de Venta/Compra/Tesorería
- *   sin el link a su origen; un Vigente con menos de 2 líneas; un Vigente con Debe ≠ Haber.
+ *   sin el link a su origen; un Vigente con menos de 2 líneas; un Vigente con Debe ≠ Haber; un Vigente
+ *   con algún Debe/Haber vacío o no numérico (nunca se toma como 0); un Vigente con Origen vacío o
+ *   desconocido (CC-F6-02b-FIX3: fail-closed para todo registro activo).
  *   ⚠ aviso (→ 0): borradores huérfanos (Anulado, sin vincular, > 10 min), líneas sin asiento y
  *   líneas que apuntan a un asiento que no existe. Solo informa: nunca borra ni corrige nada. Se corre con `node --experimental-strip-types` para importar el .ts.
  * - Si algo se creó, imprime los IDs y → 1 («Actualizá schema.ts…»), como los demás setup.
@@ -486,12 +488,14 @@ export async function setupAsientos({
   for (const id of datos.lineasColgadas) log(`⚠ Línea de asiento que apunta a un asiento que no existe: ${id}`);
   if (hayErrores(datos)) {
     if (datos.duplicados.length > 0) {
-      error(`✖ Orígenes con más de un asiento Vigente (gana el más nuevo, el último de la lista; corregir con reconciliarOrigen):`);
+      error(`✖ Orígenes con más de un asiento Vigente (del más viejo al más nuevo; reconciliarOrigen deja el más nuevo sano y, si ninguno es sano, no toca nada):`);
       for (const d of datos.duplicados) error(`  - ${d.tabla} ${d.origen}: ${d.asientos.join(", ")}`);
     }
     if (datos.vigentesSinOrigen.length > 0) error(`✖ Asientos Vigentes de Venta, Compra o Tesorería sin el link a su origen: ${datos.vigentesSinOrigen.join(", ")}`);
     if (datos.vigentesConPocasLineas.length > 0) error(`✖ Asientos Vigentes con menos de 2 líneas: ${datos.vigentesConPocasLineas.join(", ")}`);
     if (datos.vigentesDesbalanceados.length > 0) error(`✖ Asientos Vigentes con Debe ≠ Haber: ${datos.vigentesDesbalanceados.join(", ")}`);
+    if (datos.vigentesConImportesInvalidos.length > 0) error(`✖ Asientos Vigentes con una línea sin Debe o Haber numérico (no se toma como 0): ${datos.vigentesConImportesInvalidos.join(", ")}`);
+    if (datos.vigentesOrigenDesconocido.length > 0) error(`✖ Asientos Vigentes con Origen vacío o desconocido: ${datos.vigentesOrigenDesconocido.join(", ")}`);
     return 1;
   }
   const avisos = datos.borradores.length + datos.lineasSueltas.length + datos.lineasColgadas.length;

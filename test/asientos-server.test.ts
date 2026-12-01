@@ -120,6 +120,19 @@ const unaVez = (pred: (c: { method: string; tableId: string }, i: number) => boo
   let hecho = false;
   return (c: { method: string; tableId: string }, i: number) => (!hecho && pred(c, i) ? (hecho = true) : false);
 };
+/**
+ * Siembra un asiento Vigente SANO del origen QA (CC-F6-02b-FIX3): Origen Tesorería, link al origen y 2
+ * líneas balanceadas vinculadas solo a él. Así puede ganar la convergencia («gana el más nuevo sano»).
+ */
+const sembrarVigente = (fecha: string, extra: Record<string, unknown> = {}) => {
+  const id = fake.seed(A.id, { [A.fields.estado]: "Vigente", [A.fields.origen]: "Tesorería", [A.fields.tesoreria]: [tesoreriaId], [A.fields.fecha]: fecha, ...extra });
+  for (const [debe, haber, orden] of [
+    [10, 0, 1],
+    [0, 10, 2],
+  ])
+    fake.seed(L.id, { [L.fields.orden]: orden, [L.fields.asiento]: [id], [L.fields.cuenta]: [cuentas["1.1.1.01"]], [L.fields.debe]: debe, [L.fields.haber]: haber, [L.fields.monedaOriginal]: "ARS", [L.fields.importeMonedaOriginal]: debe || haber, [L.fields.tc]: 1 });
+  return id;
+};
 const errorLogs = () => (console.error as unknown as { mock: { calls: unknown[][] } }).mock.calls;
 
 // ── guardarAsiento ───────────────────────────────────────────────────────────
@@ -429,7 +442,7 @@ describe("regenerarAsiento", () => {
     // Solo se aplica el anterior → habría que restaurarlo, pero en el medio otra instancia dejó otro Vigente.
     fake.failAfter((c, i) => {
       if (!swap(c, i)) return false;
-      ajeno = fake.seed(A.id, { [A.fields.estado]: "Vigente", [A.fields.tesoreria]: [tesoreriaId], [A.fields.fecha]: "2026-07-20" });
+      ajeno = sembrarVigente("2026-07-20");
       return true;
     }, 1);
     const r = await regenerarAsiento(ref(), input(250_00), ACTOR, sinEsperar);
@@ -455,7 +468,7 @@ describe("regenerarAsiento", () => {
     expect(await regenerarAsiento(ref(), input(1_00, { vinculos: { venta: [ventaId], compra: [], tesoreria: [] }, origen: { origen: "Venta" } }), ACTOR, sinEsperar)).toMatchObject({ ok: false, status: 400 });
     expect(await regenerarAsiento(ref(), input(1_00, { lineas: [ars("1.1.1.01", 1_00, 0, 1), ars("3.1.1.01", 0, 2_00, 2)] }), ACTOR, sinEsperar)).toMatchObject({ ok: false, status: 400, regla: 2 });
     expect(writes()).toEqual([]);
-    const otro = fake.seed(A.id, { [A.fields.estado]: "Vigente", [A.fields.tesoreria]: [tesoreriaId], [A.fields.fecha]: "2026-07-01" });
+    const otro = sembrarVigente("2026-07-01");
     const r = await regenerarAsiento(ref(), input(), ACTOR, sinEsperar);
     expect(r).toMatchObject({ ok: true, data: { anterior: otro } });
     expect(vigentesDelOrigen()).toHaveLength(1);
@@ -498,7 +511,7 @@ describe("borrarAsientoDeOrigen", () => {
 
   it("dos Vigentes, el lote se aplica en parte y el reintento falla → se restaura lo desvinculado y converge: un Vigente → 503", async () => {
     await guardarAsiento(input(), ACTOR, sinEsperar);
-    const segundo = fake.seed(A.id, { [A.fields.estado]: "Vigente", [A.fields.tesoreria]: [tesoreriaId], [A.fields.fecha]: "2026-07-16" });
+    const segundo = sembrarVigente("2026-07-16");
     fake.calls.length = 0;
     fake.failAfter((c, i) => detach(c) && i === 0, 1);
     fake.failWhen((c, i) => detach(c) && i === 1);
@@ -520,7 +533,7 @@ describe("borrarAsientoDeOrigen", () => {
     fake.calls.length = 0;
     let b = "";
     fake.failWhen((c, i) => {
-      if (detach(c) && i === 0) b = fake.seed(A.id, { [A.fields.estado]: "Vigente", [A.fields.tesoreria]: [tesoreriaId], [A.fields.fecha]: "2026-07-20" });
+      if (detach(c) && i === 0) b = sembrarVigente("2026-07-20");
       return false;
     });
     const r = await borrarAsientoDeOrigen(ref(), sinEsperar);
@@ -534,7 +547,7 @@ describe("borrarAsientoDeOrigen", () => {
     fake.calls.length = 0;
     let b = "";
     fake.failWhen((c, i) => {
-      if (detach(c) && i === 0) b = fake.seed(A.id, { [A.fields.estado]: "Vigente", [A.fields.tesoreria]: [tesoreriaId], [A.fields.fecha]: "2026-07-20" });
+      if (detach(c) && i === 0) b = sembrarVigente("2026-07-20");
       return detach(c) && i <= 1;
     });
     expect(await borrarAsientoDeOrigen(ref(), sinEsperar)).toMatchObject({ ok: false, status: 409, codigo: "concurrente" });
@@ -563,7 +576,7 @@ describe("borrarAsientoDeOrigen", () => {
 
 describe("reconciliarOrigen: gana el más nuevo", () => {
   const vigente = (fecha: string, createdTime: string) => {
-    const id = fake.seed(A.id, { [A.fields.estado]: "Vigente", [A.fields.tesoreria]: [tesoreriaId], [A.fields.fecha]: fecha });
+    const id = sembrarVigente(fecha);
     fake.setCreatedTime(A.id, id, createdTime);
     return id;
   };
@@ -582,14 +595,16 @@ describe("reconciliarOrigen: gana el más nuevo", () => {
     }
   });
 
-  it("muchos perdedores: lotes de 10 a ≤ 4 pedidos/s", async () => {
+  it("muchos perdedores: lecturas de candidatos y lotes de 10 a ≤ 4 pedidos/s", async () => {
     for (let i = 0; i < 13; i++) vigente("2026-07-01", `2026-07-01T10:00:${String(i).padStart(2, "0")}.000Z`);
     const esperas: number[] = [];
     let reloj = 0;
     const r = await reconciliarOrigen(ref(), { now: () => reloj, sleep: async (ms) => void (esperas.push(ms), (reloj += ms)) });
     expect(r).toMatchObject({ ok: true });
     expect(fake.calls.filter((c) => c.method === "update").map((c) => (c.payload as unknown[]).length)).toEqual([10, 2]);
-    expect(esperas).toEqual([MIN_INTERVALO_LINEAS_MS]);
+    // 13 lecturas de líneas de candidatos + 2 lotes de anulación, todos espaciados.
+    expect(esperas).toHaveLength(13 + 2 - 1);
+    expect(esperas.every((ms) => ms === MIN_INTERVALO_LINEAS_MS)).toBe(true);
     expect(vigentesDelOrigen()).toHaveLength(1);
   });
 
@@ -649,24 +664,26 @@ describe("concurrencia", () => {
     expect(vigentesDelOrigen()).toHaveLength(1);
   });
 
-  it("otra instancia (sin candado compartido) activa un asiento más nuevo en el medio → el propio pierde → 409, queda el ajeno", async () => {
+  it("otra instancia (sin candado compartido) activa un asiento más nuevo y sano en el medio → el propio pierde → 409; el propio se anula y se CONSERVA", async () => {
     let ajeno = "";
     fake.failWhen((c, i) => {
-      if (c.method === "update" && c.tableId === A.id && i === 0) ajeno = fake.seed(A.id, { [A.fields.estado]: "Vigente", [A.fields.tesoreria]: [tesoreriaId], [A.fields.fecha]: "2026-07-15" });
+      if (c.method === "update" && c.tableId === A.id && i === 0) ajeno = sembrarVigente("2026-07-15");
       return false;
     });
     const r = await guardarAsiento(input(), ACTOR, sinEsperar);
     expect(r).toMatchObject({ ok: false, status: 409, codigo: "concurrente" });
     expect(vigentesDelOrigen().map((a) => a.id)).toEqual([ajeno]);
-    expect(asientos()).toHaveLength(1);
-    expect(lineas()).toEqual([]);
+    const propio = asientos().find((a) => a.id !== ajeno)!;
+    expect(propio.fields[A.fields.estado]).toBe("Anulado");
+    expect(propio.fields[A.fields.tesoreria]).toBeUndefined();
+    expect(fake.calls.filter((c) => c.method === "delete" && c.tableId === A.id)).toEqual([]);
   });
 
   it("…y si el ajeno es más viejo, gana el propio y el ajeno queda Anulado y desvinculado", async () => {
     let ajeno = "";
     fake.failWhen((c, i) => {
       if (c.method === "update" && c.tableId === A.id && i === 0) {
-        ajeno = fake.seed(A.id, { [A.fields.estado]: "Vigente", [A.fields.tesoreria]: [tesoreriaId], [A.fields.fecha]: "2026-07-15" });
+        ajeno = sembrarVigente("2026-07-15");
         fake.setCreatedTime(A.id, ajeno, "2020-01-01T00:00:00.000Z");
       }
       return false;
@@ -894,7 +911,7 @@ describe("FIX2 · líneas verificadas ANTES de activar (nunca se anula un Vigent
     let ajeno = "";
     fake.failWhen((c) => {
       // Mientras se borra el asiento anterior, otra instancia activa un asiento más nuevo.
-      if (c.method === "delete" && c.tableId === A.id && !ajeno) ajeno = fake.seed(A.id, { [A.fields.estado]: "Vigente", [A.fields.tesoreria]: [tesoreriaId], [A.fields.fecha]: "2026-07-20" });
+      if (c.method === "delete" && c.tableId === A.id && !ajeno) ajeno = sembrarVigente("2026-07-20");
       return false;
     });
     const r = await regenerarAsiento(ref(), input(250_00), ACTOR, sinEsperar);
@@ -929,7 +946,7 @@ describe("FIX2 · borrar: relectura final y borrados en cada estado", () => {
     const nuestro = asientos()[0].id;
     let ajeno = "";
     fake.failWhen((c) => {
-      if (c.method === "delete" && c.tableId === L.id && !ajeno) ajeno = fake.seed(A.id, { [A.fields.estado]: "Vigente", [A.fields.tesoreria]: [tesoreriaId], [A.fields.fecha]: "2026-07-20" });
+      if (c.method === "delete" && c.tableId === L.id && !ajeno) ajeno = sembrarVigente("2026-07-20");
       return false;
     });
     const r = await borrarAsientoDeOrigen(ref(), sinEsperar);
@@ -965,5 +982,183 @@ describe("FIX2 · borrar: relectura final y borrados en cada estado", () => {
     fake.failAfter((c) => c.method === "delete" && c.tableId === L.id, 0);
     expect(await borrarAsientoDeOrigen(ref(), sinEsperar)).toMatchObject({ ok: false, status: 500, codigo: "incompleto" });
     expect(vigentesDelOrigen()).toEqual([]);
+  });
+});
+
+// ── CC-F6-02b-FIX3 ───────────────────────────────────────────────────────────
+
+describe("FIX3 · descartarBorrador falla cerrado: nunca borra un asiento Vigente o vinculado", () => {
+  const deletes = () => fake.calls.filter((c) => c.method === "delete");
+  /** La 3.ª lectura del origen (la de confirmarAntesDeOk) muta antes el asiento propio, que sigue Vigente. */
+  const mutarAntesDeConfirmar = (mutar: (f: Record<string, unknown>) => void) =>
+    fake.failWhen((c, i) => {
+      if (c.method === "list" && c.tableId === TABLES.tesoreria.id && i === 2) {
+        const propio = fake.rows(A.id).find((r) => r.fields[A.fields.estado] === "Vigente");
+        if (propio) mutar(propio.fields);
+      }
+      return false;
+    });
+
+  it.each([
+    ["el link al origen desaparece", (f: Record<string, unknown>) => void delete f[A.fields.tesoreria]],
+    ["el link al origen cambia a otro registro", (f: Record<string, unknown>) => void (f[A.fields.tesoreria] = [fake.seed(TABLES.tesoreria.id, {})])],
+  ])("confirmarAntesDeOk: %s con el asiento Vigente → se anula y se conserva con sus líneas; ningún delete", async (_n, mutar) => {
+    mutarAntesDeConfirmar(mutar);
+    const r = await guardarAsiento(input(), ACTOR, sinEsperar);
+    expect(r).toMatchObject({ ok: false, status: 409, codigo: "concurrente" });
+    expect(asientos()).toHaveLength(1);
+    expect(asientos()[0].fields[A.fields.estado]).toBe("Anulado");
+    expect(lineas()).toHaveLength(2);
+    expect(deletes()).toEqual([]);
+  });
+
+  it("…y si la anulación falla 3 veces → 500, el asiento se conserva Vigente, ningún delete", async () => {
+    mutarAntesDeConfirmar((f) => void delete f[A.fields.tesoreria]);
+    fake.failWhen((c, i) => c.method === "update" && c.tableId === A.id && i >= 1);
+    const r = await guardarAsiento(input(), ACTOR, sinEsperar);
+    expect(r).toMatchObject({ ok: false, status: 500, codigo: "incompleto" });
+    expect(asientos()[0].fields[A.fields.estado]).toBe("Vigente");
+    expect(lineas()).toHaveLength(2);
+    expect(deletes()).toEqual([]);
+    const log = errorLogs().find((c) => String(c[0]).includes("ASIENTO INCOMPLETO"));
+    expect(log![1]).toMatchObject({ asiento: asientos()[0].id, origen: tesoreriaId });
+  });
+
+  it("«ganó otro asiento» y no se puede anular el propio → 500; ningún delete", async () => {
+    fake.failWhen((c, i) => {
+      if (c.method === "update" && c.tableId === A.id && i === 0) sembrarVigente("2026-07-15");
+      return c.method === "update" && c.tableId === A.id && i >= 1;
+    });
+    const r = await guardarAsiento(input(), ACTOR, sinEsperar);
+    expect(r).toMatchObject({ ok: false, status: 500, codigo: "incompleto" });
+    expect(deletes()).toEqual([]);
+  });
+
+  it("un borrador que alguien pasó a Vigente (o vinculó) antes del descarte → no se borra nada (ni líneas ni asiento)", async () => {
+    fake.alterarAlCrear(L.id, (f, i) => (i === 0 ? { ...f, [L.fields.tc]: 3 } : f)); // el borrador no verifica
+    fake.failWhen((c, i) => {
+      // Al leer las líneas para verificar, alguien edita el borrador a mano en Airtable.
+      if (c.method === "list" && c.tableId === L.id && i === 0) {
+        const a = fake.rows(A.id)[0];
+        a.fields[A.fields.estado] = "Vigente";
+        a.fields[A.fields.tesoreria] = [tesoreriaId];
+      }
+      return false;
+    });
+    const r = await guardarAsiento(input(), ACTOR, sinEsperar);
+    expect(r).toMatchObject({ ok: false, status: 503, codigo: "noVerificado" });
+    expect(deletes()).toEqual([]);
+    expect(asientos()).toHaveLength(1);
+    expect(lineas()).toHaveLength(2);
+    expect(errorLogs().some((c) => String(c[0]).includes("no está Anulado y sin vincular; no se borra nada"))).toBe(true);
+  });
+});
+
+describe("FIX3 · reconciliarOrigen: gana el más nuevo SANO", () => {
+  const conTiempo = (id: string, createdTime: string) => (fake.setCreatedTime(A.id, id, createdTime), id);
+  const viejoSano = () => conTiempo(sembrarVigente("2026-07-01"), "2026-07-01T10:00:00.000Z");
+  const estado = (id: string) => asientos().find((a) => a.id === id)!.fields[A.fields.estado];
+  /** Un Vigente más nuevo vinculado al origen, con las líneas que se pasen. */
+  const nuevo = (lineasNuevas: [unknown, unknown][], extra: Record<string, unknown> = {}) => {
+    const id = conTiempo(fake.seed(A.id, { [A.fields.estado]: "Vigente", [A.fields.origen]: "Tesorería", [A.fields.tesoreria]: [tesoreriaId], ...extra }), "2026-07-02T10:00:00.000Z");
+    lineasNuevas.forEach(([debe, haber], i) => fake.seed(L.id, { [L.fields.orden]: i + 1, [L.fields.asiento]: [id], [L.fields.debe]: debe, [L.fields.haber]: haber }));
+    return id;
+  };
+
+  it.each([
+    ["sin líneas", () => nuevo([])],
+    ["con una sola línea", () => nuevo([[10, 0]])],
+    ["desbalanceado", () => nuevo([[10, 0], [0, 9.99]])],
+    ["con un importe no numérico", () => nuevo([["10", 0], [0, 10]])],
+    ["sin el link a su origen (Origen Venta, vinculado por Tesorería)", () => nuevo([[10, 0], [0, 10]], { [A.fields.origen]: "Venta" })],
+  ])("viejo sano + nuevo %s → queda el viejo, el nuevo se anula y desvincula", async (_n, crearNuevo) => {
+    const viejo = viejoSano();
+    const malo = crearNuevo();
+    const r = await reconciliarOrigen(ref(), sinEsperar);
+    expect(r).toEqual({ ok: true, vigente: viejo, anulados: [malo] });
+    expect(estado(malo)).toBe("Anulado");
+    expect(asientos().find((a) => a.id === malo)!.fields[A.fields.tesoreria]).toBeUndefined();
+    expect(vigentesDelOrigen().map((a) => a.id)).toEqual([viejo]);
+  });
+
+  it("viejo sano + nuevo sano → queda el nuevo", async () => {
+    const viejo = viejoSano();
+    const reciente = conTiempo(sembrarVigente("2026-07-02"), "2026-07-02T10:00:00.000Z");
+    expect(await reconciliarOrigen(ref(), sinEsperar)).toEqual({ ok: true, vigente: reciente, anulados: [viejo] });
+  });
+
+  it("dos sanos con el mismo createdTime → desempata el ID (gana el mayor)", async () => {
+    const x = conTiempo(sembrarVigente("2026-07-01"), "2026-07-01T10:00:00.000Z");
+    const y = conTiempo(sembrarVigente("2026-07-01"), "2026-07-01T10:00:00.000Z");
+    const [menor, mayor] = [x, y].sort();
+    expect(await reconciliarOrigen(ref(), sinEsperar)).toEqual({ ok: true, vigente: mayor, anulados: [menor] });
+  });
+
+  it("ninguno sano → no se anula nada, ok: false y se loguean los IDs", async () => {
+    const a = nuevo([]);
+    const b = conTiempo(fake.seed(A.id, { [A.fields.estado]: "Vigente", [A.fields.origen]: "Tesorería", [A.fields.tesoreria]: [tesoreriaId] }), "2026-07-03T10:00:00.000Z");
+    fake.calls.length = 0;
+    const r = await reconciliarOrigen(ref(), sinEsperar);
+    expect(r).toEqual({ ok: false, anulados: [] });
+    expect(writes()).toEqual([]);
+    expect([estado(a), estado(b)]).toEqual(["Vigente", "Vigente"]);
+    const log = errorLogs().find((c) => String(c[0]).includes("ningún Vigente sano"));
+    expect((log![1] as { vigentes: string[] }).vigentes.sort()).toEqual([a, b].sort());
+  });
+
+  it("líneas que no se pueden leer → ese candidato no es sano (no se adivina)", async () => {
+    const viejo = viejoSano();
+    const reciente = conTiempo(sembrarVigente("2026-07-02"), "2026-07-02T10:00:00.000Z");
+    // Una línea del más nuevo no vuelve en la lectura: no se puede confirmar que esté sano.
+    fake.hide(L.id, (r) => (r.fields[L.fields.asiento] as string[] | undefined)?.[0] === reciente && r.fields[L.fields.orden] === 2);
+    expect(await reconciliarOrigen(ref(), sinEsperar)).toEqual({ ok: true, vigente: viejo, anulados: [reciente] });
+  });
+
+  it("si la lectura de líneas falla para todos → ninguno sano → no se anula nada", async () => {
+    viejoSano();
+    conTiempo(sembrarVigente("2026-07-02"), "2026-07-02T10:00:00.000Z");
+    fake.fail("list", L.id);
+    expect(await reconciliarOrigen(ref(), sinEsperar)).toEqual({ ok: false, anulados: [] });
+    expect(vigentesDelOrigen()).toHaveLength(2);
+  });
+});
+
+describe("FIX3 · el borrador tiene que estar exactamente «Anulado» antes de activar", () => {
+  it.each([
+    ["Estado vacío", (f: Record<string, unknown>) => void delete f[A.fields.estado]],
+    ["Estado inválido", (f: Record<string, unknown>) => void (f[A.fields.estado] = "Otro")],
+  ])("%s → 503, la activación nunca se manda y no se borra (no está Anulado)", async (_n, mutar) => {
+    fake.failWhen((c, i) => {
+      if (isCreate(L.id)(c) && i === 0) mutar(fake.rows(A.id)[0].fields);
+      return false;
+    });
+    const r = await guardarAsiento(input(), ACTOR, sinEsperar);
+    expect(r).toMatchObject({ ok: false, status: 503, codigo: "noVerificado" });
+    expect(fake.calls.filter((c) => c.method === "update" && c.tableId === A.id)).toEqual([]);
+    expect(fake.calls.filter((c) => c.method === "delete")).toEqual([]);
+    expect(asientos()).toHaveLength(1);
+    expect(vigentesDelOrigen()).toEqual([]);
+  });
+});
+
+describe("FIX3 · ok: false de la convergencia nunca termina en OK ni destruye nada", () => {
+  it("regenerar sobre un origen con dos Vigentes no sanos → 500, nada anulado ni borrado", async () => {
+    for (const fecha of ["2026-07-01", "2026-07-02"]) fake.seed(A.id, { [A.fields.estado]: "Vigente", [A.fields.origen]: "Tesorería", [A.fields.tesoreria]: [tesoreriaId], [A.fields.fecha]: fecha });
+    fake.calls.length = 0;
+    expect(await regenerarAsiento(ref(), input(), ACTOR, sinEsperar)).toMatchObject({ ok: false, status: 500, codigo: "incompleto" });
+    expect(writes()).toEqual([]);
+    expect(vigentesDelOrigen()).toHaveLength(2);
+  });
+
+  it("guardar cuando aparece un Vigente ajeno NO sano en el medio → el propio (sano) gana y el ajeno se anula; nunca OK con dos", async () => {
+    let ajeno = "";
+    fake.failWhen((c, i) => {
+      if (c.method === "update" && c.tableId === A.id && i === 0) ajeno = fake.seed(A.id, { [A.fields.estado]: "Vigente", [A.fields.origen]: "Tesorería", [A.fields.tesoreria]: [tesoreriaId] });
+      return false;
+    });
+    const r = await guardarAsiento(input(), ACTOR, sinEsperar);
+    expect(r).toMatchObject({ ok: true });
+    expect(vigentesDelOrigen().map((a) => a.id)).toEqual([(r as { data: { id: string } }).data.id]);
+    expect(asientos().find((a) => a.id === ajeno)!.fields[A.fields.estado]).toBe("Anulado");
   });
 });

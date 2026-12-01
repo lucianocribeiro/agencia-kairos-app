@@ -55,13 +55,16 @@ function fullBase(): Table[] {
 const fullParams = (): Rec[] => PARAMETROS.map((p: { concepto: string; valor: string }, i: number) => ({ id: `recPARAM0000000${i}0`, fields: { [P.concepto]: p.concepto, [P.valor]: p.valor } }));
 
 /** Meta API + Parámetros en memoria. `rejectNumberPrimary`: 422 si el primario es un número. */
-function fakeAirtable(tables: Table[], params: Rec[], opts: { rejectNumberPrimary?: boolean } = {}) {
+type Registro = { id: string; createdTime: string; fields: Record<string, unknown> };
+function fakeAirtable(tables: Table[], params: Rec[], opts: { rejectNumberPrimary?: boolean; asientos?: Registro[]; lineas?: Registro[] } = {}) {
   const calls: { method: string; url: string; body?: unknown }[] = [];
   const fn = async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const method = init?.method ?? "GET";
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ method, url, body });
+    if (method === "GET" && url.includes(`/v0/appxGhn6qLbmWvMke/${TABLES.asientos.id}?`)) return Response.json({ records: opts.asientos ?? [] });
+    if (method === "GET" && url.includes(`/v0/appxGhn6qLbmWvMke/${TABLES.lineasAsiento.id}?`)) return Response.json({ records: opts.lineas ?? [] });
     if (url.includes(`/${TABLES.parametros.id}`)) {
       if (method === "GET") return Response.json({ records: params });
       if (method === "POST") {
@@ -98,7 +101,16 @@ function fakeAirtable(tables: Table[], params: Rec[], opts: { rejectNumberPrimar
 async function run(fake: ReturnType<typeof fakeAirtable>, verifyOnly: boolean) {
   const out: string[] = [];
   const err: string[] = [];
-  const code = await setupAsientos({ token: "patFAKE", baseId: "appxGhn6qLbmWvMke", verifyOnly, fetch: fake.fn, sleep: async () => {}, log: (s: string) => out.push(s), error: (s: string) => err.push(s) });
+  const code = await setupAsientos({
+    token: "patFAKE",
+    baseId: "appxGhn6qLbmWvMke",
+    verifyOnly,
+    fetch: fake.fn,
+    sleep: async () => {},
+    log: (s: string) => out.push(s),
+    error: (s: string) => err.push(s),
+    now: () => Date.parse("2026-07-01T12:00:00.000Z"),
+  });
   return { code, out: out.join("\n"), err: err.join("\n"), writes: fake.calls.filter((c) => c.method !== "GET") };
 }
 
@@ -130,6 +142,40 @@ describe("setup-asientos · --verify", () => {
     expect(r.writes).toEqual([]);
     expect(r.err).toContain(message);
     expect(r.err).toContain("IDs reales:");
+  });
+
+  describe("datos (CC-F6-02b-FIX): duplicados = error, restos = aviso; solo GET", () => {
+    const AF = TABLES.asientos.fields;
+    const asiento = (id: string, createdTime: string, estado: string, tesoreria: string[] = []) => ({ id, createdTime, fields: { [AF.estado]: estado, ...(tesoreria.length ? { [AF.tesoreria]: tesoreria } : {}) } });
+
+    it("un origen con dos Vigentes → 1, con el origen y los IDs (el último es el que gana)", async () => {
+      const asientos = [asiento("recA1", "2026-07-01T10:00:00.000Z", "Vigente", ["recT1"]), asiento("recA2", "2026-07-01T11:00:00.000Z", "Vigente", ["recT1"]), asiento("recA3", "2026-07-01T11:00:00.000Z", "Vigente", ["recT2"])];
+      const r = await run(fakeAirtable(fullBase(), fullParams(), { asientos }), true);
+      expect(r.code).toBe(1);
+      expect(r.writes).toEqual([]);
+      expect(r.err).toContain("Orígenes con más de un asiento Vigente");
+      expect(r.err).toContain("tesoreria recT1: recA1, recA2");
+      expect(r.err).not.toContain("recT2");
+    });
+
+    it("borradores huérfanos y líneas sueltas → avisos con los IDs, 0", async () => {
+      const asientos = [asiento("recB1", "2026-07-01T11:00:00.000Z", "Anulado"), asiento("recB2", "2026-07-01T11:58:00.000Z", "Anulado"), asiento("recV1", "2026-07-01T10:00:00.000Z", "Vigente", ["recT1"])];
+      const lineas = [{ id: "recL1", createdTime: "2026-07-01T10:00:00.000Z", fields: {} }];
+      const r = await run(fakeAirtable(fullBase(), fullParams(), { asientos, lineas }), true);
+      expect(r.code).toBe(0);
+      expect(r.writes).toEqual([]);
+      expect(r.out).toContain("⚠ Borrador huérfano (Anulado, sin vincular, de más de 10 minutos): recB1");
+      expect(r.out).not.toContain("recB2");
+      expect(r.out).toContain("⚠ Línea de asiento sin asiento: recL1");
+      expect(r.out).toContain("ningún origen con más de un asiento Vigente (hay avisos arriba)");
+    });
+
+    it("sin datos → 0 sin avisos; sin --verify no se revisan los datos", async () => {
+      const ok = await run(fakeAirtable(fullBase(), fullParams()), true);
+      expect(ok.out).toContain("✔ Datos: 0 asientos y 0 líneas");
+      const dup = [asiento("recA1", "2026-07-01T10:00:00.000Z", "Vigente", ["recT1"]), asiento("recA2", "2026-07-01T11:00:00.000Z", "Vigente", ["recT1"])];
+      expect((await run(fakeAirtable(fullBase(), fullParams(), { asientos: dup }), false)).code).toBe(0);
+    });
   });
 
   it("Parámetros: falta uno o tiene otro valor → 1, solo GET", async () => {

@@ -4,12 +4,13 @@ import { getAirtableClient, type AirtableRecord, type Fields } from "@/lib/airta
 import { or, recordIdIs } from "@/lib/airtable/formula";
 import { invalidFieldIds } from "@/lib/airtable/payload";
 import { TABLES } from "@/lib/airtable/schema";
-import { Compensation, WRITE_MESSAGES } from "@/lib/abm/server/compensation";
+import { WRITE_MESSAGES } from "@/lib/abm/server/compensation";
 import { toCents } from "@/lib/ventas-compras/money";
 
 import {
   claseDeLineas,
   validarAsiento,
+  validarCuentas,
   validarVinculosAsiento,
   type CuentaContable,
   type Linea,
@@ -17,24 +18,41 @@ import {
   type ReglaAsiento,
   type VinculosAsiento,
 } from "../asientos";
+import { elegirVigente } from "../integridad";
 import { esFechaIso, numerarAsientos, PARAM_CIERRE_EJERCICIO } from "../numeracion";
 import { verificarMesAbierto } from "./cierre";
 
 /**
- * Escritura de asientos (CC-F6-02b). Airtable no tiene transacciones: se usa la compensación de
- * lib/abm/server/compensation.ts (cada paso anota cómo deshacerse) y una verificación posterior
- * fail-closed, como en Maestros y en las transferencias de Tesorería.
+ * Escritura de asientos (CC-F6-02b, CC-F6-02b-FIX).
  *
  * Invariante: un registro de origen (Venta, Compra o movimiento de Tesorería) tiene a lo sumo UN
- * asiento Vigente, y regenerarlo nunca lo deja con cero ni con dos.
+ * asiento Vigente. Airtable no tiene transacciones ni locks, y NO se asume que un PATCH de varios
+ * registros se aplique entero o nada (no está documentado). Por eso:
  *
- * Cómo se arma un asiento, en este orden:
- * 1. se crea el asiento como «Anulado» y SIN el link al origen (si el proceso se corta, lo que
- *    queda es un Anulado suelto: no cuenta en los libros ni para el origen);
+ * - Las tres escrituras se serializan por origen dentro del proceso (`porOrigen`). Eso cubre solo los
+ *   pedidos que atiende la misma instancia; dos instancias en el mismo instante todavía pueden
+ *   intercalarse.
+ * - Después de cada escritura que cambia qué asiento es Vigente se RELEE el origen y se actúa según lo
+ *   que de verdad quedó (no según lo que se mandó). Si hay más de un Vigente se converge con «gana el
+ *   más nuevo» (`reconciliarOrigen`, regla pura `elegirVigente`).
+ * - Nunca se restaura a ciegas: antes de volver a Vigente un asiento anterior se relee el origen, y si
+ *   hay otro Vigente (que no sea el que se deshace) no se restaura → 409.
+ *
+ * Cómo se arma un asiento:
+ * 1. se crea el asiento como «Anulado» y SIN el link al origen (un borrador: no cuenta en los libros);
  * 2. se crean las líneas en lotes de 10, a no más de 4 pedidos por segundo;
- * 3. en UN pedido se lo pasa a Vigente y se lo vincula con el origen (al regenerar, en el mismo
- *    pedido el anterior pasa a Anulado y se desvincula);
- * 4. verificación: se relee el asiento, sus líneas y el origen. Si no cierra, se deshace todo.
+ * 3. se releen las cuentas usadas y se vuelven a correr sus reglas (3 a 6): si cambiaron → 409;
+ * 4. se lo pasa a Vigente y se lo vincula (al regenerar, en el mismo pedido el anterior pasa a Anulado
+ *    y se desvincula; cualquier combinación aplicada se resuelve releyendo);
+ * 5. verificación: el asiento y CADA línea tal como se mandaron (Cuenta, Debe, Haber, Moneda original,
+ *    Importe en moneda original, TC, Orden), y la convergencia del origen.
+ *
+ * Contrato ante fallas (fail-closed): nunca queda Vigente un asiento a medio armar; se deshace lo que
+ * se SABE que se creó (también las líneas que un create aplicó aunque respondió con error: se releen
+ * desde el borrador); lo que no se puede deshacer se loguea solo por ID de registro y queda detectable
+ * con `npm run setup:asientos -- --verify` (orígenes con más de un Vigente = error; borradores
+ * huérfanos y líneas sueltas = aviso). No se promete un rollback total: un create de asiento que
+ * Airtable aplicó pero respondió con error deja un borrador que no conocemos (lo informa --verify).
  *
  * Todo pasa antes por verificarMesAbierto (server/cierre.ts).
  */
@@ -46,6 +64,7 @@ const PARAM = TABLES.parametros;
 
 export const MIN_INTERVALO_LINEAS_MS = 250;
 const IDS_POR_LECTURA = 50;
+const LOTE = 10;
 
 export type TablaOrigen = "ventas" | "compras" | "tesoreria";
 export interface OrigenRef {
@@ -60,6 +79,7 @@ const LINK: Record<TablaOrigen, { enAsiento: string; inverso: string; clave: key
   tesoreria: { enAsiento: A.fields.tesoreria, inverso: TABLES.tesoreria.fields.asientos, clave: "tesoreria" },
 };
 const LINKS_ASIENTO = [A.fields.venta, A.fields.compra, A.fields.tesoreria];
+const SIN_VINCULOS: Fields = { [A.fields.venta]: [], [A.fields.compra]: [], [A.fields.tesoreria]: [] };
 
 export interface AsientoInput {
   /** AAAA-MM-DD */
@@ -86,7 +106,8 @@ export type CodigoError =
   | "sinOrigen"
   | "yaTieneAsiento"
   | "sinAsiento"
-  | "inconsistente"
+  | "cuentaModificada"
+  | "concurrente"
   | "revertido"
   | "noVerificado"
   | "incompleto";
@@ -107,8 +128,10 @@ export const ASIENTO_SERVER_MESSAGES = {
   sinOrigen: "No encontramos el registro de origen. Puede que lo hayan borrado.",
   yaTieneAsiento: "Este registro ya tiene un asiento vigente. Para cambiarlo hay que regenerarlo.",
   sinAsiento: "Este registro no tiene un asiento vigente para regenerar.",
-  inconsistente: "Este registro tiene más de un asiento vigente. Avisá a un administrador.",
   origenDistinto: "El asiento nuevo tiene que estar vinculado con el mismo registro de origen.",
+  concurrente: "Otra operación cambió este registro al mismo tiempo. Recargá y probá de nuevo.",
+  cuentaCambio: (codigo: string, detalle: string) =>
+    `La cuenta ${codigo} cambió mientras se guardaba el asiento (${detalle}). Revisala y probá de nuevo.`,
   ...WRITE_MESSAGES,
 } as const;
 
@@ -119,12 +142,17 @@ const fallo = (status: FalloAsiento["status"], codigo: CodigoError, error: strin
   error,
   ...extra,
 });
+/** Logs solo con IDs de registro (nunca importes, cuentas por nombre ni datos personales). */
 const log = (msg: string, data: Record<string, unknown>) => console.error(`[contabilidad] ${msg}`, data);
 const text = (v: unknown) => (typeof v === "string" ? v : "");
 const ids = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 const chunk = <T>(items: readonly T[], size: number): T[][] => Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, i * size + size));
+const incompleto = (label: string, data: Record<string, unknown>): FalloAsiento => {
+  log(`${label}: ASIENTO INCOMPLETO (queda para --verify)`, data);
+  return fallo(500, "incompleto", ASIENTO_SERVER_MESSAGES.incompleto);
+};
 
-/** Espacia los pedidos de líneas: como máximo 4 por segundo. */
+/** Espacia pedidos de escritura en lote: como máximo 4 por segundo. */
 function ritmo(deps: Deps): () => Promise<void> {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const now = deps.now ?? Date.now;
@@ -137,13 +165,55 @@ function ritmo(deps: Deps): () => Promise<void> {
   };
 }
 
+/** Una lectura con un reintento; null si falla las dos veces. */
+async function conReintento<T>(leer: () => Promise<T>): Promise<T | null> {
+  for (let intento = 0; intento < 2; intento++) {
+    try {
+      return await leer();
+    } catch {
+      // se reintenta una vez
+    }
+  }
+  return null;
+}
+
+// ── Candado por origen (solo dentro de esta instancia) ───────────────────────
+
+const colas = new Map<string, Promise<void>>();
+
+/** Cantidad de orígenes con operaciones en curso (para tests: se limpia al quedar libre). */
+export function origenesOcupados(): number {
+  return colas.size;
+}
+
+/**
+ * Serializa las operaciones sobre un mismo origen dentro de ESTE proceso: una cadena de promesas por
+ * «tabla:ID». Dos instancias distintas no se ven entre sí (riesgo residual, ver AGENTS.md).
+ */
+async function porOrigen<T>(ref: OrigenRef | null, fn: () => Promise<T>): Promise<T> {
+  if (!ref) return fn();
+  const clave = `${ref.tabla}:${ref.id}`;
+  const previa = colas.get(clave) ?? Promise.resolve();
+  const actual = previa.then(fn);
+  const cola = actual.then(
+    () => undefined,
+    () => undefined,
+  );
+  colas.set(clave, cola);
+  try {
+    return await actual;
+  } finally {
+    if (colas.get(clave) === cola) colas.delete(clave);
+  }
+}
+
 // ── Lecturas ────────────────────────────────────────────────────────────────
 
-/** Cuentas del Plan de cuentas como las necesita validarAsiento. */
-export async function cargarCuentas(): Promise<CuentaContable[]> {
+const CAMPOS_CUENTA = [P.fields.codigo, P.fields.imputable, P.fields.estado, P.fields.moneda, P.fields.requiereUn, P.fields.requiereProyecto];
+
+function toCuenta(r: AirtableRecord): CuentaContable {
   const F = P.fields;
-  const records = await getAirtableClient().list(P.id, { fields: [F.codigo, F.imputable, F.estado, F.moneda, F.requiereUn, F.requiereProyecto] });
-  return records.map((r) => ({
+  return {
     id: r.id,
     codigo: text(r.fields[F.codigo]).trim(),
     imputable: r.fields[F.imputable] === true,
@@ -151,7 +221,12 @@ export async function cargarCuentas(): Promise<CuentaContable[]> {
     moneda: text(r.fields[F.moneda]) as CuentaContable["moneda"],
     requiereUN: r.fields[F.requiereUn] === true,
     requiereProyecto: r.fields[F.requiereProyecto] === true,
-  }));
+  };
+}
+
+/** Cuentas del Plan de cuentas como las necesita validarAsiento. */
+export async function cargarCuentas(): Promise<CuentaContable[]> {
+  return (await getAirtableClient().list(P.id, { fields: CAMPOS_CUENTA })).map(toCuenta);
 }
 
 export interface AsientoLeido {
@@ -198,6 +273,11 @@ async function leerPorIds(tableId: string, recordIds: readonly string[], fields:
   return out;
 }
 
+async function leerAsiento(id: string): Promise<AsientoLeido | null> {
+  const [r] = await leerPorIds(A.id, [id], CAMPOS_ASIENTO);
+  return r ? toAsiento(r) : null;
+}
+
 /**
  * Los asientos vinculados con un registro de origen (cualquier Estado), por el link inverso del
  * origen y confirmando el link en cada asiento. null = el registro de origen no existe.
@@ -214,14 +294,30 @@ export async function leerAsientosDeOrigen(ref: OrigenRef): Promise<AsientoLeido
 interface LineaLeida {
   id: string;
   asiento: string[];
+  cuenta: string[];
   debe: number;
   haber: number;
+  monedaOriginal: unknown;
+  importeOriginal: number | null;
+  tc: unknown;
+  orden: unknown;
 }
 
 async function leerLineas(lineaIds: readonly string[]): Promise<LineaLeida[]> {
-  const records = await leerPorIds(L.id, lineaIds, [L.fields.asiento, L.fields.debe, L.fields.haber]);
-  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? toCents(v) : 0);
-  return records.map((r) => ({ id: r.id, asiento: ids(r.fields[L.fields.asiento]), debe: num(r.fields[L.fields.debe]), haber: num(r.fields[L.fields.haber]) }));
+  const F = L.fields;
+  const records = await leerPorIds(L.id, lineaIds, [F.asiento, F.cuenta, F.debe, F.haber, F.monedaOriginal, F.importeMonedaOriginal, F.tc, F.orden]);
+  const cents = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? toCents(v) : null);
+  return records.map((r) => ({
+    id: r.id,
+    asiento: ids(r.fields[F.asiento]),
+    cuenta: ids(r.fields[F.cuenta]),
+    debe: cents(r.fields[F.debe]) ?? 0,
+    haber: cents(r.fields[F.haber]) ?? 0,
+    monedaOriginal: r.fields[F.monedaOriginal],
+    importeOriginal: cents(r.fields[F.importeMonedaOriginal]),
+    tc: r.fields[F.tc],
+    orden: r.fields[F.orden],
+  }));
 }
 
 export interface AsientoNumerado extends AsientoLeido {
@@ -249,12 +345,63 @@ export async function leerAsientosNumerados(): Promise<{ ok: true; data: Asiento
   return { ok: true, data };
 }
 
+// ── Convergencia ────────────────────────────────────────────────────────────
+
+export type Reconciliacion = { ok: true; vigente: string | null; anulados: string[] } | { ok: false; anulados: string[] };
+
+/**
+ * Converge un origen al invariante: si tiene más de un asiento Vigente, gana el más nuevo
+ * (`elegirVigente`: createdTime y después ID) y los demás pasan a Anulado y se desvinculan (lotes de
+ * 10, ≤ 4 pedidos/s). Después relee y exige exactamente un Vigente (o ninguno). Nunca lanza.
+ */
+export async function reconciliarOrigen(ref: OrigenRef, deps: Deps = {}): Promise<Reconciliacion> {
+  const link = LINK[ref.tabla].enAsiento;
+  const turno = ritmo(deps);
+  const anulados: string[] = [];
+  for (let intento = 0; intento < 3; intento++) {
+    const asientos = await conReintento(() => leerAsientosDeOrigen(ref));
+    if (asientos === null) {
+      log("reconciliarOrigen: no se pudo leer el origen", { origen: ref.id });
+      return { ok: false, anulados };
+    }
+    const { ganador, perdedores } = elegirVigente(asientos);
+    if (perdedores.length === 0) return { ok: true, vigente: ganador, anulados };
+    if (intento === 2) {
+      log("reconciliarOrigen: siguen quedando varios Vigentes", { origen: ref.id, ganador, perdedores });
+      return { ok: false, anulados };
+    }
+    log("reconciliarOrigen: más de un Vigente, gana el más nuevo", { origen: ref.id, ganador, perdedores });
+    for (const lote of chunk(perdedores, LOTE)) {
+      await turno();
+      try {
+        await getAirtableClient().update(
+          A.id,
+          lote.map((id) => ({ id, fields: { [A.fields.estado]: "Anulado", [link]: [] } })),
+          { returnFields: [] },
+        );
+        anulados.push(...lote);
+      } catch {
+        // lo decide la relectura
+      }
+    }
+  }
+  return { ok: false, anulados };
+}
+
+/** Converge y, si no se pudo, lo deja en el log (lo detecta --verify). */
+async function converger(ref: OrigenRef | null, deps: Deps, label: string): Promise<Reconciliacion | null> {
+  if (!ref) return null;
+  const r = await reconciliarOrigen(ref, deps);
+  if (!r.ok) log(`${label}: el origen no convergió (queda para --verify)`, { origen: ref.id, anulados: r.anulados });
+  return r;
+}
+
 // ── Armado y validación ─────────────────────────────────────────────────────
 
-function origenDe(v: VinculosAsiento): OrigenRef | null {
-  if (v.venta[0]) return { tabla: "ventas", id: v.venta[0] };
-  if (v.compra[0]) return { tabla: "compras", id: v.compra[0] };
-  if (v.tesoreria[0]) return { tabla: "tesoreria", id: v.tesoreria[0] };
+function origenDe(v: VinculosAsiento | undefined): OrigenRef | null {
+  if (v?.venta?.[0]) return { tabla: "ventas", id: v.venta[0] };
+  if (v?.compra?.[0]) return { tabla: "compras", id: v.compra[0] };
+  if (v?.tesoreria?.[0]) return { tabla: "tesoreria", id: v.tesoreria[0] };
   return null;
 }
 
@@ -282,9 +429,10 @@ function camposLinea(asientoId: string, l: Linea): Fields {
 interface Preparado {
   ref: OrigenRef | null;
   asiento: Fields;
-  lineas: Fields[];
-  /** Lo que pasa el asiento a Vigente y lo vincula (y cómo volver atrás). */
-  activar: { fields: Fields; previous: Fields };
+  /** Lo que pasa el asiento a Vigente y lo vincula. */
+  activar: Fields;
+  /** Las cuentas como se validaron (para comparar con la relectura). */
+  cuentas: Map<string, CuentaContable>;
 }
 
 /** Valida todo (sin escribir) y arma los payloads. */
@@ -306,86 +454,232 @@ async function preparar(input: AsientoInput, actor: Actor): Promise<Preparado | 
     [A.fields.clase]: claseDeLineas(input.lineas, cuentas),
     [A.fields.creadoPor]: actor.email,
   };
-  const activar = ref
-    ? { fields: { [A.fields.estado]: "Vigente", [LINK[ref.tabla].enAsiento]: [ref.id] }, previous: { [A.fields.estado]: "Anulado", [LINK[ref.tabla].enAsiento]: [] } }
-    : { fields: { [A.fields.estado]: "Vigente" }, previous: { [A.fields.estado]: "Anulado" } };
+  const activar: Fields = ref ? { [A.fields.estado]: "Vigente", [LINK[ref.tabla].enAsiento]: [ref.id] } : { [A.fields.estado]: "Vigente" };
   const lineas = input.lineas.map((l) => camposLinea("recXXXXXXXXXXXXXX", l));
-  const bad = [...invalidFieldIds(A.id, asiento), ...invalidFieldIds(A.id, activar.fields), ...lineas.flatMap((f) => invalidFieldIds(L.id, f))];
+  const bad = [...invalidFieldIds(A.id, asiento), ...invalidFieldIds(A.id, activar), ...invalidFieldIds(A.id, SIN_VINCULOS), ...lineas.flatMap((f) => invalidFieldIds(L.id, f))];
   if (bad.length > 0) {
     log("Payload inválido (bug del servidor)", { campos: [...new Set(bad)] });
     return fallo(500, "incompleto", ASIENTO_SERVER_MESSAGES.incompleto);
   }
-  return { ref, asiento, lineas, activar };
-}
-
-/** Crea el asiento (Anulado, sin vincular) y sus líneas, anotando cada paso en `tx`. Devuelve el ID. */
-async function crearBorrador(tx: Compensation, p: Preparado, input: AsientoInput, deps: Deps): Promise<string> {
-  const asientoId = await tx.create(A.id, p.asiento);
-  const turno = ritmo(deps);
-  const lineas = input.lineas.map((l) => camposLinea(asientoId, l));
-  for (const lote of chunk(lineas, 10)) {
-    await turno();
-    await tx.createMany(L.id, lote);
-  }
-  return asientoId;
+  const usadas = new Set(input.lineas.map((l) => l.cuenta));
+  return { ref, asiento, activar, cuentas: new Map(cuentas.filter((c) => usadas.has(c.id)).map((c) => [c.id, c])) };
 }
 
 /**
- * Verificación posterior: el asiento es Vigente, está vinculado con el origen (y con nada más), tiene
- * exactamente las `n` líneas esperadas, todas suyas y balanceadas, y el origen tiene exactamente UN
- * asiento Vigente: este. Devuelve el motivo del fallo o null. Si la lectura falla, lanza.
+ * Relee las cuentas que usan las líneas y vuelve a correr las reglas 3 a 6 con esos datos. Si alguna
+ * cambió y ya no cumple → 409 con el código de la cuenta. Si no se pueden leer → 503.
  */
-async function verificar(asientoId: string, ref: OrigenRef | null, n: number): Promise<string | null> {
-  const [record] = await leerPorIds(A.id, [asientoId], CAMPOS_ASIENTO);
-  if (!record) return "asiento";
-  const a = toAsiento(record);
-  if (a.estado !== "Vigente") return "estado";
-  const vinculos = [...a.venta, ...a.compra, ...a.tesoreria];
-  if (ref ? vinculos.length !== 1 || a[LINK[ref.tabla].clave][0] !== ref.id : vinculos.length !== 0) return "vinculo";
-  if (a.lineas.length !== n) return "lineas";
-  const lineas = await leerLineas(a.lineas);
-  if (lineas.length !== n || lineas.some((l) => l.asiento.length !== 1 || l.asiento[0] !== asientoId)) return "lineas";
-  if (lineas.reduce((s, l) => s + l.debe, 0) !== lineas.reduce((s, l) => s + l.haber, 0)) return "balance";
-  if (ref) {
-    const delOrigen = await leerAsientosDeOrigen(ref);
-    const vigentes = (delOrigen ?? []).filter((x) => x.estado === "Vigente");
-    if (vigentes.length !== 1 || vigentes[0].id !== asientoId) return "unVigente";
+async function revalidarCuentas(p: Preparado, input: AsientoInput): Promise<FalloAsiento | null> {
+  const frescas = await conReintento(async () => (await leerPorIds(P.id, [...p.cuentas.keys()], CAMPOS_CUENTA)).map(toCuenta));
+  if (frescas === null) return fallo(503, "noVerificado", ASIENTO_SERVER_MESSAGES.noVerificado);
+  const r = validarCuentas(input.lineas, input.origen, frescas);
+  if (r.ok) return null;
+  const porId = new Map(frescas.map((c) => [c.id, c]));
+  const cambiada = [...p.cuentas.values()].find((c) => JSON.stringify(c) !== JSON.stringify(porId.get(c.id) ?? null));
+  const deLinea = r.linea ? p.cuentas.get(input.lineas[r.linea - 1].cuenta) : undefined;
+  const codigo = deLinea?.codigo ?? cambiada?.codigo ?? [...p.cuentas.values()].map((c) => c.codigo).join(", ");
+  return fallo(409, "cuentaModificada", ASIENTO_SERVER_MESSAGES.cuentaCambio(codigo, r.error));
+}
+
+// ── Borrador ────────────────────────────────────────────────────────────────
+
+/** Lo que se SABE que se creó (los IDs que Airtable devolvió). */
+interface Borrador {
+  asiento: string | null;
+  lineas: string[];
+}
+
+/** Crea el asiento (Anulado, sin vincular) y sus líneas. Si falla, lanza (los IDs conocidos quedan en `b`). */
+async function crearBorrador(b: Borrador, p: Preparado, input: AsientoInput, deps: Deps): Promise<void> {
+  const client = getAirtableClient();
+  const [creado] = await client.create(A.id, [p.asiento], { returnFields: [] });
+  b.asiento = creado.id;
+  const turno = ritmo(deps);
+  for (const lote of chunk(
+    input.lineas.map((l) => camposLinea(creado.id, l)),
+    LOTE,
+  )) {
+    await turno();
+    const creadas = await client.create(L.id, lote, { returnFields: [] });
+    b.lineas.push(...creadas.map((r) => r.id));
   }
+}
+
+/**
+ * Borra un borrador (que ya NO es Vigente ni está vinculado): relee sus líneas desde el asiento (así
+ * se borran también las que un create aplicó aunque respondió con error) y borra todo con relectura
+ * y un reintento. Lo que no se puede borrar se loguea por ID. Nunca lanza.
+ */
+async function descartarBorrador(b: Borrador, deps: Deps, label: string): Promise<boolean> {
+  if (!b.asiento) {
+    if (b.lineas.length === 0) {
+      log(`${label}: el alta del asiento falló; si Airtable igual lo creó, queda como borrador huérfano (Anulado, sin vincular: lo informa --verify)`, { asiento: null });
+    }
+    return true;
+  }
+  const leido = await conReintento(() => leerAsiento(b.asiento!));
+  const lineas = [...new Set([...b.lineas, ...(leido?.lineas ?? [])])];
+  const r = await borrarRegistros(lineas, [b.asiento], deps);
+  if (!r.ok) log(`${label}: quedaron registros del borrador sin borrar (Anulados y sin vincular)`, { ids: r.quedan });
+  return r.ok;
+}
+
+/** Pasa un asiento propio a Anulado y lo desvincula (un registro), con relectura y un reintento. */
+async function anular(id: string): Promise<boolean> {
+  for (let intento = 0; intento < 2; intento++) {
+    try {
+      await getAirtableClient().update(A.id, [{ id, fields: { [A.fields.estado]: "Anulado", ...SIN_VINCULOS } }], { returnFields: [] });
+    } catch {
+      // lo decide la relectura
+    }
+    const a = await conReintento(() => leerAsiento(id));
+    if (a && a.estado !== "Vigente" && a.venta.length + a.compra.length + a.tesoreria.length === 0) return true;
+  }
+  return false;
+}
+
+type Restauracion = "intacto" | "restaurado" | "conflicto" | "fallo";
+
+/**
+ * Vuelve a Vigente el asiento anterior de un origen SOLO si es seguro: relee el origen y, si hay algún
+ * Vigente que no sea el anterior ni el que se está deshaciendo, no restaura («conflicto»). Si el
+ * anterior sigue Vigente no hace nada («intacto»).
+ */
+async function restaurarSiSeguro(ref: OrigenRef, anteriorId: string, deshaciendo: string, label: string): Promise<Restauracion> {
+  const link = LINK[ref.tabla].enAsiento;
+  const asientos = await conReintento(() => leerAsientosDeOrigen(ref));
+  if (asientos === null) {
+    log(`${label}: no se pudo releer el origen antes de restaurar; no se restaura`, { origen: ref.id, anterior: anteriorId });
+    return "fallo";
+  }
+  const vigentes = asientos.filter((a) => a.estado === "Vigente" && a.id !== deshaciendo);
+  if (vigentes.some((a) => a.id !== anteriorId)) {
+    log(`${label}: otro asiento Vigente apareció en el origen; no se restaura el anterior`, { origen: ref.id, anterior: anteriorId, vigentes: vigentes.map((a) => a.id) });
+    return "conflicto";
+  }
+  if (vigentes.some((a) => a.id === anteriorId)) return "intacto";
+  for (let intento = 0; intento < 2; intento++) {
+    try {
+      await getAirtableClient().update(A.id, [{ id: anteriorId, fields: { [A.fields.estado]: "Vigente", [link]: [ref.id] } }], { returnFields: [] });
+    } catch {
+      // lo decide la relectura
+    }
+    const ahora = await conReintento(() => leerAsientosDeOrigen(ref));
+    const v = (ahora ?? []).filter((a) => a.estado === "Vigente" && a.id !== deshaciendo);
+    if (ahora && v.length === 1 && v[0].id === anteriorId) return "restaurado";
+    if (v.some((a) => a.id !== anteriorId)) return "conflicto";
+  }
+  log(`${label}: no se pudo restaurar el asiento anterior`, { origen: ref.id, anterior: anteriorId });
+  return "fallo";
+}
+
+/**
+ * Verifica el asiento propio ya Vigente: vinculado solo con su origen, con exactamente las líneas
+ * creadas y cada una igual a lo que se mandó (Cuenta, Debe, Haber, Moneda original, Importe en moneda
+ * original, TC, Orden), y balanceado. Devuelve el motivo o null. Si una lectura falla, lanza.
+ */
+async function verificarPropio(propio: AsientoLeido, ref: OrigenRef | null, b: Borrador, esperadas: readonly Linea[]): Promise<string | null> {
+  const vinculos = [...propio.venta, ...propio.compra, ...propio.tesoreria];
+  if (ref ? vinculos.length !== 1 || propio[LINK[ref.tabla].clave][0] !== ref.id : vinculos.length !== 0) return "vinculo";
+  if (b.lineas.length !== esperadas.length || propio.lineas.length !== b.lineas.length || propio.lineas.some((id) => !b.lineas.includes(id))) return "lineas";
+  const leidas = await leerLineas(b.lineas);
+  if (leidas.length !== esperadas.length) return "lineas";
+  const porId = new Map(b.lineas.map((id, i) => [id, esperadas[i]]));
+  for (const l of leidas) {
+    const e = porId.get(l.id);
+    if (!e) return "lineas";
+    const igual =
+      l.asiento.length === 1 &&
+      l.asiento[0] === propio.id &&
+      l.cuenta.length === 1 &&
+      l.cuenta[0] === e.cuenta &&
+      l.debe === e.debe &&
+      l.haber === e.haber &&
+      l.monedaOriginal === e.monedaOriginal &&
+      l.importeOriginal === e.importeOriginal &&
+      l.tc === e.tc &&
+      l.orden === e.orden;
+    if (!igual) return `linea:${e.orden}`;
+  }
+  if (leidas.reduce((s, l) => s + l.debe, 0) !== leidas.reduce((s, l) => s + l.haber, 0)) return "balance";
   return null;
 }
 
-/** Deshace `tx` y responde 503 (revertido) o 500 (incompleto, con los IDs en el log). */
-async function deshacer(tx: Compensation, motivo: string, codigo: "revertido" | "noVerificado"): Promise<FalloAsiento> {
-  const recordIds = tx.recordIds;
-  const ok = await tx.rollback();
-  if (ok) {
-    log(`${motivo}: revertido`, { ids: recordIds });
-    return fallo(503, codigo, codigo === "revertido" ? ASIENTO_SERVER_MESSAGES.revertido : ASIENTO_SERVER_MESSAGES.noVerificado);
+/**
+ * Después del pedido que activa el asiento (y, al regenerar, anula el anterior) se resuelve según lo
+ * que de verdad quedó, sin suponer que el pedido se aplicó entero o nada:
+ * - el propio no quedó Vigente (no se aplicó, o solo se aplicó lo del anterior): se restaura el
+ *   anterior si hace falta y es seguro, y se borra el borrador → 503 (409 si otra operación ganó);
+ * - el propio quedó Vigente pero no es lo que se mandó: se anula, se restaura el anterior si es
+ *   seguro y se borra → 503 (409 si otra operación ganó);
+ * - el propio quedó Vigente y bien: el origen converge (gana el más nuevo); si ganó otro más nuevo, el
+ *   propio quedó anulado y se borra → 409.
+ */
+async function resolverActivacion(b: Borrador, p: Preparado, input: AsientoInput, deps: Deps, anteriorId: string | null, label: string): Promise<ResultadoAsiento<{ id: string }>> {
+  const id = b.asiento!;
+  const ref = p.ref;
+  const propio = await conReintento(() => leerAsiento(id));
+  if (!propio) {
+    // Sin relectura no se sabe qué quedó. En un alta (sin anterior) borrar lo propio es seguro: el origen
+    // vuelve a cero Vigentes, que es de donde partió. Al regenerar no se toca nada (no se restaura a ciegas).
+    if (!anteriorId) await borrarRegistros(b.lineas, [id], deps);
+    return incompleto(label, { asiento: id, lineas: b.lineas, anterior: anteriorId });
   }
-  log(`${motivo}: ASIENTO INCOMPLETO, falló la compensación (registros huérfanos)`, { ids: recordIds });
-  return fallo(500, "incompleto", ASIENTO_SERVER_MESSAGES.incompleto);
-}
 
-async function correrVerificacion(tx: Compensation, asientoId: string, ref: OrigenRef | null, n: number, label: string): Promise<FalloAsiento | null> {
+  const deshacer = async (codigo: "revertido" | "noVerificado"): Promise<FalloAsiento> => {
+    const restauracion: Restauracion = ref && anteriorId ? await restaurarSiSeguro(ref, anteriorId, id, label) : "intacto";
+    await descartarBorrador(b, deps, label);
+    const conv = await converger(ref, deps, label);
+    if (restauracion === "conflicto") return fallo(409, "concurrente", ASIENTO_SERVER_MESSAGES.concurrente);
+    if (restauracion === "fallo" || (conv && !conv.ok)) return incompleto(label, { asiento: id, anterior: anteriorId });
+    return fallo(503, codigo, ASIENTO_SERVER_MESSAGES[codigo]);
+  };
+
+  if (propio.estado !== "Vigente") return deshacer("revertido");
+
   let motivo: string | null;
   try {
-    motivo = await verificar(asientoId, ref, n);
+    motivo = await verificarPropio(propio, ref, b, input.lineas);
   } catch {
-    motivo = "lectura";
+    try {
+      const otra = await leerAsiento(id);
+      motivo = otra ? await verificarPropio(otra, ref, b, input.lineas) : "asiento";
+    } catch {
+      motivo = "lectura";
+    }
   }
-  if (!motivo) return null;
-  log(`${label}: verificación posterior fallida`, { asiento: asientoId, motivo });
-  return deshacer(tx, label, "noVerificado");
+  if (motivo) {
+    log(`${label}: verificación posterior fallida`, { asiento: id, motivo });
+    if (!(await anular(id))) return incompleto(label, { asiento: id, lineas: b.lineas, anterior: anteriorId });
+    return deshacer("noVerificado");
+  }
+
+  if (ref) {
+    const conv = await converger(ref, deps, label);
+    if (!conv || !conv.ok) return incompleto(label, { asiento: id, anterior: anteriorId });
+    if (conv.vigente !== id) {
+      // Ganó otro asiento más nuevo (otra instancia): el propio quedó Anulado y desvinculado.
+      log(`${label}: otra operación ganó en el mismo origen`, { origen: ref.id, asiento: id, vigente: conv.vigente });
+      await descartarBorrador(b, deps, label);
+      return fallo(409, "concurrente", ASIENTO_SERVER_MESSAGES.concurrente);
+    }
+  }
+  return { ok: true, data: { id } };
 }
 
 // ── Escrituras ──────────────────────────────────────────────────────────────
 
 /**
  * Guarda un asiento nuevo. Valida todo antes de escribir (400). Si el origen ya tiene un asiento
- * Vigente → 409 `yaTieneAsiento` sin escribir nada. Fail-closed: cualquier error o verificación
- * fallida deshace todo.
+ * Vigente → 409 `yaTieneAsiento` sin escribir nada. Si una cuenta cambió en el medio → 409
+ * `cuentaModificada`. Fail-closed: ante cualquier falla nunca queda Vigente un asiento a medio armar.
  */
 export async function guardarAsiento(input: AsientoInput, actor: Actor, deps: Deps = {}): Promise<ResultadoAsiento<{ id: string; lineas: number }>> {
+  return porOrigen(origenDe(input.vinculos), () => guardar(input, actor, deps));
+}
+
+async function guardar(input: AsientoInput, actor: Actor, deps: Deps): Promise<ResultadoAsiento<{ id: string; lineas: number }>> {
+  const label = "guardarAsiento";
   const mes = await verificarMesAbierto(input.fecha);
   if (!mes.ok) return fallo(409, "mesCerrado", mes.error);
   const p = await preparar(input, actor);
@@ -396,27 +690,33 @@ export async function guardarAsiento(input: AsientoInput, actor: Actor, deps: De
     if (existentes.some((a) => a.estado === "Vigente")) return fallo(409, "yaTieneAsiento", ASIENTO_SERVER_MESSAGES.yaTieneAsiento);
   }
 
-  const tx = new Compensation();
-  let asientoId: string;
+  const b: Borrador = { asiento: null, lineas: [] };
   try {
-    asientoId = await crearBorrador(tx, p, input, deps);
-    await tx.update(A.id, [{ id: asientoId, ...p.activar }]);
+    await crearBorrador(b, p, input, deps);
   } catch {
-    return deshacer(tx, "guardarAsiento", "revertido");
+    await descartarBorrador(b, deps, label);
+    return fallo(503, "revertido", ASIENTO_SERVER_MESSAGES.revertido);
   }
-  const fallido = await correrVerificacion(tx, asientoId, p.ref, input.lineas.length, "guardarAsiento");
-  if (fallido) return fallido;
-  return { ok: true, data: { id: asientoId, lineas: input.lineas.length } };
+  const cambio = await revalidarCuentas(p, input);
+  if (cambio) {
+    await descartarBorrador(b, deps, label);
+    return cambio;
+  }
+  try {
+    await getAirtableClient().update(A.id, [{ id: b.asiento!, fields: p.activar }], { returnFields: [] });
+  } catch {
+    // puede haberse aplicado igual: lo decide la relectura
+  }
+  const r = await resolverActivacion(b, p, input, deps, null, label);
+  return r.ok ? { ok: true, data: { id: r.data.id, lineas: input.lineas.length } } : r;
 }
 
 /**
- * Reemplaza el asiento Vigente de un origen por uno nuevo. El nuevo se arma completo (Anulado, sin
- * vincular; si falla, se borra y el anterior ni se tocó). Después, en UN pedido, el anterior pasa a
- * Anulado y se desvincula y el nuevo pasa a Vigente y se vincula. Si ese pedido o la verificación
- * fallan, se vuelve al anterior y se relee: el nuevo se borra solo si el anterior quedó como único
- * Vigente; si no se puede confirmar, no se borra nada (500). El origen queda siempre con exactamente
- * un Vigente. Al final se borran el anterior y sus líneas; si eso falla quedan Anulados y
- * desvinculados (se loguean).
+ * Reemplaza el asiento Vigente de un origen por uno nuevo. El nuevo se arma completo como borrador;
+ * después, en un pedido, el anterior pasa a Anulado y se desvincula y el nuevo pasa a Vigente y se
+ * vincula. Ese pedido puede aplicarse entero, en parte o nada (y responder con error igual): se relee
+ * y se resuelve (`resolverActivacion`). Si el origen tenía varios Vigentes, primero converge. Al final
+ * se borran el anterior y sus líneas; si eso falla quedan Anulados y desvinculados (log + --verify).
  */
 export async function regenerarAsiento(
   ref: OrigenRef,
@@ -424,13 +724,23 @@ export async function regenerarAsiento(
   actor: Actor,
   deps: Deps = {},
 ): Promise<ResultadoAsiento<{ id: string; anterior: string; limpieza: "ok" | "pendiente" }>> {
+  return porOrigen(ref, () => regenerar(ref, input, actor, deps));
+}
+
+async function regenerar(ref: OrigenRef, input: AsientoInput, actor: Actor, deps: Deps): Promise<ResultadoAsiento<{ id: string; anterior: string; limpieza: "ok" | "pendiente" }>> {
+  const label = "regenerarAsiento";
   const destino = origenDe(input.vinculos);
   if (!destino || destino.tabla !== ref.tabla || destino.id !== ref.id) return fallo(400, "vinculos", ASIENTO_SERVER_MESSAGES.origenDistinto);
-  const existentes = await leerAsientosDeOrigen(ref);
+  let existentes = await leerAsientosDeOrigen(ref);
   if (existentes === null) return fallo(404, "sinOrigen", ASIENTO_SERVER_MESSAGES.sinOrigen);
+  if (existentes.filter((a) => a.estado === "Vigente").length > 1) {
+    const conv = await converger(ref, deps, label);
+    if (!conv?.ok) return incompleto(label, { origen: ref.id });
+    existentes = (await leerAsientosDeOrigen(ref)) ?? [];
+  }
   const vigentes = existentes.filter((a) => a.estado === "Vigente");
   if (vigentes.length === 0) return fallo(404, "sinAsiento", ASIENTO_SERVER_MESSAGES.sinAsiento);
-  if (vigentes.length > 1) return fallo(409, "inconsistente", ASIENTO_SERVER_MESSAGES.inconsistente);
+  if (vigentes.length > 1) return fallo(409, "concurrente", ASIENTO_SERVER_MESSAGES.concurrente);
   const anterior = vigentes[0];
   for (const fecha of [anterior.fecha ?? "", input.fecha]) {
     const mes = await verificarMesAbierto(fecha);
@@ -439,93 +749,60 @@ export async function regenerarAsiento(
   const p = await preparar(input, actor);
   if ("ok" in p) return p;
 
-  const link = LINK[ref.tabla].enAsiento;
-  // 1-2. El nuevo, completo, como Anulado y sin vincular: si falla, el anterior ni se tocó.
-  const tx = new Compensation();
-  let asientoId: string;
+  const b: Borrador = { asiento: null, lineas: [] };
   try {
-    asientoId = await crearBorrador(tx, p, input, deps);
+    await crearBorrador(b, p, input, deps);
   } catch {
-    return deshacer(tx, "regenerarAsiento", "revertido");
+    await descartarBorrador(b, deps, label);
+    return fallo(503, "revertido", ASIENTO_SERVER_MESSAGES.revertido);
   }
-
-  // 3-4. El cambio de Vigente en UN pedido, y la verificación.
-  const client = getAirtableClient();
-  let motivo: string | null = null;
-  try {
-    await client.update(
-      A.id,
-      [
-        { id: anterior.id, fields: { [A.fields.estado]: "Anulado", [link]: [] } },
-        { id: asientoId, fields: p.activar.fields },
-      ],
-      { returnFields: [] },
-    );
-    try {
-      motivo = await verificar(asientoId, ref, input.lineas.length);
-    } catch {
-      motivo = "lectura";
-    }
-  } catch {
-    motivo = "cambio"; // puede haberse aplicado igual: lo decide la relectura
+  const cambio = await revalidarCuentas(p, input);
+  if (cambio) {
+    await descartarBorrador(b, deps, label);
+    return cambio;
   }
-  if (motivo) return volverAlAnterior(tx, ref, anterior.id, asientoId, p, motivo);
-
-  const limpio = await borrarRegistros(anterior.lineas, [anterior.id], deps);
-  if (!limpio.ok) log("regenerarAsiento: el asiento anterior quedó Anulado y desvinculado sin borrar", { ids: limpio.quedan });
-  return { ok: true, data: { id: asientoId, anterior: anterior.id, limpieza: limpio.ok ? "ok" : "pendiente" } };
-}
-
-/**
- * Falló el cambio de Vigente o su verificación: se vuelve al anterior (idempotente) y se relee el
- * origen. Solo si el anterior quedó como ÚNICO Vigente se borra el nuevo (→ 503). Si no se puede
- * confirmar, no se borra nada: con el cambio aplicado el único Vigente es el nuevo, sin aplicar es el
- * anterior; nunca cero ni dos. → 500 con los IDs en el log.
- */
-async function volverAlAnterior(tx: Compensation, ref: OrigenRef, anteriorId: string, nuevoId: string, p: Preparado, motivo: string): Promise<FalloAsiento> {
   const link = LINK[ref.tabla].enAsiento;
-  log("regenerarAsiento: cambio de Vigente no verificado", { asiento: nuevoId, anterior: anteriorId, motivo });
-  let restaurado = true;
   try {
     await getAirtableClient().update(
       A.id,
       [
-        { id: anteriorId, fields: { [A.fields.estado]: "Vigente", [link]: [ref.id] } },
-        { id: nuevoId, fields: p.activar.previous },
+        { id: anterior.id, fields: { [A.fields.estado]: "Anulado", [link]: [] } },
+        { id: b.asiento!, fields: p.activar },
       ],
       { returnFields: [] },
     );
   } catch {
-    restaurado = false;
+    // entero, en parte o nada: lo decide la relectura
   }
-  let vigentes: string[] | null = null;
-  try {
-    vigentes = ((await leerAsientosDeOrigen(ref)) ?? []).filter((a) => a.estado === "Vigente").map((a) => a.id);
-  } catch {
-    vigentes = null;
+  const r = await resolverActivacion(b, p, input, deps, anterior.id, label);
+  if (!r.ok) return r;
+
+  // El anterior perdió (está Anulado y desvinculado): se borra con sus líneas.
+  const viejo = await conReintento(() => leerAsiento(anterior.id));
+  let limpio = false;
+  if (viejo && viejo.estado !== "Vigente" && viejo.venta.length + viejo.compra.length + viejo.tesoreria.length === 0) {
+    const borrado = await borrarRegistros(viejo.lineas, [viejo.id], deps);
+    limpio = borrado.ok;
+    if (!borrado.ok) log(`${label}: el asiento anterior quedó Anulado y desvinculado sin borrar`, { ids: borrado.quedan });
+  } else if (!viejo) {
+    log(`${label}: no se pudo releer el asiento anterior para borrarlo`, { anterior: anterior.id });
   }
-  if (vigentes && vigentes.length === 1 && vigentes[0] === anteriorId) {
-    const borrado = await tx.rollback();
-    if (!borrado) log("regenerarAsiento: el asiento nuevo quedó Anulado y desvinculado sin borrar", { ids: tx.recordIds });
-    return fallo(503, motivo === "cambio" ? "revertido" : "noVerificado", motivo === "cambio" ? ASIENTO_SERVER_MESSAGES.revertido : ASIENTO_SERVER_MESSAGES.noVerificado);
-  }
-  log("regenerarAsiento: ASIENTO INCOMPLETO, no se pudo confirmar la restauración (no se borra nada)", {
-    anterior: anteriorId,
-    nuevo: nuevoId,
-    restaurado,
-    vigentes,
-    ids: tx.recordIds,
-  });
-  return fallo(500, "incompleto", ASIENTO_SERVER_MESSAGES.incompleto);
+  return { ok: true, data: { id: r.data.id, anterior: anterior.id, limpieza: limpio ? "ok" : "pendiente" } };
 }
 
 /**
- * Borra los asientos de un origen y sus líneas. Primero, en un pedido (compensable), los pasa a
- * Anulado y los desvincula, y verifica que el origen quedó sin asientos (si no, se deshace → 503).
- * Después borra líneas y asientos, relee y reintenta una vez (borrar es idempotente); si algo
- * queda → 500 con los IDs en el log (quedan Anulados y desvinculados: no cuentan). Nunca recrea.
+ * Borra los asientos de un origen y sus líneas. Primero los pasa a Anulado y los desvincula (lotes,
+ * relectura y un reintento de lo que quedó). Si no se pudo desvincular todo, vuelve atrás SOLO si es
+ * seguro (ningún otro Vigente apareció: si apareció → 409) → 503. Después borra líneas y asientos con
+ * relectura y un reintento; si queda algo → 500 con los IDs (quedan Anulados y desvinculados). Si
+ * mientras tanto otra operación dejó un asiento Vigente nuevo en el origen → 409 (ese no se toca).
  */
 export async function borrarAsientoDeOrigen(ref: OrigenRef, deps: Deps = {}): Promise<ResultadoAsiento<{ ids: string[] }>> {
+  return porOrigen(ref, () => borrar(ref, deps));
+}
+
+async function borrar(ref: OrigenRef, deps: Deps): Promise<ResultadoAsiento<{ ids: string[] }>> {
+  const label = "borrarAsientoDeOrigen";
   const existentes = await leerAsientosDeOrigen(ref);
   if (existentes === null) return fallo(404, "sinOrigen", ASIENTO_SERVER_MESSAGES.sinOrigen);
   for (const a of existentes) {
@@ -535,61 +812,97 @@ export async function borrarAsientoDeOrigen(ref: OrigenRef, deps: Deps = {}): Pr
   if (existentes.length === 0) return { ok: true, data: { ids: [] } };
 
   const link = LINK[ref.tabla].enAsiento;
-  const tx = new Compensation();
-  try {
-    await tx.update(
-      A.id,
-      existentes.map((a) => ({
-        id: a.id,
-        fields: { [A.fields.estado]: "Anulado", [link]: [] },
-        previous: { [A.fields.estado]: a.estado, [link]: a[LINK[ref.tabla].clave] },
-      })),
-    );
-  } catch {
-    return deshacer(tx, "borrarAsientoDeOrigen", "revertido");
+  const nuestros = new Set(existentes.map((a) => a.id));
+  const turno = ritmo(deps);
+  const desvincular = async (idsADesvincular: string[]) => {
+    for (const lote of chunk(idsADesvincular, LOTE)) {
+      await turno();
+      try {
+        await getAirtableClient().update(
+          A.id,
+          lote.map((id) => ({ id, fields: { [A.fields.estado]: "Anulado", [link]: [] } })),
+          { returnFields: [] },
+        );
+      } catch {
+        // entero, en parte o nada: lo decide la relectura
+      }
+    }
+  };
+
+  await desvincular([...nuestros]);
+  let ahora = await conReintento(() => leerAsientosDeOrigen(ref));
+  if (ahora === null) return incompleto(label, { origen: ref.id, asientos: [...nuestros] });
+  let quedan = ahora.filter((a) => nuestros.has(a.id));
+  if (quedan.length > 0) {
+    await desvincular(quedan.map((a) => a.id));
+    ahora = await conReintento(() => leerAsientosDeOrigen(ref));
+    if (ahora === null) return incompleto(label, { origen: ref.id, asientos: [...nuestros] });
+    quedan = ahora.filter((a) => nuestros.has(a.id));
   }
-  try {
-    const quedan = await leerAsientosDeOrigen(ref);
-    if (quedan === null || quedan.length > 0) throw new Error("el origen sigue vinculado");
-  } catch {
-    log("borrarAsientoDeOrigen: verificación posterior fallida", { asientos: existentes.map((a) => a.id) });
-    return deshacer(tx, "borrarAsientoDeOrigen", "noVerificado");
+  const ajenos = ahora.filter((a) => !nuestros.has(a.id) && a.estado === "Vigente");
+
+  if (quedan.length > 0) {
+    // No se pudo desvincular todo: se vuelve atrás solo si ningún otro Vigente apareció.
+    if (ajenos.length > 0) {
+      log(`${label}: otro asiento Vigente apareció en el origen; no se restaura`, { origen: ref.id, ajenos: ajenos.map((a) => a.id) });
+      await converger(ref, deps, label);
+      return fallo(409, "concurrente", ASIENTO_SERVER_MESSAGES.concurrente);
+    }
+    const restaurar = existentes.filter((a) => !quedan.some((q) => q.id === a.id));
+    for (const lote of chunk(restaurar, LOTE)) {
+      await turno();
+      try {
+        await getAirtableClient().update(
+          A.id,
+          lote.map((a) => ({ id: a.id, fields: { [A.fields.estado]: a.estado, [link]: [ref.id] } })),
+          { returnFields: [] },
+        );
+      } catch {
+        // lo decide la relectura
+      }
+    }
+    // Restaurar puede dejar varios Vigentes (si había duplicados): converge (gana el más nuevo). Vuelve
+    // atrás bien si el origen quedó con exactamente un Vigente (o ninguno, si no tenía).
+    const conv = await converger(ref, deps, label);
+    const habiaVigente = existentes.some((a) => a.estado === "Vigente");
+    if (!conv?.ok || (habiaVigente && conv.vigente === null)) return incompleto(label, { origen: ref.id, asientos: [...nuestros] });
+    return fallo(503, "revertido", ASIENTO_SERVER_MESSAGES.revertido);
   }
 
-  const asientoIds = existentes.map((a) => a.id);
+  // Todos los nuestros quedaron Anulados y desvinculados: se borran con sus líneas.
   const resultado = await borrarRegistros(
     existentes.flatMap((a) => a.lineas),
-    asientoIds,
+    [...nuestros],
     deps,
   );
-  if (!resultado.ok) {
-    log("borrarAsientoDeOrigen: ASIENTO INCOMPLETO, quedaron registros Anulados sin borrar", { ids: resultado.quedan });
-    return fallo(500, "incompleto", ASIENTO_SERVER_MESSAGES.incompleto);
+  if (!resultado.ok) return incompleto(label, { origen: ref.id, quedan: resultado.quedan });
+  if (ajenos.length > 0) {
+    log(`${label}: otra operación dejó un asiento Vigente nuevo en el origen (no se toca)`, { origen: ref.id, ajenos: ajenos.map((a) => a.id) });
+    await converger(ref, deps, label);
+    return fallo(409, "concurrente", ASIENTO_SERVER_MESSAGES.concurrente);
   }
-  return { ok: true, data: { ids: asientoIds } };
+  return { ok: true, data: { ids: [...nuestros] } };
 }
 
 /**
- * Borra líneas (a ritmo) y después asientos; relee qué quedó y reintenta una vez exactamente
- * eso. Nunca lanza.
+ * Borra líneas y después asientos (lotes de 10, ≤ 4 pedidos/s); relee qué quedó y reintenta una vez
+ * exactamente eso. Nunca lanza.
  */
 async function borrarRegistros(lineaIds: readonly string[], asientoIds: readonly string[], deps: Deps): Promise<{ ok: true } | { ok: false; quedan: string[] }> {
   const client = getAirtableClient();
   const turno = ritmo(deps);
   const intentar = async (lineas: readonly string[], asientos: readonly string[]) => {
-    for (const lote of chunk(lineas, 10)) {
-      await turno();
-      try {
-        await client.delete(L.id, lote);
-      } catch {
-        // lo decide la relectura
-      }
-    }
-    for (const lote of chunk(asientos, 10)) {
-      try {
-        await client.delete(A.id, lote);
-      } catch {
-        // lo decide la relectura
+    for (const [tableId, lista] of [
+      [L.id, lineas],
+      [A.id, asientos],
+    ] as const) {
+      for (const lote of chunk(lista, LOTE)) {
+        await turno();
+        try {
+          await client.delete(tableId, lote);
+        } catch {
+          // lo decide la relectura
+        }
       }
     }
   };
@@ -597,7 +910,7 @@ async function borrarRegistros(lineaIds: readonly string[], asientoIds: readonly
     try {
       return {
         lineas: lineaIds.length > 0 ? (await leerPorIds(L.id, lineaIds, [L.fields.asiento])).map((r) => r.id) : [],
-        asientos: (await leerPorIds(A.id, asientoIds, [A.fields.estado])).map((r) => r.id),
+        asientos: asientoIds.length > 0 ? (await leerPorIds(A.id, asientoIds, [A.fields.estado])).map((r) => r.id) : [],
       };
     } catch {
       return null;

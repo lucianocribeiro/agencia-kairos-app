@@ -14,6 +14,7 @@ import { toCents } from "@/lib/ventas-compras/money";
 
 import { convertirAPesos, type MonedaLinea } from "./asientos";
 import { CUENTAS_SISTEMA } from "./cuentas-sistema";
+import { esTcValido } from "./tipo-cambio";
 
 export { convertirAPesos };
 
@@ -62,12 +63,11 @@ export interface Aplicacion {
 
 export const MONEDA_MESSAGES = {
   importe: "El importe tiene que ser mayor a 0.",
-  tc: "Falta el tipo de cambio (mayor a 0).",
-  tcComprobante: "El comprobante en USD no tiene tipo de cambio.",
+  tc: "Falta el tipo de cambio o no es válido: tiene que ser mayor a 0 y tener hasta 4 decimales.",
+  tcComprobante: "El tipo de cambio del comprobante en USD no es válido: tiene que ser mayor a 0 y tener hasta 4 decimales.",
   muyChico: "El importe es demasiado chico para aplicarlo con ese tipo de cambio.",
 } as const;
 
-const tcValido = (tc: number | null | undefined): tc is number => typeof tc === "number" && Number.isFinite(tc) && tc > 0;
 
 /**
  * Aplica `dinero` a un comprobante. Los cuatro casos (cobranza; el pago es el espejo):
@@ -87,8 +87,8 @@ export function aplicarDinero(operacion: Operacion, comprobante: ComprobanteMone
   let contraLinea: Pick<PropuestaLinea, "monedaOriginal" | "importeOriginal" | "tc">;
 
   if (comprobante.moneda === "USD") {
-    if (!tcValido(comprobante.tc)) return { ok: false, error: MONEDA_MESSAGES.tcComprobante };
-    if (!tcValido(dinero.tc)) return { ok: false, error: MONEDA_MESSAGES.tc };
+    if (!esTcValido(comprobante.tc)) return { ok: false, error: MONEDA_MESSAGES.tcComprobante };
+    if (!esTcValido(dinero.tc)) return { ok: false, error: MONEDA_MESSAGES.tc };
     if (dinero.moneda === "ARS") {
       aplicado = toCents(dinero.importe / 100 / dinero.tc);
       caja = dinero.importe;
@@ -103,7 +103,7 @@ export function aplicarDinero(operacion: Operacion, comprobante: ComprobanteMone
     if (cancelado <= 0) return { ok: false, error: MONEDA_MESSAGES.muyChico };
     contraLinea = { monedaOriginal: "USD", importeOriginal: aplicado, tc: comprobante.tc };
   } else if (dinero.moneda === "USD") {
-    if (!tcValido(dinero.tc)) return { ok: false, error: MONEDA_MESSAGES.tc };
+    if (!esTcValido(dinero.tc)) return { ok: false, error: MONEDA_MESSAGES.tc };
     aplicado = convertirAPesos(dinero.importe, dinero.tc);
     if (aplicado <= 0) return { ok: false, error: MONEDA_MESSAGES.muyChico };
     caja = aplicado;

@@ -21,17 +21,23 @@ export interface CierreEjercicio {
 export const NUMERACION_MESSAGES = {
   cierreInvalido: (valor: string) =>
     `El Parámetro «Fecha de cierre del ejercicio» tiene que ser MM-DD (por ejemplo 06-30) y es «${valor}». Corregilo en Maestros › Parámetros.`,
+  cierre29Febrero:
+    "El Parámetro «Fecha de cierre del ejercicio» no puede ser 02-29: el 29 de febrero no existe todos los años. Usá 02-28 u otra fecha.",
   fechaInvalida: (id: string) => `El asiento ${id} no tiene una fecha válida.`,
 } as const;
 
 const DIAS_POR_MES = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
-/** "06-30" → { mes: 6, dia: 30 }. Inválido (formato, mes, día o 02-29) → error, nunca un valor por defecto. */
+/**
+ * "06-30" → { mes: 6, dia: 30 }. Inválido (formato, mes o día) → error, nunca un valor por defecto.
+ * 02-29 se rechaza con su propio mensaje: el 29 de febrero no existe todos los años.
+ */
 export function parseCierreEjercicio(valor: unknown): { ok: true; data: CierreEjercicio } | { ok: false; error: string } {
   const texto = typeof valor === "string" ? valor.trim() : "";
   const m = /^(\d{2})-(\d{2})$/.exec(texto);
   const mes = m ? Number(m[1]) : 0;
   const dia = m ? Number(m[2]) : 0;
+  if (mes === 2 && dia === 29) return { ok: false, error: NUMERACION_MESSAGES.cierre29Febrero };
   if (!m || mes < 1 || mes > 12 || dia < 1 || dia > DIAS_POR_MES[mes - 1]) return { ok: false, error: NUMERACION_MESSAGES.cierreInvalido(String(valor ?? "")) };
   return { ok: true, data: { mes, dia } };
 }

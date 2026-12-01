@@ -11,11 +11,16 @@
  *   reconocen por `inverseLinkFieldId` y sus IDs tienen que coincidir con schema.ts.
  * - Parámetros: se crea el Concepto si falta; si existe con el Valor vacío se completa; si tiene
  *   otro Valor no se pisa (se informa).
- * - `--verify`: solo GET. Compara la base con este spec y con lib/airtable/schema.ts.
+ * - `--verify`: solo GET. Compara la base con este spec y con lib/airtable/schema.ts y, si coincide,
+ *   revisa los datos (CC-F6-02b-FIX, `detectarInconsistencias` de lib/contabilidad/integridad.ts):
+ *   un origen con más de un asiento Vigente → ✖ (→ 1, con el origen y los IDs); borradores
+ *   huérfanos (Anulado, sin vincular, > 10 min) y líneas sin asiento → ⚠ aviso (→ 0). Solo informa:
+ *   nunca borra ni corrige nada. Se corre con `node --experimental-strip-types` para importar el .ts.
  * - Si algo se creó, imprime los IDs y → 1 («Actualizá schema.ts…»), como los demás setup.
  *
  * Nunca imprime el token. Pedidos espaciados (≤ 4 por segundo; el límite de Airtable es 5).
  */
+import { detectarInconsistencias } from "../../lib/contabilidad/integridad.ts";
 import { schemaTable } from "./schema-ids.mjs";
 
 export const UPDATE_SCHEMA_MESSAGE = "Actualizá schema.ts con estos IDs antes de usar la app.";
@@ -315,10 +320,44 @@ function parametroProblems(existentes) {
   return problems;
 }
 
+/** Todos los registros de una tabla (solo los campos pedidos), por páginas. */
+async function readRecords(request, baseId, tableId, fieldIds) {
+  const out = [];
+  let offset;
+  do {
+    const qs = new URLSearchParams({ returnFieldsByFieldId: "true", pageSize: "100" });
+    for (const f of fieldIds) qs.append("fields[]", f);
+    if (offset) qs.set("offset", offset);
+    const data = await request("GET", `https://api.airtable.com/v0/${baseId}/${tableId}?${qs}`);
+    out.push(...(data.records ?? []));
+    offset = data.offset;
+  } while (offset);
+  return out;
+}
+
+const idsOf = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === "string") : []);
+
+/** Duplicados (error) y restos (aviso) de los asientos. Solo lee. */
+export async function revisarDatos(request, baseId, schemaSource, ahora) {
+  const A = schemaTable("asientos", schemaSource);
+  const L = schemaTable("lineasAsiento", schemaSource);
+  const F = A.fields;
+  const asientos = (await readRecords(request, baseId, A.id, [F.estado, F.venta, F.compra, F.tesoreria])).map((r) => ({
+    id: r.id,
+    createdTime: r.createdTime,
+    estado: typeof r.fields?.[F.estado] === "string" ? r.fields[F.estado] : null,
+    venta: idsOf(r.fields?.[F.venta]),
+    compra: idsOf(r.fields?.[F.compra]),
+    tesoreria: idsOf(r.fields?.[F.tesoreria]),
+  }));
+  const lineas = (await readRecords(request, baseId, L.id, [L.fields.asiento])).map((r) => ({ id: r.id, asiento: idsOf(r.fields?.[L.fields.asiento]) }));
+  return { ...detectarInconsistencias(asientos, lineas, ahora), asientos: asientos.length, lineas: lineas.length };
+}
+
 /**
  * @param {{ token?: string, baseId?: string, verifyOnly?: boolean, fetch?: typeof fetch,
  *           sleep?: (ms: number) => Promise<void>, log?: (s: string) => void,
- *           error?: (s: string) => void, schemaSource?: string }} options
+ *           error?: (s: string) => void, schemaSource?: string, now?: () => number }} options
  * @returns {Promise<0 | 1>}
  */
 export async function setupAsientos({
@@ -330,6 +369,7 @@ export async function setupAsientos({
   log = console.log,
   error = console.error,
   schemaSource,
+  now = Date.now,
 }) {
   if (!token || !baseId) {
     error("✖ Faltan AIRTABLE_TOKEN o AIRTABLE_BASE_ID en .env.local.");
@@ -424,5 +464,22 @@ export async function setupAsientos({
   log(`✔ Asientos, Líneas de asiento, Aplicaciones y Cierres mensuales existen y coinciden con lib/airtable/schema.ts (tipos, opciones, links, inversos e IDs).`);
   for (const p of PARAMETROS) log(`✔ Parámetros › «${p.concepto}» = «${p.valor}»`);
   for (const line of idLines(real, tables)) log(line);
+  if (!verifyOnly) return 0;
+
+  let datos;
+  try {
+    datos = await revisarDatos(request, baseId, schemaSource, now());
+  } catch (err) {
+    error(`✖ No se pudieron leer los asientos: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
+  for (const id of datos.borradores) log(`⚠ Borrador huérfano (Anulado, sin vincular, de más de 10 minutos): ${id}`);
+  for (const id of datos.lineasSueltas) log(`⚠ Línea de asiento sin asiento: ${id}`);
+  if (datos.duplicados.length > 0) {
+    error(`✖ Orígenes con más de un asiento Vigente (gana el más nuevo, el último de la lista; corregir con reconciliarOrigen):`);
+    for (const d of datos.duplicados) error(`  - ${d.tabla} ${d.origen}: ${d.asientos.join(", ")}`);
+    return 1;
+  }
+  log(`✔ Datos: ${datos.asientos} asientos y ${datos.lineas} líneas; ningún origen con más de un asiento Vigente${datos.borradores.length + datos.lineasSueltas.length > 0 ? " (hay avisos arriba)" : ""}.`);
   return 0;
 }

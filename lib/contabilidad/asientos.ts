@@ -10,6 +10,7 @@ import { toCents } from "@/lib/ventas-compras/money";
 
 import { CUENTAS_SISTEMA } from "./cuentas-sistema";
 import { rubroDe } from "./plan-de-cuentas";
+import { esTcValido } from "./tipo-cambio";
 
 export const ORIGENES_ASIENTO = ["Venta", "Compra", "Tesorería", "Migración", "Apertura", "Cierre"] as const;
 export type OrigenAsiento = (typeof ORIGENES_ASIENTO)[number];
@@ -88,7 +89,7 @@ export const ASIENTO_MESSAGES = {
   requiereUN: (n: number, codigo: string) => enLinea(n, `la cuenta ${codigo} exige Unidad de negocio.`),
   requiereProyecto: (n: number, codigo: string) => enLinea(n, `la cuenta ${codigo} exige Proyecto.`),
   // 7
-  tcInvalido: (n: number) => enLinea(n, "una línea en USD necesita un tipo de cambio mayor a 0."),
+  tcInvalido: (n: number) => enLinea(n, "una línea en USD necesita un tipo de cambio mayor a 0 y con hasta 4 decimales."),
   importeOriginalInvalido: (n: number) => enLinea(n, "el importe en moneda original tiene que ser mayor a 0."),
   conversion: (n: number) => enLinea(n, "el importe en pesos no coincide con el importe en moneda original por el tipo de cambio."),
   arsTc: (n: number) => enLinea(n, "una línea en pesos tiene tipo de cambio 1 y el importe original igual al Debe o al Haber."),
@@ -122,7 +123,8 @@ export function convertirAPesos(importeOriginal: number, tc: number): number {
  * 4. rubro 6 cerrado: si una línea es del rubro 6, todas;
  * 5. rubro 6 solo con origen Tesorería «Otros» (nunca Venta, Compra, Migración, Apertura ni Cierre);
  * 6. Requiere UN / Requiere Proyecto;
- * 7. moneda: USD con TC > 0 y Debe/Haber = ROUND(original × TC; 2); ARS con TC 1 y original = Debe/Haber;
+ * 7. moneda: USD con TC > 0 y hasta 4 decimales (`esTcValido`) y Debe/Haber = ROUND(original × TC; 2);
+ *    ARS con TC 1 y original = Debe/Haber;
  * 8. Deudores por ventas exige Cliente y Proveedores exige Proveedor.
  */
 export function validarAsiento(lineas: readonly Linea[], origen: Origen, cuentas: readonly CuentaContable[]): ResultadoValidacion {
@@ -139,6 +141,42 @@ export function validarAsiento(lineas: readonly Linea[], origen: Origen, cuentas
   const debe = lineas.reduce((s, l) => s + l.debe, 0);
   const haber = lineas.reduce((s, l) => s + l.haber, 0);
   if (debe !== haber) return fallo(2, ASIENTO_MESSAGES.desbalanceado(debe, haber));
+
+  // 3 a 6
+  const reglasCuentas = validarCuentas(lineas, origen, cuentas);
+  if (!reglasCuentas.ok) return reglasCuentas;
+  const porId = new Map(cuentas.map((c) => [c.id, c]));
+  const cuentaDe = lineas.map((l) => porId.get(l.cuenta)!);
+
+  // 7
+  for (const [i, l] of lineas.entries()) {
+    const n = i + 1;
+    const pesos = l.debe > 0 ? l.debe : l.haber;
+    if (l.monedaOriginal === "ARS") {
+      if (l.tc !== 1 || l.importeOriginal !== pesos) return fallo(7, ASIENTO_MESSAGES.arsTc(n), n);
+      continue;
+    }
+    if (!esTcValido(l.tc)) return fallo(7, ASIENTO_MESSAGES.tcInvalido(n), n);
+    if (!esCentavos(l.importeOriginal) || l.importeOriginal === 0) return fallo(7, ASIENTO_MESSAGES.importeOriginalInvalido(n), n);
+    if (convertirAPesos(l.importeOriginal, l.tc) !== pesos) return fallo(7, ASIENTO_MESSAGES.conversion(n), n);
+  }
+
+  // 8
+  for (const [i, l] of lineas.entries()) {
+    const n = i + 1;
+    if (cuentaDe[i].codigo === CUENTAS_SISTEMA.deudoresPorVentas && !l.cliente) return fallo(8, ASIENTO_MESSAGES.requiereCliente(n), n);
+    if (cuentaDe[i].codigo === CUENTAS_SISTEMA.proveedores && !l.proveedor) return fallo(8, ASIENTO_MESSAGES.requiereProveedor(n), n);
+  }
+
+  return { ok: true };
+}
+
+/**
+ * Las reglas de las cuentas (3 a 6 de validarAsiento, en el mismo orden y con los mismos mensajes).
+ * El servidor las vuelve a correr con las cuentas releídas justo antes de activar el asiento.
+ */
+export function validarCuentas(lineas: readonly Linea[], origen: Origen, cuentas: readonly CuentaContable[]): ResultadoValidacion {
+  const fallo = (regla: ReglaAsiento, error: string, linea?: number): ResultadoValidacion => ({ ok: false, regla, error, ...(linea ? { linea } : {}) });
 
   // 3
   const porId = new Map(cuentas.map((c) => [c.id, c]));
@@ -168,27 +206,6 @@ export function validarAsiento(lineas: readonly Linea[], origen: Origen, cuentas
     if (c.requiereUN && !l.unidadNegocio) return fallo(6, ASIENTO_MESSAGES.requiereUN(n, c.codigo), n);
     if (c.requiereProyecto && !l.proyecto) return fallo(6, ASIENTO_MESSAGES.requiereProyecto(n, c.codigo), n);
   }
-
-  // 7
-  for (const [i, l] of lineas.entries()) {
-    const n = i + 1;
-    const pesos = l.debe > 0 ? l.debe : l.haber;
-    if (l.monedaOriginal === "ARS") {
-      if (l.tc !== 1 || l.importeOriginal !== pesos) return fallo(7, ASIENTO_MESSAGES.arsTc(n), n);
-      continue;
-    }
-    if (typeof l.tc !== "number" || !Number.isFinite(l.tc) || l.tc <= 0) return fallo(7, ASIENTO_MESSAGES.tcInvalido(n), n);
-    if (!esCentavos(l.importeOriginal) || l.importeOriginal === 0) return fallo(7, ASIENTO_MESSAGES.importeOriginalInvalido(n), n);
-    if (convertirAPesos(l.importeOriginal, l.tc) !== pesos) return fallo(7, ASIENTO_MESSAGES.conversion(n), n);
-  }
-
-  // 8
-  for (const [i, l] of lineas.entries()) {
-    const n = i + 1;
-    if (cuentaDe[i].codigo === CUENTAS_SISTEMA.deudoresPorVentas && !l.cliente) return fallo(8, ASIENTO_MESSAGES.requiereCliente(n), n);
-    if (cuentaDe[i].codigo === CUENTAS_SISTEMA.proveedores && !l.proveedor) return fallo(8, ASIENTO_MESSAGES.requiereProveedor(n), n);
-  }
-
   return { ok: true };
 }
 

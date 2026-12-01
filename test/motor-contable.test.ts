@@ -8,6 +8,7 @@ import {
   ASIENTO_MESSAGES,
   claseDeLineas,
   validarAsiento,
+  validarCuentas,
   validarVinculosAplicacion,
   validarVinculosAsiento,
   VINCULO_MESSAGES,
@@ -17,7 +18,9 @@ import {
 } from "@/lib/contabilidad/asientos";
 import { CODIGOS_SISTEMA, CUENTAS_SISTEMA } from "@/lib/contabilidad/cuentas-sistema";
 import { aplicarDinero, convertirAPesos, MONEDA_MESSAGES, type Aplicacion } from "@/lib/contabilidad/moneda";
-import { ejercicioDe, numerarAsientos, parseCierreEjercicio, type AsientoParaNumerar } from "@/lib/contabilidad/numeracion";
+import { BORRADOR_HUERFANO_MS, compararAntiguedad, detectarInconsistencias, elegirVigente } from "@/lib/contabilidad/integridad";
+import { ejercicioDe, NUMERACION_MESSAGES, numerarAsientos, parseCierreEjercicio, type AsientoParaNumerar } from "@/lib/contabilidad/numeracion";
+import { esTcValido } from "@/lib/contabilidad/tipo-cambio";
 
 const cuenta = (id: string, codigo: string, extra: Partial<CuentaContable> = {}): CuentaContable => ({
   id,
@@ -420,5 +423,110 @@ describe("reglas de links", () => {
     expect(validarVinculosAplicacion({ movimientoTesoreria: ["recT", "recU"], venta: ["recV"], compra: [] })).toBe(VINCULO_MESSAGES.aplicacionMovimiento);
     expect(validarVinculosAplicacion({ movimientoTesoreria: ["recT"], venta: ["recV"], compra: ["recC"] })).toBe(VINCULO_MESSAGES.aplicacionComprobante);
     expect(validarVinculosAplicacion({ movimientoTesoreria: ["recT"], venta: [], compra: [] })).toBe(VINCULO_MESSAGES.aplicacionComprobante);
+  });
+});
+
+// ── CC-F6-02b-FIX ──────────────────────────────────────────────────────────
+
+describe("tipo de cambio: un solo validador (finito, > 0, hasta 4 decimales)", () => {
+  const validos = [1, 1.2345, 1050.25, 0.0001, 999999.9999];
+  const invalidos = [1.23456, 0, -1, -1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0.00001, 0.1 + 0.2];
+  it("esTcValido", () => {
+    for (const tc of validos) expect(esTcValido(tc)).toBe(true);
+    for (const tc of invalidos) expect(esTcValido(tc)).toBe(false);
+    for (const x of ["1", null, undefined, {}]) expect(esTcValido(x)).toBe(false);
+  });
+
+  it("validarAsiento (regla 7, misma posición en el orden) acepta 1,2345 y 1 y rechaza el resto", () => {
+    for (const tc of validos) {
+      ok([usd(C.cajaUsd, "debe", 100_00, tc), ars(C.capital, 0, convertirAPesos(100_00, tc))]);
+    }
+    for (const tc of invalidos) {
+      const linea = { ...usd(C.cajaUsd, "debe", 100_00, 1), tc };
+      falla([linea, ars(C.capital, 0, linea.debe)], OTROS, 7, ASIENTO_MESSAGES.tcInvalido(1), 1);
+    }
+    expect(ASIENTO_MESSAGES.tcInvalido(1)).toBe("Línea 1: una línea en USD necesita un tipo de cambio mayor a 0 y con hasta 4 decimales.");
+    // Sigue antes de la regla 8 y después de la 6.
+    falla([{ ...usd(C.deudores, "debe", 1_00, 1), tc: 1.23456 }, ars(C.capital, 0, 1_00)], OTROS, 7, ASIENTO_MESSAGES.tcInvalido(1), 1);
+  });
+
+  it("aplicarDinero usa el mismo validador (TC del comprobante y TC del dinero)", () => {
+    for (const tc of validos) {
+      expect(aplicarDinero("cobranza", { moneda: "USD", tc }, { moneda: "USD", importe: 1_000_000_00, tc }).ok).toBe(true);
+      expect(aplicarDinero("cobranza", { moneda: "ARS", tc: 1 }, { moneda: "USD", importe: 1_000_000_00, tc }).ok).toBe(true);
+    }
+    for (const tc of invalidos) {
+      expect(aplicarDinero("cobranza", { moneda: "USD", tc }, { moneda: "ARS", importe: 100_00, tc: 1000 })).toEqual({ ok: false, error: MONEDA_MESSAGES.tcComprobante });
+      expect(aplicarDinero("pago", { moneda: "USD", tc: 1000 }, { moneda: "ARS", importe: 100_00, tc })).toEqual({ ok: false, error: MONEDA_MESSAGES.tc });
+      expect(aplicarDinero("cobranza", { moneda: "ARS", tc: 1 }, { moneda: "USD", importe: 100_00, tc })).toEqual({ ok: false, error: MONEDA_MESSAGES.tc });
+    }
+  });
+});
+
+describe("validarCuentas (reglas 3 a 6, las que se repiten antes de activar)", () => {
+  it("mismos errores y orden que validarAsiento para las cuentas", () => {
+    const lineas = [ars(C.caja, 1_00, 0), ars(C.capital, 0, 1_00)];
+    expect(validarCuentas(lineas, OTROS, CUENTAS)).toEqual({ ok: true });
+    const inactiva = CUENTAS.map((c) => (c.id === C.caja.id ? { ...c, estado: "Inactiva" as const } : c));
+    expect(validarCuentas(lineas, OTROS, inactiva)).toEqual({ ok: false, regla: 3, error: ASIENTO_MESSAGES.cuentaInactiva(1, "1.1.1.01"), linea: 1 });
+    const usdAhora = CUENTAS.map((c) => (c.id === C.caja.id ? { ...c, moneda: "USD" as const } : c));
+    expect(validarCuentas(lineas, OTROS, usdAhora)).toMatchObject({ ok: false, regla: 3 });
+    const exigeUn = CUENTAS.map((c) => (c.id === C.capital.id ? { ...c, requiereUN: true } : c));
+    expect(validarCuentas(lineas, OTROS, exigeUn)).toMatchObject({ ok: false, regla: 6, linea: 2 });
+  });
+});
+
+describe("integridad por origen: gana el más nuevo; duplicados y restos", () => {
+  const a = (id: string, createdTime: string, estado: string, tesoreria: string[] = [], venta: string[] = []) => ({ id, createdTime, estado, venta, compra: [], tesoreria });
+
+  it("elegirVigente: el más nuevo por createdTime y, si empatan, por ID; los Anulados no cuentan", () => {
+    expect(elegirVigente([])).toEqual({ ganador: null, perdedores: [] });
+    expect(elegirVigente([a("recB", "2026-07-01T10:00:00.000Z", "Anulado")])).toEqual({ ganador: null, perdedores: [] });
+    expect(
+      elegirVigente([
+        a("recB", "2026-07-02T10:00:00.000Z", "Vigente"),
+        a("recA", "2026-07-01T10:00:00.000Z", "Vigente"),
+        a("recC", "2026-07-02T10:00:00.000Z", "Vigente"),
+        a("recZ", "2026-07-09T10:00:00.000Z", "Anulado"),
+      ]),
+    ).toEqual({ ganador: "recC", perdedores: ["recA", "recB"] });
+    expect(compararAntiguedad({ id: "recA", createdTime: "2026-07-01T10:00:01.000Z" }, { id: "recB", createdTime: "2026-07-01T10:00:00.000Z" })).toBeGreaterThan(0);
+  });
+
+  it("detectarInconsistencias: orígenes con más de un Vigente; borradores huérfanos de más de 10 minutos; líneas sueltas", () => {
+    const ahora = Date.parse("2026-07-01T12:00:00.000Z");
+    const asientos = [
+      a("rec1", "2026-07-01T10:00:00.000Z", "Vigente", ["recT1"]),
+      a("rec2", "2026-07-01T11:00:00.000Z", "Vigente", ["recT1"]),
+      a("rec3", "2026-07-01T10:00:00.000Z", "Vigente", ["recT2"]),
+      a("rec4", "2026-07-01T10:00:00.000Z", "Vigente", [], ["recV1"]),
+      a("rec5", "2026-07-01T10:30:00.000Z", "Vigente", [], ["recV1"]),
+      a("rec6", "2026-07-01T11:00:00.000Z", "Anulado"), // borrador huérfano (1 h)
+      a("rec7", "2026-07-01T11:55:00.000Z", "Anulado"), // 5 minutos: todavía no
+      a("rec8", "2026-07-01T09:00:00.000Z", "Anulado", ["recT3"]), // anulado pero vinculado: no es borrador
+    ];
+    const lineas = [
+      { id: "recL1", asiento: ["rec1"] },
+      { id: "recL2", asiento: [] },
+    ];
+    expect(detectarInconsistencias(asientos, lineas, ahora)).toEqual({
+      duplicados: [
+        { tabla: "tesoreria", origen: "recT1", asientos: ["rec1", "rec2"] },
+        { tabla: "ventas", origen: "recV1", asientos: ["rec4", "rec5"] },
+      ],
+      borradores: ["rec6"],
+      lineasSueltas: ["recL2"],
+    });
+    expect(detectarInconsistencias([], [], ahora)).toEqual({ duplicados: [], borradores: [], lineasSueltas: [] });
+    expect(BORRADOR_HUERFANO_MS).toBe(10 * 60 * 1000);
+  });
+});
+
+describe("cierre del ejercicio 02-29", () => {
+  it("se rechaza con un mensaje claro", () => {
+    expect(parseCierreEjercicio("02-29")).toEqual({ ok: false, error: NUMERACION_MESSAGES.cierre29Febrero });
+    expect(NUMERACION_MESSAGES.cierre29Febrero).toMatch(/no puede ser 02-29/);
+    expect(numerarAsientos([asiento("rec1", "2026-07-01")], "02-29")).toEqual({ ok: false, error: NUMERACION_MESSAGES.cierre29Febrero });
+    expect(parseCierreEjercicio("02-28")).toEqual({ ok: true, data: { mes: 2, dia: 28 } });
   });
 });

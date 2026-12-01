@@ -76,6 +76,22 @@ export function createFakeAirtable() {
     const rule = rules.find((r) => r.when(call, index));
     if (rule) throw rule.error;
   };
+  /**
+   * Fallas DESPUÉS de aplicar (CC-F6-02b-FIX): el lote se aplica en parte (los primeros N registros, o
+   * los índices pedidos) o entero ("todo": error ambiguo) y recién después la llamada lanza.
+   */
+  const partials: { when: (call: FakeCall, index: number) => boolean; aplicar: number | number[] | "todo"; error: Error }[] = [];
+  const partialFor = (call: FakeCall) => {
+    const index = calls.filter((c) => c.method === call.method && c.tableId === call.tableId).indexOf(call);
+    return partials.find((r) => r.when(call, index));
+  };
+  const aplicados = (rule: (typeof partials)[number] | undefined, total: number): Set<number> => {
+    if (!rule || rule.aplicar === "todo") return new Set(Array.from({ length: total }, (_, i) => i));
+    if (typeof rule.aplicar === "number") return new Set(Array.from({ length: Math.min(rule.aplicar, total) }, (_, i) => i));
+    return new Set(rule.aplicar);
+  };
+  /** Transforma lo que se guarda en un create (simula que Airtable guardó otro valor). */
+  const alteraciones: { tableId: string; fn: (fields: Fields, index: number) => Fields }[] = [];
   const pick = (fields: Fields, keys: readonly string[]) =>
     Object.fromEntries(keys.filter((k) => k in fields).map((k) => [k, fields[k]]));
 
@@ -118,13 +134,19 @@ export function createFakeAirtable() {
       calls.push(call);
       records.forEach((fields) => assertWritableFields(tableId, fields));
       await hold("create", tableId);
-      maybeFail("create", tableId, call);
-      const out = records.map((fields) => {
-        const rec = { id: newId(), createdTime: new Date().toISOString(), fields: { ...fields } };
+      const parcial = partialFor(call);
+      if (!parcial) maybeFail("create", tableId, call);
+      const aplicar = aplicados(parcial, records.length);
+      const out = records.flatMap((fields, i) => {
+        if (!aplicar.has(i)) return [];
+        let stored = { ...fields };
+        for (const a of alteraciones) if (a.tableId === tableId) stored = a.fn(stored, i);
+        const rec = { id: newId(), createdTime: new Date().toISOString(), fields: stored };
         rows(tableId).push(rec);
-        return { ...rec, fields: {} };
+        return [{ ...rec, fields: {} }];
       });
       syncInverses();
+      if (parcial) throw parcial.error;
       return out;
     },
     async update(tableId: string, records: { id: string; fields: Fields }[]) {
@@ -132,8 +154,10 @@ export function createFakeAirtable() {
       calls.push(call);
       records.forEach((r) => assertWritableFields(tableId, r.fields));
       await hold("update", tableId);
-      maybeFail("update", tableId, call);
-      const out = records.map(({ id, fields }) => {
+      const parcial = partialFor(call);
+      if (!parcial) maybeFail("update", tableId, call);
+      const aplicar = aplicados(parcial, records.length);
+      const out = records.filter((_, i) => aplicar.has(i)).map(({ id, fields }) => {
         const rec = rows(tableId).find((r) => r.id === id);
         if (!rec) throw new Error(`no existe ${id}`);
         for (const [k, v] of Object.entries(fields)) {
@@ -143,6 +167,7 @@ export function createFakeAirtable() {
         return { ...rec, fields: {} };
       });
       syncInverses();
+      if (parcial) throw parcial.error;
       return out;
     },
   };
@@ -162,6 +187,17 @@ export function createFakeAirtable() {
     /** Falla la llamada que cumpla `when` (index = n.º de llamada de ese método a esa tabla, desde 0). */
     failWhen(when: (call: FakeCall, index: number) => boolean, error: Error = new Error("falla simulada")) {
       rules.push({ when, error });
+    },
+    /**
+     * La llamada que cumpla `when` aplica parte del lote (los primeros N registros, o esos índices) o
+     * todo ("todo") y DESPUÉS lanza: simula un lote aplicado en parte o un error ambiguo.
+     */
+    failAfter(when: (call: FakeCall, index: number) => boolean, aplicar: number | number[] | "todo", error: Error = new Error("falla después de aplicar")) {
+      partials.push({ when, aplicar, error });
+    },
+    /** Lo que se guarda en cada create de `tableId` pasa por `fn` (simula que Airtable guardó otro valor). */
+    alterarAlCrear(tableId: string, fn: (fields: Fields, index: number) => Fields) {
+      alteraciones.push({ tableId, fn });
     },
     /** Las primeras `count` llamadas de `method` a `tableId` esperan a que lleguen todas. */
     barrier(method: "create" | "update", tableId: string, count: number) {
@@ -192,6 +228,8 @@ export function createFakeAirtable() {
       barriers.clear();
       hidden.length = 0;
       inverses.length = 0;
+      partials.length = 0;
+      alteraciones.length = 0;
     },
   };
 }

@@ -12,7 +12,12 @@ export interface Column {
   /** Texto de la celda (también se usa para buscar). */
   text: (record: RecordDTO) => string;
   numeric?: boolean;
+  /** Sangría de la celda (niveles de una jerarquía, 0 = sin sangría). */
+  indent?: (record: RecordDTO) => number;
 }
+
+/** Sangría por nivel (clases fijas para que Tailwind las genere). */
+const INDENT = ["", "pl-4", "pl-8", "pl-12", "pl-16", "pl-20", "pl-24"];
 
 export interface Filter {
   key: string;
@@ -100,7 +105,13 @@ export function RecordTable({ records, columns, sortBy, filters = [], onEdit, ro
               <TableRow key={r.id} className="cursor-pointer" onClick={() => onEdit(r)}>
                 {columns.map((c) => (
                   <TableCell key={c.key} numeric={c.numeric}>
-                    {c.text(r) || <span className="text-muted">—</span>}
+                    {c.indent ? (
+                      <span className={INDENT[Math.min(Math.max(c.indent(r), 0), INDENT.length - 1)] || undefined} data-nivel={c.indent(r)}>
+                        {c.text(r) || <span className="text-muted">—</span>}
+                      </span>
+                    ) : (
+                      c.text(r) || <span className="text-muted">—</span>
+                    )}
                   </TableCell>
                 ))}
                 <TableCell className="text-right">

@@ -638,6 +638,53 @@ export const TABLES = {
       estado: ["En proceso", "Autorizada", "Rechazada", "Incierta", "Anulada"],
     },
   },
+
+  /**
+   * Plan de cuentas (CC-F6-01, `scripts/setup-plan-de-cuentas.mjs`). El rubro (1 a 6), el nivel y la
+   * cuenta madre NO se guardan: se derivan del código (lib/contabilidad/plan-de-cuentas.ts). Solo Admin
+   * (CONTABLE_FIELDS). Los S/N son checkbox, como Categorías › «Requiere proyecto».
+   */
+  planDeCuentas: {
+    id: "tblUULwrSfkwV1IT6",
+    name: "Plan de cuentas",
+    fields: {
+      /** Primario. Único y obligatorio (lo hace cumplir la app). */
+      codigo: "fldfLfmldOz0VxpsZ",
+      nombre: "fldgCARb2KlysIyHB",
+      /** singleSelect: ver `choices.tipo` */
+      tipo: "fldgLMtUnxsGD3Qlu",
+      /** checkbox (S/N) */
+      imputable: "fldAxT2AXYjsUnzs0",
+      /** singleSelect: ver `choices.rubroEr` */
+      rubroEr: "fldpCEcDclPZAqu0q",
+      /** checkbox (S/N) */
+      requiereUn: "fldbHCF0uSZj8DpG2",
+      /** checkbox (S/N) */
+      requiereProyecto: "fldEWQW1KTzm90uQS",
+      observaciones: "fld2qfqYpMXV9jNVl",
+      /** singleSelect: ver `choices.moneda` */
+      moneda: "fldJ6SRsCBEf2aVFy",
+      /** checkbox (S/N) */
+      regularizadora: "fld0aRcXGiOaY5lcC",
+      /** singleSelect: ver `choices.estado` */
+      estado: "fldAYeghknlLQw4lh",
+    },
+    choices: {
+      tipo: ["Activo", "Pasivo", "PN", "Ingreso", "Egreso"],
+      rubroEr: [
+        "Ingresos por servicios",
+        "Otros ingresos",
+        "Costo de servicios",
+        "Gastos de administración",
+        "Gastos de comercialización",
+        "Resultados financieros",
+        "Impuesto a las ganancias",
+        "Otros ingresos y egresos",
+      ],
+      moneda: ["ARS", "USD", "Ambas"],
+      estado: ["Activa", "Inactiva"],
+    },
+  },
 } as const;
 
 type Tables = typeof TABLES;
@@ -709,6 +756,9 @@ export const REFERENCE_FIELDS = {
   sincronizacionesArca: [],
   // Una factura corregida por una Nota de Crédito no se borra (la app no borra facturas autorizadas).
   comprobantesEmitidos: [TABLES.comprobantesEmitidos.fields.corregidoPor],
+  // Nadie apunta al Plan de cuentas todavía. F6-02: el inverso de las líneas de asiento bloquea el
+  // borrado (ver `cuentaConLineasDeAsiento` en lib/contabilidad/server/plan-de-cuentas.ts).
+  planDeCuentas: [],
 } as const satisfies Record<TableKey, readonly FieldId[]>;
 
 /**
@@ -742,7 +792,15 @@ export const RESTRICTED_FIELDS: ReadonlySet<string> = new Set<FieldId>([
   F.usuarios.comprobantesEmitidos,
   F.horas.comprobantesEmitidos,
   ...(Object.values(TABLES.comprobantesEmitidos.fields) as FieldId[]),
+  /** Plan de cuentas (CC-F6-01): contable, solo Admin (además de CONTABLE_FIELDS). */
+  ...(Object.values(TABLES.planDeCuentas.fields) as FieldId[]),
 ]);
+
+/**
+ * Campos de tablas contables (Fase 6): solo los lee un Admin. Empleado y Cliente no leen
+ * ninguna tabla contable (`canReadField`, lib/airtable/access.ts). Cada tabla contable nueva va acá.
+ */
+export const CONTABLE_FIELDS: ReadonlySet<string> = new Set<FieldId>([...(Object.values(TABLES.planDeCuentas.fields) as FieldId[])]);
 
 /** fieldId → tableId, para validar que un campo pertenece a la tabla que se escribe. */
 export const FIELD_TABLE: ReadonlyMap<string, TableId> = new Map(

@@ -469,6 +469,8 @@ function validPayload(slug: (typeof MAESTRO_SLUGS)[number], n: number): Record<s
       return { nombre: `MA Cuenta ${n}`, moneda: "ARS" };
     case "categorias":
       return { nombre: `MA Cat ${n}`, tipo: "Gasto" };
+    case "plan-de-cuentas":
+      return { codigo: `5.9.9.${90 + n}`, nombre: `MA Cuenta contable ${n}`, tipo: "Egreso", moneda: "ARS", estado: "Activa" };
     case "unidades-de-negocio":
       return { nombre: `MA UN ${n}` };
     case "tipos-de-operacion":
@@ -510,7 +512,7 @@ describe("Mass assignment: claves que no son del spec nunca llegan a Airtable (N
 
   it.each(MAESTRO_SLUGS.map((slug) => ({ slug })))("Maestro $slug: alta y edición", async ({ slug }) => {
     // En Tipos de comprobante "codigo" es un campo real: no se manda como basura.
-    const omit = slug === "tipos-de-comprobante" ? ["codigo"] : [];
+    const omit = slug === "tipos-de-comprobante" || slug === "plan-de-cuentas" ? ["codigo"] : [];
     const dirty = (n: number) => {
       const j = junk();
       for (const k of omit) delete j[k];

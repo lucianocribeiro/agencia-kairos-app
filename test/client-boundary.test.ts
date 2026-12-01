@@ -30,6 +30,15 @@ describe("frontera cliente/servidor", () => {
     expect(isForbidden("lib/auth/constants.ts")).toBe(true);
     expect(isForbidden("lib/auth/password-policy.ts")).toBe(false);
     expect(isForbidden("lib/roles.ts")).toBe(false);
+    // CC-F6-01: Plan de cuentas.
+    expect(isForbidden("lib/contabilidad/server/plan-de-cuentas.ts")).toBe(true);
+    expect(isForbidden("lib/contabilidad/plan-de-cuentas.ts")).toBe(false);
+    expect(isForbidden("lib/contabilidad/cuentas-sistema.ts")).toBe(false);
+  });
+
+  it("CC-F6-01: el ABM de Maestros (cliente) usa el Plan de cuentas client-safe y no llega a su parte de servidor", () => {
+    expect(clientFiles).toContain("components/abm/maestro-manager.tsx");
+    expect(forbiddenChains("components/abm/maestro-manager.tsx")).toEqual([]);
   });
 });
 

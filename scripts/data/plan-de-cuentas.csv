@@ -1,0 +1,132 @@
+codigo|cuenta|tipo|imputable|rubro_er|requiere_un|requiere_proyecto|moneda|regularizadora|estado
+1|ACTIVO|Activo|N||N|N|ARS|N|Activa
+1.1|Activo Corriente|Activo|N||N|N|ARS|N|Activa
+1.1.1|Caja y Bancos|Activo|N||N|N|ARS|N|Activa
+1.1.1.01|Caja $|Activo|S||N|N|ARS|N|Activa
+1.1.1.02|Caja U$S|Activo|S||N|N|USD|N|Activa
+1.1.1.03|Banco BBVA 328-330683/4 (CC $)|Activo|S||N|N|ARS|N|Activa
+1.1.1.04|Banco BBVA 328-028379/0 (CC U$S)|Activo|S||N|N|USD|N|Activa
+1.1.1.05|Banco BBVA 328-330684/1 (CC $)|Activo|S||N|N|ARS|N|Activa
+1.1.1.06|Inversiones BBVA|Activo|S||N|N|ARS|N|Activa
+1.1.1.07|Inversiones Balanz|Activo|S||N|N|ARS|N|Activa
+1.1.1.08|Fondos en tránsito|Activo|S||N|N|ARS|N|Activa
+1.1.2|Créditos por Ventas|Activo|N||N|N|ARS|N|Activa
+1.1.2.01|Deudores por ventas|Activo|S||N|N|Ambas|N|Activa
+1.1.2.02|Previsión para deudores incobrables|Activo|S||N|N|ARS|S|Activa
+1.1.3|Créditos Fiscales|Activo|N||N|N|ARS|N|Activa
+1.1.3.01|IVA Crédito Fiscal|Activo|S||N|N|ARS|N|Activa
+1.1.3.02|IVA Saldo técnico a favor|Activo|S||N|N|ARS|N|Activa
+1.1.3.03|IVA Saldo de libre disponibilidad|Activo|S||N|N|ARS|N|Activa
+1.1.3.04|Retenciones de IVA sufridas|Activo|S||N|N|ARS|N|Activa
+1.1.3.05|Percepciones de IVA sufridas|Activo|S||N|N|ARS|N|Activa
+1.1.3.11|Anticipos Impuesto a las Ganancias|Activo|S||N|N|ARS|N|Activa
+1.1.3.12|Retenciones de Ganancias sufridas|Activo|S||N|N|ARS|N|Activa
+1.1.3.13|Percepciones de Ganancias sufridas|Activo|S||N|N|ARS|N|Activa
+1.1.3.14|Saldo a favor Impuesto a las Ganancias|Activo|S||N|N|ARS|N|Activa
+1.1.3.21|Saldo a favor Ingresos Brutos|Activo|S||N|N|ARS|N|Activa
+1.1.3.22|Retenciones bancarias de Ingresos Brutos (SIRCREB)|Activo|S||N|N|ARS|N|Activa
+1.1.3.23|Percepciones de Ingresos Brutos sufridas|Activo|S||N|N|ARS|N|Activa
+1.1.3.51|Retenciones de Ingresos Brutos sufridas|Activo|S||N|N|ARS|N|Activa
+1.1.3.81|Otros tributos a imputar|Activo|S||N|N|ARS|N|Activa
+1.1.4|Otros Créditos|Activo|N||N|N|ARS|N|Activa
+1.1.4.01|Anticipos a proveedores|Activo|S||N|N|Ambas|N|Activa
+1.1.4.02|Gastos pagados por adelantado|Activo|S||N|N|ARS|N|Activa
+1.1.4.03|Préstamos al personal|Activo|S||N|N|ARS|N|Activa
+1.1.4.04|Cuenta particular socio SK|Activo|S||N|N|ARS|N|Activa
+1.1.4.05|Cuenta particular socio LR|Activo|S||N|N|ARS|N|Activa
+1.2|Activo No Corriente|Activo|N||N|N|ARS|N|Activa
+1.2.1|Bienes de Uso|Activo|N||N|N|ARS|N|Activa
+1.2.1.01|Equipos de computación|Activo|S||N|N|ARS|N|Activa
+1.2.1.02|Muebles y útiles|Activo|S||N|N|ARS|N|Activa
+1.2.1.03|Rodados|Activo|S||N|N|ARS|N|Activa
+1.2.1.99|Amortización acumulada bienes de uso|Activo|S||N|N|ARS|S|Activa
+1.2.2|Activos Intangibles|Activo|N||N|N|ARS|N|Activa
+1.2.2.01|Software y licencias|Activo|S||N|N|ARS|N|Activa
+2|PASIVO|Pasivo|N||N|N|ARS|N|Activa
+2.1|Pasivo Corriente|Pasivo|N||N|N|ARS|N|Activa
+2.1.1|Deudas Comerciales|Pasivo|N||N|N|ARS|N|Activa
+2.1.1.01|Proveedores|Pasivo|S||N|N|Ambas|N|Activa
+2.1.1.02|Provisión de gastos a pagar|Pasivo|S||N|N|ARS|N|Activa
+2.1.1.03|Tarjetas de crédito a pagar|Pasivo|S||N|N|Ambas|N|Activa
+2.1.2|Remuneraciones y Cargas Sociales|Pasivo|N||N|N|ARS|N|Activa
+2.1.2.01|Sueldos a pagar|Pasivo|S||N|N|ARS|N|Activa
+2.1.2.02|Cargas sociales a pagar|Pasivo|S||N|N|ARS|N|Activa
+2.1.3|Deudas Fiscales|Pasivo|N||N|N|ARS|N|Activa
+2.1.3.01|IVA Débito Fiscal|Pasivo|S||N|N|ARS|N|Activa
+2.1.3.02|IVA a pagar|Pasivo|S||N|N|ARS|N|Activa
+2.1.3.03|Retenciones de IVA a depositar|Pasivo|S||N|N|ARS|N|Activa
+2.1.3.04|Percepciones de IVA a depositar|Pasivo|S||N|N|ARS|N|Activa
+2.1.3.11|Impuesto a las Ganancias a pagar|Pasivo|S||N|N|ARS|N|Activa
+2.1.3.12|Retenciones de Ganancias a depositar|Pasivo|S||N|N|ARS|N|Activa
+2.1.3.13|Percepciones de Ganancias a depositar|Pasivo|S||N|N|ARS|N|Activa
+2.1.3.21|Ingresos Brutos a pagar|Pasivo|S||N|N|ARS|N|Activa
+2.1.3.31|Percepciones de Ingresos Brutos a depositar|Pasivo|S||N|N|ARS|N|Activa
+2.1.3.51|Retenciones de Ingresos Brutos a depositar|Pasivo|S||N|N|ARS|N|Activa
+2.1.3.81|Otros tributos facturados a clientes|Pasivo|S||N|N|ARS|N|Activa
+2.1.4|Otras Deudas|Pasivo|N||N|N|ARS|N|Activa
+2.1.4.01|Anticipos de clientes|Pasivo|S||N|N|Ambas|N|Activa
+2.1.4.02|Préstamos bancarios|Pasivo|S||N|N|ARS|N|Activa
+2.1.4.03|Cuenta particular socio SK|Pasivo|S||N|N|ARS|N|Activa
+2.1.4.04|Cuenta particular socio LR|Pasivo|S||N|N|ARS|N|Activa
+3|PATRIMONIO NETO|PN|N||N|N|ARS|N|Activa
+3.1|Aportes de los Propietarios|PN|N||N|N|ARS|N|Activa
+3.1.1.01|Capital social|PN|S||N|N|ARS|N|Activa
+3.1.1.02|Ajuste de capital|PN|S||N|N|ARS|N|Activa
+3.2|Ganancias Reservadas|PN|N||N|N|ARS|N|Activa
+3.2.1.01|Reserva legal|PN|S||N|N|ARS|N|Activa
+3.3|Resultados Acumulados|PN|N||N|N|ARS|N|Activa
+3.3.1.01|Resultados no asignados|PN|S||N|N|ARS|N|Activa
+3.3.1.02|Resultado del ejercicio|PN|S||N|N|ARS|N|Activa
+4|INGRESOS|Ingreso|N||N|N|ARS|N|Activa
+4.1|Ingresos por Servicios|Ingreso|N||N|N|ARS|N|Activa
+4.1.1.01|Honorarios por consultoría|Ingreso|S|Ingresos por servicios|S|S|ARS|N|Activa
+4.1.1.02|Ingresos por capacitaciones|Ingreso|S|Ingresos por servicios|S|S|ARS|N|Activa
+4.1.1.03|Otros ingresos por servicios|Ingreso|S|Ingresos por servicios|S|S|ARS|N|Activa
+4.2|Otros Ingresos|Ingreso|N||N|N|ARS|N|Activa
+4.2.1.01|Intereses ganados|Ingreso|S|Resultados financieros|N|N|ARS|N|Activa
+4.2.1.02|Diferencia de cambio positiva|Ingreso|S|Resultados financieros|N|N|ARS|N|Activa
+4.2.1.03|Otros ingresos|Ingreso|S|Otros ingresos|N|N|ARS|N|Activa
+5|EGRESOS|Egreso|N||N|N|ARS|N|Activa
+5.1|Costo de Servicios|Egreso|N||N|N|ARS|N|Activa
+5.1.1.01|Honorarios de consultores externos|Egreso|S|Costo de servicios|S|S|ARS|N|Activa
+5.1.1.02|Sueldos personal directo|Egreso|S|Costo de servicios|S|S|ARS|N|Activa
+5.1.1.03|Cargas sociales personal directo|Egreso|S|Costo de servicios|S|S|ARS|N|Activa
+5.1.1.04|Viáticos y movilidad|Egreso|S|Costo de servicios|S|S|ARS|N|Activa
+5.1.1.05|Gastos de capacitaciones (sala, materiales, catering)|Egreso|S|Costo de servicios|S|S|ARS|N|Activa
+5.2|Gastos de Administración|Egreso|N||N|N|ARS|N|Activa
+5.2.1.01|Sueldos administración|Egreso|S|Gastos de administración|N|N|ARS|N|Activa
+5.2.1.02|Cargas sociales administración|Egreso|S|Gastos de administración|N|N|ARS|N|Activa
+5.2.1.03|Honorarios contables y legales|Egreso|S|Gastos de administración|N|N|ARS|N|Activa
+5.2.1.04|Alquileres|Egreso|S|Gastos de administración|N|N|ARS|N|Activa
+5.2.1.05|Servicios (luz, gas, internet, telefonía)|Egreso|S|Gastos de administración|N|N|ARS|N|Activa
+5.2.1.06|Software y suscripciones|Egreso|S|Gastos de administración|N|N|ARS|N|Activa
+5.2.1.07|Seguros|Egreso|S|Gastos de administración|N|N|ARS|N|Activa
+5.2.1.08|Librería y gastos de oficina|Egreso|S|Gastos de administración|N|N|ARS|N|Activa
+5.2.1.09|Amortizaciones bienes de uso|Egreso|S|Gastos de administración|N|N|ARS|N|Activa
+5.2.1.10|Combustibles y gastos de rodados|Egreso|S|Gastos de administración|N|N|ARS|N|Activa
+5.2.1.11|Otros impuestos y tasas|Egreso|S|Gastos de administración|N|N|ARS|N|Activa
+5.3|Gastos de Comercialización|Egreso|N||N|N|ARS|N|Activa
+5.3.1.01|Publicidad y marketing|Egreso|S|Gastos de comercialización|N|N|ARS|N|Activa
+5.3.1.02|Impuesto sobre los Ingresos Brutos|Egreso|S|Gastos de comercialización|N|N|ARS|N|Activa
+5.3.1.03|Comisiones|Egreso|S|Gastos de comercialización|N|N|ARS|N|Activa
+5.4|Gastos Financieros|Egreso|N||N|N|ARS|N|Activa
+5.4.1.01|Gastos e intereses bancarios|Egreso|S|Resultados financieros|N|N|ARS|N|Activa
+5.4.1.02|Impuesto a los débitos y créditos bancarios|Egreso|S|Resultados financieros|N|N|ARS|N|Activa
+5.4.1.03|Diferencia de cambio negativa|Egreso|S|Resultados financieros|N|N|ARS|N|Activa
+5.5|Impuesto a las Ganancias|Egreso|N||N|N|ARS|N|Activa
+5.5.1.01|Impuesto a las Ganancias|Egreso|S|Impuesto a las ganancias|N|N|ARS|N|Activa
+6|OPERACIONES NO DOCUMENTADAS|Activo|N||N|N|ARS|N|Activa
+6.1|Activos no documentados|Activo|N||N|N|ARS|N|Activa
+6.1.1.01|Caja B|Activo|S||N|N|ARS|N|Activa
+6.1.1.02|Otros deudores no documentados|Activo|S||N|N|ARS|N|Activa
+6.2|Pasivos no documentados|Pasivo|N||N|N|ARS|N|Activa
+6.2.1.01|Otras deudas no documentadas|Pasivo|S||N|N|ARS|N|Activa
+6.2.1.02|Cuenta particular socio SK (no documentada)|Pasivo|S||N|N|ARS|N|Activa
+6.2.1.03|Cuenta particular socio LR (no documentada)|Pasivo|S||N|N|ARS|N|Activa
+6.3|Ingresos no documentados|Ingreso|N||N|N|ARS|N|Activa
+6.3.1.01|Ingresos no facturados|Ingreso|S|Otros ingresos y egresos|S|S|ARS|N|Activa
+6.4|Egresos no documentados|Egreso|N||N|N|ARS|N|Activa
+6.4.1.01|Gastos operativos no documentados|Egreso|S|Otros ingresos y egresos|S|S|ARS|N|Activa
+6.4.1.02|Pagos a colaboradores no documentados|Egreso|S|Otros ingresos y egresos|N|N|ARS|N|Activa
+6.4.1.03|Viáticos y movilidad no documentados|Egreso|S|Otros ingresos y egresos|N|N|ARS|N|Activa
+6.4.1.04|Otros egresos no documentados|Egreso|S|Otros ingresos y egresos|N|N|ARS|N|Activa

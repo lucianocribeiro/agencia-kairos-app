@@ -16,6 +16,8 @@ export function isForbidden(file: string): boolean {
   if (file.startsWith("lib/airtable/")) return true;
   if (file === "lib/env.ts") return true;
   if (file.startsWith("lib/arca/server/")) return true;
+  // CC-F6-01: la parte de servidor de la contabilidad nunca llega al navegador.
+  if (file.startsWith("lib/contabilidad/server/")) return true;
   if (file.startsWith("lib/auth/") && file !== "lib/auth/password-policy.ts") return true;
   return false;
 }

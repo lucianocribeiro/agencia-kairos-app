@@ -11,6 +11,7 @@ import {
   Handshake,
   Landmark,
   List,
+  ListTree,
   Scale,
   TrendingUp,
   Receipt,
@@ -52,6 +53,8 @@ export const MAESTROS: readonly NavLink[] = [
   { label: "Socios", href: "/maestros/socios", icon: Handshake },
   { label: "Cuentas", href: "/maestros/cuentas", icon: Landmark },
   { label: "Categorías", href: "/maestros/categorias", icon: Tags },
+  // CC-F6-01: junto a Categorías (Categorías se retira en F6-10).
+  { label: "Plan de cuentas", href: "/maestros/plan-de-cuentas", icon: ListTree },
   { label: "Unidades de negocio", href: "/maestros/unidades-de-negocio", icon: Briefcase },
   { label: "Tipos de operación", href: "/maestros/tipos-de-operacion", icon: ArrowLeftRight },
   { label: "Tipos de comprobante", href: "/maestros/tipos-de-comprobante", icon: FileText },

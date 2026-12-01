@@ -200,8 +200,8 @@ async function write(
       const cambia = regla.keys.some((k) => k in values && JSON.stringify(values[k] ?? null) !== JSON.stringify(existingValues![k] ?? null));
       if (cambia) return fail(409, regla.mensaje);
     } else {
-      const tomado = protegido.reglas.find((r) => normalizeForUnique(values[protegido.key]) === normalizeForUnique(r.value));
-      if (tomado) return fail(409, tomado.reservado, { [protegido.key]: tomado.reservado });
+      const tomado = protegido.reglas.find((r) => r.reservado && normalizeForUnique(values[protegido.key]) === normalizeForUnique(r.value));
+      if (tomado?.reservado) return fail(409, tomado.reservado, { [protegido.key]: tomado.reservado });
     }
   }
 
@@ -293,8 +293,20 @@ async function checkDeletable(config: MaestroConfig | null, id: string): Promise
       return { ok: true, data: { blocked: true, message: regla.borrar, counts: Object.fromEntries(config.references.map((f) => [referenceCategory(config, f), 0])) } };
     }
   }
-  const refs = await findReferences(tableId(config), id, config.references);
+  // Sin links inversos (p. ej. Plan de cuentas hasta F6-02): solo se confirma que el registro existe.
+  const refs =
+    config.references.length > 0
+      ? await findReferences(tableId(config), id, config.references)
+      : (await getAirtableClient().get(tableId(config), id, { fields: [config.fieldIds[config.spec.primaryKey]] }))
+        ? []
+        : null;
   if (refs === null) return fail(404, ABM_MESSAGES.noEncontrado);
+  // Chequeo de borrado propio de la tabla (p. ej. Plan de cuentas: la cuenta tiene líneas de asiento).
+  const bloqueo = await config.bloqueoDeBorrado?.(id);
+  if (bloqueo) {
+    const zero = Object.fromEntries(config.references.map((f) => [referenceCategory(config, f), 0]));
+    return { ok: true, data: { blocked: true, message: bloqueo, counts: zero } };
+  }
   const counts: Record<string, number> = {};
   for (const fieldId of config.references) counts[referenceCategory(config, fieldId)] = refs.find((r) => r.fieldId === fieldId)?.count ?? 0;
   const message = refs.length === 0 ? null : (config.referencedMessage?.(refs) ?? REFERENCED_MESSAGE);

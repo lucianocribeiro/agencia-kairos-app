@@ -23,6 +23,18 @@ describe("app/api/admin/** usa adminRoute", () => {
   it.each(routes)("%s", (file) => expect(check(file, "adminRoute")).toEqual([]));
 });
 
+describe("CC-F6-01: las rutas del Plan de cuentas (ABM de Maestros, tabla=plan-de-cuentas) usan adminRoute", () => {
+  const routes = routesIn("app/api/admin/maestros");
+  it("son las rutas dinámicas de Maestros y están en el chequeo de app/api/admin/**", () => {
+    expect(routes).toEqual(["app/api/admin/maestros/[tabla]/[id]/referencias/route.ts", "app/api/admin/maestros/[tabla]/[id]/route.ts", "app/api/admin/maestros/[tabla]/route.ts"]);
+    for (const f of routes) expect(routesIn("app/api/admin")).toContain(f);
+  });
+  it.each(routes)("%s", (file) => expect(check(file, "adminRoute")).toEqual([]));
+  it("la página envuelve el ABM en <Guarded admin>", () => {
+    expect(read("app/(admin)/maestros/plan-de-cuentas/page.tsx")).toMatch(/<Guarded admin>/);
+  });
+});
+
 describe("app/api/me/** usa userRoute", () => {
   const routes = routesIn("app/api/me");
   it.each(routes.length ? routes : ["(sin rutas todavía)"])("%s", (file) => {

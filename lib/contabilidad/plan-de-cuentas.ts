@@ -14,7 +14,14 @@ export const PLAN_DE_CUENTAS_MESSAGES = {
   sistema: "Esta cuenta la usa la contabilidad automática: no se puede renombrar, cambiar su código, desactivar ni cambiar su Tipo, Imputable ni Regularizadora.",
   rubroErRequerido: "Elegí el rubro del Estado de Resultados: es obligatorio en las cuentas imputables de ingresos y egresos (4, 5, 6.3 y 6.4).",
   sistemaBorrar: "Esta cuenta la usa la contabilidad automática: no se puede borrar.",
+  conLineas: (n: number) => `No se puede borrar: la cuenta tiene ${lineasDeAsiento(n)}. Pasala a Inactiva.`,
+  monedaConLineas: (n: number) => `No se puede cambiar la moneda: la cuenta tiene ${lineasDeAsiento(n)}.`,
 } as const;
+
+/** "1 línea de asiento", "3 líneas de asiento". */
+export function lineasDeAsiento(n: number): string {
+  return `${n} ${n === 1 ? "línea" : "líneas"} de asiento`;
+}
 
 export const TIPOS_CUENTA = ["Activo", "Pasivo", "PN", "Ingreso", "Egreso"] as const;
 export const RUBROS_ER = [

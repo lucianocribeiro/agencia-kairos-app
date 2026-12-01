@@ -62,7 +62,7 @@ describe("tablas contables · schema.ts", () => {
     expect(Object.keys(TABLES.aplicaciones.fields).sort()).toEqual(["compra", "importeAplicado", "movimientoTesoreria", "venta"]);
   });
 
-  it("13 inversos registrados, cada uno en su tabla; de solo lectura y sin bloquear borrados todavía", () => {
+  it("13 inversos registrados, cada uno en su tabla; de solo lectura; bloquean el borrado solo los de Clientes, Proveedores, Proyectos y UN", () => {
     expect(CONTABLE_INVERSE_FIELDS).toHaveLength(13);
     for (const [table, keys] of Object.entries(INVERSOS_EN_EXISTENTES)) {
       for (const key of keys) {
@@ -73,10 +73,12 @@ describe("tablas contables · schema.ts", () => {
     }
     expect(CONTABLE_INVERSE_FIELDS).toContain(TABLES.asientos.fields.lineas);
     expect(CONTABLE_INVERSE_FIELDS).toContain(TABLES.asientos.fields.cierresMensuales);
+    // CC-F6-02b: bloquean el borrado solo los «Líneas de asiento» de Clientes, Proveedores, Proyectos y UN.
     const referencias = new Set<string>(Object.values(REFERENCE_FIELDS).flat());
+    const bloquean = [TABLES.clientes.fields.lineasDeAsiento, TABLES.proveedores.fields.lineasDeAsiento, TABLES.proyectos.fields.lineasDeAsiento, TABLES.unidadesNegocio.fields.lineasDeAsiento];
     for (const id of CONTABLE_INVERSE_FIELDS) {
       expect(READ_ONLY_FIELDS.has(id)).toBe(true);
-      expect(referencias.has(id)).toBe(false);
+      expect(referencias.has(id)).toBe((bloquean as string[]).includes(id));
     }
   });
 

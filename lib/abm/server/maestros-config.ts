@@ -6,7 +6,8 @@ import { REFERENCE_FIELDS, TABLES, type FieldId, type TableKey } from "@/lib/air
 import type { FieldErrors, Mode, Values } from "@/lib/abm/fields";
 import { isClienteActivo } from "@/lib/abm/cliente-estado";
 import { MAESTRO_SPECS, type MaestroSlug, type MaestroSpec } from "@/lib/abm/maestros";
-import { cuentaConLineasDeAsiento } from "@/lib/contabilidad/server/plan-de-cuentas";
+import { bloqueoBorradoCuenta, conflictoCambioMoneda } from "@/lib/contabilidad/server/plan-de-cuentas";
+import { mensajeReferenciasConLineas, NOMBRES_REFERENCIAS_CONTABLES } from "@/lib/contabilidad/server/referencias";
 import { ROL_CLIENTE } from "@/lib/roles";
 import type { CheckConflict } from "./compensation";
 
@@ -106,6 +107,8 @@ const CLIENTE_REFERENCE_NOUNS: Record<string, [singular: string, plural: string]
   [T.clientes.fields.ventas]: ["venta", "ventas"],
   [T.clientes.fields.tesoreria]: ["movimiento de Tesorería", "movimientos de Tesorería"],
   [T.clientes.fields.comprobantesEmitidos]: ["comprobante emitido", "comprobantes emitidos"],
+  // CC-F6-02b: «Líneas de asiento».
+  ...NOMBRES_REFERENCIAS_CONTABLES,
 };
 
 /** "a", "a y b", "a, b y c". */
@@ -352,6 +355,7 @@ export const MAESTRO_CONFIGS: Record<MaestroSlug, MaestroConfig> = {
     unique: ["codigo"],
     links: { cliente: links.clienteActivo, unidadNegocio: links.unidadNegocio, usuarios: links.usuario },
     references: REFERENCE_FIELDS.proyectos,
+    referencedMessage: mensajeReferenciasConLineas,
     beforeWrite: proyectosBeforeWrite,
   },
 
@@ -371,6 +375,7 @@ export const MAESTRO_CONFIGS: Record<MaestroSlug, MaestroConfig> = {
     unique: ["cuit"],
     links: { categoriaPorDefecto: { ...links.categoria, allow: (f) => f[T.categorias.fields.tipo] === "Gasto" } },
     references: REFERENCE_FIELDS.proveedores,
+    referencedMessage: mensajeReferenciasConLineas,
   },
 
   socios: {
@@ -424,7 +429,13 @@ export const MAESTRO_CONFIGS: Record<MaestroSlug, MaestroConfig> = {
     },
     unique: ["codigo"],
     references: REFERENCE_FIELDS.planDeCuentas,
-    bloqueoDeBorrado: cuentaConLineasDeAsiento,
+    // CC-F6-02b: una cuenta con líneas de asiento no se borra (se desactiva) ni cambia de Moneda.
+    bloqueoDeBorrado: bloqueoBorradoCuenta,
+    beforeWrite: async ({ mode, id, values, existing }) => {
+      if (mode !== "edit" || !id || !("moneda" in values)) return {};
+      const conflicto = await conflictoCambioMoneda(id, values.moneda, existing?.[T.planDeCuentas.fields.moneda]);
+      return conflicto ? { conflict: { error: conflicto, fieldErrors: { moneda: conflicto } } } : {};
+    },
   },
 
   "unidades-de-negocio": {
@@ -433,6 +444,7 @@ export const MAESTRO_CONFIGS: Record<MaestroSlug, MaestroConfig> = {
     fieldIds: { nombre: T.unidadesNegocio.fields.nombre },
     unique: ["nombre"],
     references: REFERENCE_FIELDS.unidadesNegocio,
+    referencedMessage: mensajeReferenciasConLineas,
   },
 
   "tipos-de-operacion": {

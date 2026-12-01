@@ -1,0 +1,424 @@
+/**
+ * Motor contable puro (CC-F6-02b): validarAsiento (las 8 reglas y su orden), Clase, bimonetaridad
+ * (los 4 casos, el espejo del pago y redondeos), numeración por ejercicio y reglas de links.
+ */
+import { describe, expect, it } from "vitest";
+
+import {
+  ASIENTO_MESSAGES,
+  claseDeLineas,
+  validarAsiento,
+  validarVinculosAplicacion,
+  validarVinculosAsiento,
+  VINCULO_MESSAGES,
+  type CuentaContable,
+  type Linea,
+  type Origen,
+} from "@/lib/contabilidad/asientos";
+import { CODIGOS_SISTEMA, CUENTAS_SISTEMA } from "@/lib/contabilidad/cuentas-sistema";
+import { aplicarDinero, convertirAPesos, MONEDA_MESSAGES, type Aplicacion } from "@/lib/contabilidad/moneda";
+import { ejercicioDe, numerarAsientos, parseCierreEjercicio, type AsientoParaNumerar } from "@/lib/contabilidad/numeracion";
+
+const cuenta = (id: string, codigo: string, extra: Partial<CuentaContable> = {}): CuentaContable => ({
+  id,
+  codigo,
+  imputable: true,
+  estado: "Activa",
+  moneda: "ARS",
+  requiereUN: false,
+  requiereProyecto: false,
+  ...extra,
+});
+
+const C = {
+  caja: cuenta("recCAJA0000000001", "1.1.1.01"),
+  cajaUsd: cuenta("recCAJAUSD0000001", "1.1.1.02", { moneda: "USD" }),
+  deudores: cuenta("recDEUDORES000001", CUENTAS_SISTEMA.deudoresPorVentas, { moneda: "Ambas" }),
+  proveedores: cuenta("recPROVEEDORES001", CUENTAS_SISTEMA.proveedores, { moneda: "Ambas" }),
+  capital: cuenta("recCAPITAL0000001", "3.1.1.01"),
+  honorarios: cuenta("recHONORARIOS0001", "4.1.1.01", { requiereUN: true, requiereProyecto: true }),
+  titulo: cuenta("recTITULO00000001", "1.1.1", { imputable: false }),
+  inactiva: cuenta("recINACTIVA000001", "5.9.9.01", { estado: "Inactiva" }),
+  cajaB: cuenta("recCAJAB000000001", CUENTAS_SISTEMA.cajaB),
+  gasto6: cuenta("recGASTO600000001", "6.4.1.01"),
+  ganancia: cuenta("recGANANCIA000001", CUENTAS_SISTEMA.diferenciaDeCambioGanancia),
+  perdida: cuenta("recPERDIDA0000001", CUENTAS_SISTEMA.diferenciaDeCambioPerdida),
+};
+const CUENTAS = Object.values(C);
+
+let orden = 0;
+const base = { unidadNegocio: null, proyecto: null, cliente: null, proveedor: null };
+/** Línea en pesos (centavos). */
+const ars = (c: CuentaContable, debe: number, haber: number, extra: Partial<Linea> = {}): Linea => ({
+  cuenta: c.id,
+  debe,
+  haber,
+  monedaOriginal: "ARS",
+  importeOriginal: debe || haber,
+  tc: 1,
+  ...base,
+  orden: ++orden,
+  ...extra,
+});
+/** Línea en dólares: `original` en centavos de USD; Debe o Haber = ROUND(original × TC; 2). */
+const usd = (c: CuentaContable, lado: "debe" | "haber", original: number, tc: number, extra: Partial<Linea> = {}): Linea => {
+  const pesos = convertirAPesos(original, tc);
+  return { cuenta: c.id, debe: lado === "debe" ? pesos : 0, haber: lado === "haber" ? pesos : 0, monedaOriginal: "USD", importeOriginal: original, tc, ...base, orden: ++orden, ...extra };
+};
+
+const OTROS: Origen = { origen: "Tesorería", tipoTesoreria: "Otros" };
+const COBRANZA: Origen = { origen: "Tesorería", tipoTesoreria: "Cobranza" };
+const VENTA: Origen = { origen: "Venta" };
+
+const ok = (lineas: Linea[], origen: Origen = OTROS) => expect(validarAsiento(lineas, origen, CUENTAS)).toEqual({ ok: true });
+const falla = (lineas: Linea[], origen: Origen, regla: number, error: string, linea?: number) =>
+  expect(validarAsiento(lineas, origen, CUENTAS)).toEqual({ ok: false, regla, error, ...(linea ? { linea } : {}) });
+
+describe("CUENTAS_SISTEMA (CC-F6-02b)", () => {
+  it("expone por nombre las cuentas que usa el motor, y son cuentas del sistema protegidas", () => {
+    expect(CUENTAS_SISTEMA).toMatchObject({
+      deudoresPorVentas: "1.1.2.01",
+      proveedores: "2.1.1.01",
+      ivaDebitoFiscal: "2.1.3.01",
+      ivaCreditoFiscal: "1.1.3.01",
+      diferenciaDeCambioGanancia: "4.2.1.02",
+      diferenciaDeCambioPerdida: "5.4.1.03",
+    });
+    for (const k of ["deudoresPorVentas", "proveedores", "ivaDebitoFiscal", "ivaCreditoFiscal", "diferenciaDeCambioGanancia", "diferenciaDeCambioPerdida"] as const) {
+      expect(CODIGOS_SISTEMA).toContain(CUENTAS_SISTEMA[k]);
+    }
+  });
+
+  it("las Regularizadoras no están: el motor lee la marca, no el código", () => {
+    expect(CODIGOS_SISTEMA).not.toContain("1.1.2.02");
+    expect(CODIGOS_SISTEMA).not.toContain("1.2.1.99");
+  });
+});
+
+describe("validarAsiento · las 8 reglas", () => {
+  it("un asiento correcto pasa (ARS, USD, con UN/Proyecto, Cliente y Proveedor)", () => {
+    ok([ars(C.caja, 100_00, 0), ars(C.capital, 0, 100_00)]);
+    ok([usd(C.cajaUsd, "debe", 1_000_00, 1050.5), ars(C.capital, 0, 1_050_500_00)]);
+    ok([ars(C.deudores, 121_00, 0, { cliente: "recCLIENTE0000001" }), ars(C.honorarios, 0, 121_00, { unidadNegocio: "recUN000000000001", proyecto: "recPROY0000000001" })], VENTA);
+    ok([ars(C.proveedores, 50_00, 0, { proveedor: "recPROV0000000001" }), ars(C.caja, 0, 50_00)], { origen: "Tesorería", tipoTesoreria: "PagoAProveedores" });
+  });
+
+  it("1 · al menos 2 líneas; Debe o Haber > 0, nunca los dos", () => {
+    falla([ars(C.caja, 100_00, 0)], OTROS, 1, ASIENTO_MESSAGES.pocasLineas);
+    falla([ars(C.caja, 100_00, 0), ars(C.capital, 0, 0)], OTROS, 1, ASIENTO_MESSAGES.importeLinea(2), 2);
+    falla([ars(C.caja, 100_00, 100_00), ars(C.capital, 0, 0)], OTROS, 1, ASIENTO_MESSAGES.importeLinea(1), 1);
+    falla([ars(C.caja, -100_00, 0), ars(C.capital, 0, -100_00)], OTROS, 1, ASIENTO_MESSAGES.importeLinea(1), 1);
+    falla([ars(C.caja, 100.5, 0), ars(C.capital, 0, 100.5)], OTROS, 1, ASIENTO_MESSAGES.importeLinea(1), 1);
+  });
+
+  it("2 · Σ Debe = Σ Haber en centavos de ARS", () => {
+    falla([ars(C.caja, 100_00, 0), ars(C.capital, 0, 99_99)], OTROS, 2, ASIENTO_MESSAGES.desbalanceado(100_00, 99_99));
+    expect(ASIENTO_MESSAGES.desbalanceado(123_456_78, 1)).toBe("El asiento no balancea: el Debe suma $ 123.456,78 y el Haber $ 0,01.");
+    ok([ars(C.caja, 33_33, 0), ars(C.caja, 66_67, 0), ars(C.capital, 0, 100_00)]);
+  });
+
+  it("3 · cuentas imputables, activas y de la moneda de la línea", () => {
+    falla([ars(C.caja, 1_00, 0), ars({ ...C.capital, id: "recNOEXISTE000001" }, 0, 1_00)], OTROS, 3, ASIENTO_MESSAGES.cuentaInexistente(2), 2);
+    falla([ars(C.titulo, 1_00, 0), ars(C.capital, 0, 1_00)], OTROS, 3, ASIENTO_MESSAGES.cuentaNoImputable(1, "1.1.1"), 1);
+    falla([ars(C.caja, 1_00, 0), ars(C.inactiva, 0, 1_00)], OTROS, 3, ASIENTO_MESSAGES.cuentaInactiva(2, "5.9.9.01"), 2);
+    // USD solo acepta USD; ARS solo ARS; Ambas las dos.
+    falla([ars(C.cajaUsd, 1_00, 0), ars(C.capital, 0, 1_00)], OTROS, 3, ASIENTO_MESSAGES.monedaCuenta(1, "1.1.1.02", "USD"), 1);
+    falla([usd(C.caja, "debe", 1_00, 1000), ars(C.capital, 0, 1_000_00)], OTROS, 3, ASIENTO_MESSAGES.monedaCuenta(1, "1.1.1.01", "ARS"), 1);
+    ok([usd(C.deudores, "debe", 1_00, 1000, { cliente: "recCLIENTE0000001" }), ars(C.deudores, 0, 1_000_00, { cliente: "recCLIENTE0000001" })]);
+  });
+
+  it("4 · rubro 6 cerrado: si una línea es del rubro 6, todas", () => {
+    falla([ars(C.cajaB, 1_00, 0), ars(C.capital, 0, 1_00)], OTROS, 4, ASIENTO_MESSAGES.rubro6Mezclado);
+    ok([ars(C.cajaB, 1_00, 0), ars(C.gasto6, 0, 1_00)]);
+  });
+
+  it("5 · rubro 6 solo con Tesorería «Otros» (nunca Venta, Compra, Migración, Apertura ni Cierre)", () => {
+    const r6 = () => [ars(C.gasto6, 1_00, 0), ars(C.cajaB, 0, 1_00)];
+    for (const origen of [{ origen: "Venta" }, { origen: "Compra" }, { origen: "Migración" }, { origen: "Apertura" }, { origen: "Cierre" }, COBRANZA, { origen: "Tesorería", tipoTesoreria: "PagoAProveedores" }] as Origen[]) {
+      falla(r6(), origen, 5, ASIENTO_MESSAGES.rubro6Origen);
+    }
+    ok(r6(), OTROS);
+  });
+
+  it("6 · Requiere UN y Requiere Proyecto", () => {
+    falla([ars(C.caja, 1_00, 0), ars(C.honorarios, 0, 1_00, { proyecto: "recPROY0000000001" })], OTROS, 6, ASIENTO_MESSAGES.requiereUN(2, "4.1.1.01"), 2);
+    falla([ars(C.caja, 1_00, 0), ars(C.honorarios, 0, 1_00, { unidadNegocio: "recUN000000000001" })], OTROS, 6, ASIENTO_MESSAGES.requiereProyecto(2, "4.1.1.01"), 2);
+  });
+
+  it("7 · moneda: USD con TC > 0 y Debe/Haber = ROUND(original × TC; 2); ARS con TC 1 y original = importe", () => {
+    const capital = (pesos: number) => ars(C.capital, 0, pesos);
+    falla([{ ...usd(C.cajaUsd, "debe", 1_00, 1000), tc: 0 }, capital(1_000_00)], OTROS, 7, ASIENTO_MESSAGES.tcInvalido(1), 1);
+    falla([{ ...usd(C.cajaUsd, "debe", 1_00, 1000), importeOriginal: 0 }, capital(1_000_00)], OTROS, 7, ASIENTO_MESSAGES.importeOriginalInvalido(1), 1);
+    falla([{ ...usd(C.cajaUsd, "debe", 1_00, 1000), debe: 1_000_01 }, capital(1_000_01)], OTROS, 7, ASIENTO_MESSAGES.conversion(1), 1);
+    falla([{ ...ars(C.caja, 1_00, 0), tc: 1.5 }, capital(1_00)], OTROS, 7, ASIENTO_MESSAGES.arsTc(1), 1);
+    falla([{ ...ars(C.caja, 1_00, 0), importeOriginal: 2_00 }, capital(1_00)], OTROS, 7, ASIENTO_MESSAGES.arsTc(1), 1);
+    // Redondeo como Excel: 0,15 USD × 1003,3 = 150,495 → 150,50 (no 150,49).
+    ok([usd(C.cajaUsd, "debe", 15, 1003.3), capital(150_50)]);
+    expect(convertirAPesos(15, 1003.3)).toBe(150_50);
+  });
+
+  it("8 · Deudores por ventas exige Cliente y Proveedores exige Proveedor (también en Tesorería «Otros»)", () => {
+    falla([ars(C.deudores, 1_00, 0), ars(C.capital, 0, 1_00)], OTROS, 8, ASIENTO_MESSAGES.requiereCliente(1), 1);
+    falla([ars(C.caja, 1_00, 0), ars(C.proveedores, 0, 1_00)], OTROS, 8, ASIENTO_MESSAGES.requiereProveedor(2), 2);
+  });
+
+  it("el orden es fijo: devuelve el PRIMER error", () => {
+    // 1 antes que 2 y 3
+    falla([ars(C.titulo, 1_00, 0)], OTROS, 1, ASIENTO_MESSAGES.pocasLineas);
+    // 2 antes que 3
+    falla([ars(C.titulo, 1_00, 0), ars(C.capital, 0, 2_00)], OTROS, 2, ASIENTO_MESSAGES.desbalanceado(1_00, 2_00));
+    // 3 antes que 4 y 8
+    falla([ars(C.deudores, 1_00, 0), ars(C.inactiva, 0, 1_00)], OTROS, 3, ASIENTO_MESSAGES.cuentaInactiva(2, "5.9.9.01"), 2);
+    // 4 antes que 5
+    falla([ars(C.cajaB, 1_00, 0), ars(C.capital, 0, 1_00)], VENTA, 4, ASIENTO_MESSAGES.rubro6Mezclado);
+    // 5 antes que 6
+    falla([ars(C.gasto6, 1_00, 0), ars(C.cajaB, 0, 1_00)], VENTA, 5, ASIENTO_MESSAGES.rubro6Origen);
+    // 6 antes que 7
+    falla([{ ...ars(C.honorarios, 1_00, 0), tc: 2 }, ars(C.capital, 0, 1_00)], OTROS, 6, ASIENTO_MESSAGES.requiereUN(1, "4.1.1.01"), 1);
+    // 7 antes que 8
+    falla([ars(C.deudores, 1_00, 0), { ...ars(C.capital, 0, 1_00), tc: 2 }], OTROS, 7, ASIENTO_MESSAGES.arsTc(2), 2);
+  });
+
+  it("nota de crédito (Signo −1): el llamador invierte Debe y Haber y el asiento valida igual", () => {
+    const factura = [ars(C.deudores, 121_00, 0, { cliente: "recCLIENTE0000001" }), ars(C.honorarios, 0, 121_00, { unidadNegocio: "recUN000000000001", proyecto: "recPROY0000000001" })];
+    const nc = factura.map((l) => ({ ...l, debe: l.haber, haber: l.debe }));
+    ok(factura, VENTA);
+    ok(nc, VENTA);
+  });
+
+  it("Clase: «No documentado» si las líneas son del rubro 6; si no, «Normal»", () => {
+    expect(claseDeLineas([ars(C.gasto6, 1_00, 0), ars(C.cajaB, 0, 1_00)], CUENTAS)).toBe("No documentado");
+    expect(claseDeLineas([ars(C.caja, 1_00, 0), ars(C.capital, 0, 1_00)], CUENTAS)).toBe("Normal");
+  });
+});
+
+// ── Bimonetaridad ──────────────────────────────────────────────────────────
+
+const balancea = (a: Aplicacion) => expect(a.lineas.reduce((s, l) => s + l.debe, 0)).toBe(a.lineas.reduce((s, l) => s + l.haber, 0));
+/** Las propuestas pasan validarAsiento con la caja y la contraparte reales (y su moneda). */
+function validaComoAsiento(a: Aplicacion, cajaUsd: boolean, op: "cobranza" | "pago") {
+  const porCodigo = new Map(CUENTAS.map((c) => [c.codigo, c]));
+  const lineas: Linea[] = a.lineas.map((p, i) => ({
+    cuenta: p.rol === "caja" ? (cajaUsd ? C.cajaUsd.id : C.caja.id) : porCodigo.get(p.codigo!)!.id,
+    debe: p.debe,
+    haber: p.haber,
+    monedaOriginal: p.monedaOriginal,
+    importeOriginal: p.importeOriginal,
+    tc: p.tc,
+    ...base,
+    cliente: op === "cobranza" && p.rol === "contraparte" ? "recCLIENTE0000001" : null,
+    proveedor: op === "pago" && p.rol === "contraparte" ? "recPROV0000000001" : null,
+    orden: i + 1,
+  }));
+  expect(validarAsiento(lineas, op === "cobranza" ? COBRANZA : { origen: "Tesorería", tipoTesoreria: "PagoAProveedores" }, CUENTAS)).toEqual({ ok: true });
+}
+const aplicar = (...args: Parameters<typeof aplicarDinero>) => {
+  const r = aplicarDinero(...args);
+  if (!r.ok) throw new Error(r.error);
+  return r.data;
+};
+
+describe("moneda.ts · aplicación de una cobranza (y el pago, espejo)", () => {
+  it("factura USD cobrada en pesos: aplicado USD = ARS ÷ TC asignado; diferencia a 4.2.1.02 o 5.4.1.03", () => {
+    // Factura USD 1.000 a TC 1.000; se cobran $ 1.050.000 a TC asignado 1.050 → USD 1.000 aplicados, ganancia $ 50.000.
+    const a = aplicar("cobranza", { moneda: "USD", tc: 1000 }, { moneda: "ARS", importe: 1_050_000_00, tc: 1050 });
+    expect(a).toMatchObject({ aplicado: 1_000_00, caja: 1_050_000_00, cancelado: 1_000_000_00, diferencia: { importe: 50_000_00, lado: "ganancia" } });
+    expect(a.lineas).toEqual([
+      { rol: "caja", codigo: null, debe: 1_050_000_00, haber: 0, monedaOriginal: "ARS", importeOriginal: 1_050_000_00, tc: 1 },
+      { rol: "contraparte", codigo: CUENTAS_SISTEMA.deudoresPorVentas, debe: 0, haber: 1_000_000_00, monedaOriginal: "USD", importeOriginal: 1_000_00, tc: 1000 },
+      { rol: "diferencia", codigo: CUENTAS_SISTEMA.diferenciaDeCambioGanancia, debe: 0, haber: 50_000_00, monedaOriginal: "ARS", importeOriginal: 50_000_00, tc: 1 },
+    ]);
+    balancea(a);
+    validaComoAsiento(a, false, "cobranza");
+    // Con un TC asignado menor que el de la factura: pérdida.
+    const b = aplicar("cobranza", { moneda: "USD", tc: 1000 }, { moneda: "ARS", importe: 950_000_00, tc: 950 });
+    expect(b).toMatchObject({ aplicado: 1_000_00, diferencia: { importe: 50_000_00, lado: "perdida" } });
+    expect(b.lineas[2]).toMatchObject({ codigo: CUENTAS_SISTEMA.diferenciaDeCambioPerdida, debe: 50_000_00, haber: 0 });
+    balancea(b);
+    validaComoAsiento(b, false, "cobranza");
+  });
+
+  it("factura USD cobrada en dólares: Debe caja = USD × TC (del día); Haber Deudores = USD × TC de la factura", () => {
+    // USD 1.000 de una factura a TC 1.000, cobrados a TC 980 → pérdida $ 20.000.
+    const a = aplicar("cobranza", { moneda: "USD", tc: 1000 }, { moneda: "USD", importe: 1_000_00, tc: 980 });
+    expect(a).toMatchObject({ aplicado: 1_000_00, caja: 980_000_00, cancelado: 1_000_000_00, diferencia: { importe: 20_000_00, lado: "perdida" } });
+    expect(a.lineas[0]).toEqual({ rol: "caja", codigo: null, debe: 980_000_00, haber: 0, monedaOriginal: "USD", importeOriginal: 1_000_00, tc: 980 });
+    balancea(a);
+    validaComoAsiento(a, true, "cobranza");
+    // Mismo TC: sin diferencia (2 líneas).
+    const b = aplicar("cobranza", { moneda: "USD", tc: 1000 }, { moneda: "USD", importe: 1_000_00, tc: 1000 });
+    expect(b.diferencia).toBeNull();
+    expect(b.lineas).toHaveLength(2);
+  });
+
+  it("factura ARS cobrada en dólares: aplicado ARS = USD × TC asignado; sin diferencia", () => {
+    // USD 1.000 a TC asignado 1.000 → $ 1.000.000 aplicados a una factura en pesos.
+    const a = aplicar("cobranza", { moneda: "ARS", tc: 1 }, { moneda: "USD", importe: 1_000_00, tc: 1000 });
+    expect(a).toMatchObject({ aplicado: 1_000_000_00, caja: 1_000_000_00, cancelado: 1_000_000_00, diferencia: null });
+    expect(a.lineas).toEqual([
+      { rol: "caja", codigo: null, debe: 1_000_000_00, haber: 0, monedaOriginal: "USD", importeOriginal: 1_000_00, tc: 1000 },
+      { rol: "contraparte", codigo: CUENTAS_SISTEMA.deudoresPorVentas, debe: 0, haber: 1_000_000_00, monedaOriginal: "ARS", importeOriginal: 1_000_000_00, tc: 1 },
+    ]);
+    validaComoAsiento(a, true, "cobranza");
+  });
+
+  it("factura ARS cobrada en pesos: aplicado = ARS, sin TC ni diferencia", () => {
+    const a = aplicar("cobranza", { moneda: "ARS", tc: 1 }, { moneda: "ARS", importe: 121_00, tc: null });
+    expect(a).toMatchObject({ aplicado: 121_00, caja: 121_00, cancelado: 121_00, diferencia: null });
+    expect(a.lineas.map((l) => [l.debe, l.haber, l.tc])).toEqual([
+      [121_00, 0, 1],
+      [0, 121_00, 1],
+    ]);
+    validaComoAsiento(a, false, "cobranza");
+  });
+
+  it("pago (espejo): Debe Proveedores, Haber caja, y ganancia/pérdida al revés", () => {
+    // Compra USD 1.000 a TC 1.000 pagada con USD 1.000 a TC 980: se pagó menos → ganancia $ 20.000.
+    const a = aplicar("pago", { moneda: "USD", tc: 1000 }, { moneda: "USD", importe: 1_000_00, tc: 980 });
+    expect(a).toMatchObject({ caja: 980_000_00, cancelado: 1_000_000_00, diferencia: { importe: 20_000_00, lado: "ganancia" } });
+    expect(a.lineas).toEqual([
+      { rol: "caja", codigo: null, debe: 0, haber: 980_000_00, monedaOriginal: "USD", importeOriginal: 1_000_00, tc: 980 },
+      { rol: "contraparte", codigo: CUENTAS_SISTEMA.proveedores, debe: 1_000_000_00, haber: 0, monedaOriginal: "USD", importeOriginal: 1_000_00, tc: 1000 },
+      { rol: "diferencia", codigo: CUENTAS_SISTEMA.diferenciaDeCambioGanancia, debe: 0, haber: 20_000_00, monedaOriginal: "ARS", importeOriginal: 20_000_00, tc: 1 },
+    ]);
+    balancea(a);
+    validaComoAsiento(a, true, "pago");
+    // Pagada en pesos a un TC mayor: pérdida.
+    const b = aplicar("pago", { moneda: "USD", tc: 1000 }, { moneda: "ARS", importe: 1_050_000_00, tc: 1050 });
+    expect(b.diferencia).toEqual({ importe: 50_000_00, lado: "perdida" });
+    expect(b.lineas[2]).toMatchObject({ codigo: CUENTAS_SISTEMA.diferenciaDeCambioPerdida, debe: 50_000_00, haber: 0 });
+    balancea(b);
+    validaComoAsiento(b, false, "pago");
+    for (const [comp, dinero] of [
+      [{ moneda: "ARS", tc: 1 }, { moneda: "USD", importe: 10_00, tc: 1234.5678 }],
+      [{ moneda: "ARS", tc: 1 }, { moneda: "ARS", importe: 10_00, tc: null }],
+    ] as const) {
+      const p = aplicar("pago", comp, dinero);
+      balancea(p);
+      validaComoAsiento(p, dinero.moneda === "USD", "pago");
+    }
+  });
+
+  it("redondeos: siempre balancea en centavos y las líneas validan (incluye TC con 4 decimales y montos chicos)", () => {
+    // $ 100 a TC 3 → USD 33,33 (redondeo); a TC de factura 2,9999 → $ 99,99; ganancia $ 0,01.
+    const a = aplicar("cobranza", { moneda: "USD", tc: 2.9999 }, { moneda: "ARS", importe: 100_00, tc: 3 });
+    expect(a).toMatchObject({ aplicado: 33_33, cancelado: 99_99, diferencia: { importe: 1, lado: "ganancia" } });
+    // Mitad lejos del cero como Excel: USD 0,15 × 1003,3 = 150,495 → 150,50.
+    expect(aplicar("cobranza", { moneda: "ARS", tc: 1 }, { moneda: "USD", importe: 15, tc: 1003.3 }).aplicado).toBe(150_50);
+    let semilla = 7;
+    const azar = () => (semilla = (semilla * 16807) % 2147483647) / 2147483647;
+    for (let i = 0; i < 300; i++) {
+      const tcComp = Math.round((800 + azar() * 600) * 10000) / 10000;
+      const tcDin = Math.round((800 + azar() * 600) * 10000) / 10000;
+      const importe = 1 + Math.floor(azar() * 5_000_000_00);
+      for (const op of ["cobranza", "pago"] as const) {
+        for (const [comp, din] of [
+          ["USD", "ARS"],
+          ["USD", "USD"],
+          ["ARS", "USD"],
+          ["ARS", "ARS"],
+        ] as const) {
+          const r = aplicarDinero(op, { moneda: comp, tc: comp === "USD" ? tcComp : 1 }, { moneda: din, importe, tc: din === "ARS" && comp === "ARS" ? null : tcDin });
+          if (!r.ok) {
+            expect(r.error).toBe(MONEDA_MESSAGES.muyChico);
+            continue;
+          }
+          balancea(r.data);
+          validaComoAsiento(r.data, din === "USD", op);
+        }
+      }
+    }
+  });
+
+  it("errores: importe ≤ 0, TC faltante y montos que no llegan a un centavo", () => {
+    expect(aplicarDinero("cobranza", { moneda: "ARS", tc: 1 }, { moneda: "ARS", importe: 0, tc: null })).toEqual({ ok: false, error: MONEDA_MESSAGES.importe });
+    expect(aplicarDinero("cobranza", { moneda: "USD", tc: 1000 }, { moneda: "ARS", importe: 100_00, tc: null })).toEqual({ ok: false, error: MONEDA_MESSAGES.tc });
+    expect(aplicarDinero("cobranza", { moneda: "USD", tc: 0 }, { moneda: "ARS", importe: 100_00, tc: 1000 })).toEqual({ ok: false, error: MONEDA_MESSAGES.tcComprobante });
+    expect(aplicarDinero("cobranza", { moneda: "ARS", tc: 1 }, { moneda: "USD", importe: 10_00, tc: 0 })).toEqual({ ok: false, error: MONEDA_MESSAGES.tc });
+    expect(aplicarDinero("cobranza", { moneda: "USD", tc: 1000 }, { moneda: "ARS", importe: 1, tc: 1000 })).toEqual({ ok: false, error: MONEDA_MESSAGES.muyChico });
+  });
+});
+
+// ── Numeración ─────────────────────────────────────────────────────────────
+
+const asiento = (id: string, fecha: string, createdTime = "2026-07-01T10:00:00.000Z", estado = "Vigente"): AsientoParaNumerar => ({ id, fecha, createdTime, estado });
+const numeros = (asientos: AsientoParaNumerar[], cierre = "06-30") => {
+  const r = numerarAsientos(asientos, cierre);
+  if (!r.ok) throw new Error(r.error);
+  return Object.fromEntries([...r.data].map(([id, n]) => [id, `${n.ejercicio}/${n.numero}`]));
+};
+
+describe("numeración por ejercicio", () => {
+  it("el ejercicio empieza el día siguiente al cierre: 30/06 cierra 2026, 01/07 abre 2027", () => {
+    const cierre = { mes: 6, dia: 30 };
+    expect(ejercicioDe("2026-06-30", cierre)).toBe(2026);
+    expect(ejercicioDe("2026-07-01", cierre)).toBe(2027);
+    expect(ejercicioDe("2027-01-15", cierre)).toBe(2027);
+    expect(ejercicioDe("2026-12-31", { mes: 12, dia: 31 })).toBe(2026);
+    expect(ejercicioDe("2027-01-01", { mes: 12, dia: 31 })).toBe(2027);
+  });
+
+  it("correlativo desde 1 en cada ejercicio, por Fecha", () => {
+    expect(numeros([asiento("recC", "2026-07-02"), asiento("recA", "2026-06-29"), asiento("recB", "2026-06-30"), asiento("recD", "2026-07-01")])).toEqual({
+      recA: "2026/1",
+      recB: "2026/2",
+      recD: "2027/1",
+      recC: "2027/2",
+    });
+  });
+
+  it("misma fecha: por createdTime y, si coincide (precisión de segundos), por ID", () => {
+    expect(
+      numeros([
+        asiento("recZ", "2026-07-01", "2026-07-01T10:00:00.000Z"),
+        asiento("recB", "2026-07-01", "2026-07-01T10:00:05.000Z"),
+        asiento("recA", "2026-07-01", "2026-07-01T10:00:05.000Z"),
+      ]),
+    ).toEqual({ recZ: "2027/1", recA: "2027/2", recB: "2027/3" });
+  });
+
+  it("los Anulados no llevan número; borrar o regenerar no deja huecos", () => {
+    const todos = [asiento("rec1", "2026-07-01"), asiento("rec2", "2026-07-02"), asiento("rec3", "2026-07-03")];
+    expect(numeros([...todos.slice(0, 1), { ...todos[1], estado: "Anulado" }, todos[2]])).toEqual({ rec1: "2027/1", rec3: "2027/2" });
+    // Se borra el 2: el 3 pasa a ser el 2.
+    expect(numeros([todos[0], todos[2]])).toEqual({ rec1: "2027/1", rec3: "2027/2" });
+    // Se regenera el 1 (registro nuevo, createdTime posterior, misma fecha): sigue siendo el 1.
+    expect(numeros([asiento("rec9", "2026-07-01", "2026-07-09T00:00:00.000Z"), todos[1], todos[2]])).toEqual({ rec9: "2027/1", rec2: "2027/2", rec3: "2027/3" });
+  });
+
+  it("un Parámetro inválido es un error (no se usa un valor por defecto)", () => {
+    for (const malo of ["", "30/06", "6-30", "13-01", "06-31", "02-29", "00-10", "2026-06-30", null, 630]) {
+      expect(numerarAsientos([asiento("rec1", "2026-07-01")], malo)).toMatchObject({ ok: false });
+      expect(parseCierreEjercicio(malo)).toMatchObject({ ok: false });
+    }
+    expect(parseCierreEjercicio("06-30")).toEqual({ ok: true, data: { mes: 6, dia: 30 } });
+    expect(parseCierreEjercicio("12-31")).toEqual({ ok: true, data: { mes: 12, dia: 31 } });
+    expect(numerarAsientos([asiento("rec1", "2026-02-30")], "06-30")).toMatchObject({ ok: false });
+  });
+});
+
+// ── Links ──────────────────────────────────────────────────────────────────
+
+describe("reglas de links", () => {
+  const v = (venta: string[] = [], compra: string[] = [], tesoreria: string[] = []) => ({ venta, compra, tesoreria });
+  it("asiento: a lo sumo uno de Venta, Compra o Tesorería; exactamente el de su origen", () => {
+    expect(validarVinculosAsiento("Venta", v(["recV"]))).toBeNull();
+    expect(validarVinculosAsiento("Compra", v([], ["recC"]))).toBeNull();
+    expect(validarVinculosAsiento("Tesorería", v([], [], ["recT"]))).toBeNull();
+    expect(validarVinculosAsiento("Migración", v())).toBeNull();
+    expect(validarVinculosAsiento("Venta", v())).toBe(VINCULO_MESSAGES.falta("Venta"));
+    expect(validarVinculosAsiento("Venta", v([], ["recC"]))).toBe(VINCULO_MESSAGES.falta("Venta"));
+    expect(validarVinculosAsiento("Venta", v(["recV", "recW"]))).toBe(VINCULO_MESSAGES.masDeUno);
+    expect(validarVinculosAsiento("Tesorería", v(["recV"], [], ["recT"]))).toBe(VINCULO_MESSAGES.masDeUno);
+    expect(validarVinculosAsiento("Apertura", v([], ["recC"], ["recT"]))).toBe(VINCULO_MESSAGES.masDeUno);
+  });
+
+  it("aplicación: exactamente un movimiento de Tesorería y exactamente una Venta o una Compra", () => {
+    expect(validarVinculosAplicacion({ movimientoTesoreria: ["recT"], venta: ["recV"], compra: [] })).toBeNull();
+    expect(validarVinculosAplicacion({ movimientoTesoreria: ["recT"], venta: [], compra: ["recC"] })).toBeNull();
+    expect(validarVinculosAplicacion({ movimientoTesoreria: [], venta: ["recV"], compra: [] })).toBe(VINCULO_MESSAGES.aplicacionMovimiento);
+    expect(validarVinculosAplicacion({ movimientoTesoreria: ["recT", "recU"], venta: ["recV"], compra: [] })).toBe(VINCULO_MESSAGES.aplicacionMovimiento);
+    expect(validarVinculosAplicacion({ movimientoTesoreria: ["recT"], venta: ["recV"], compra: ["recC"] })).toBe(VINCULO_MESSAGES.aplicacionComprobante);
+    expect(validarVinculosAplicacion({ movimientoTesoreria: ["recT"], venta: [], compra: [] })).toBe(VINCULO_MESSAGES.aplicacionComprobante);
+  });
+});

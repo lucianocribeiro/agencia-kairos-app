@@ -6,6 +6,10 @@
  * En Maestros › Plan de cuentas, cada código exacto de acá no se puede borrar, renombrar,
  * cambiar de código, desactivar ni cambiar Imputable (409). Cambiar un código exige un
  * prompt que cambie esta constante y el registro de Airtable juntos.
+ *
+ * El motor contable (CC-F6-02b) usa por nombre: deudoresPorVentas, proveedores, ivaDebitoFiscal,
+ * ivaCreditoFiscal, diferenciaDeCambioGanancia y diferenciaDeCambioPerdida. Las Regularizadoras
+ * (1.1.2.02, 1.2.1.99) NO van acá: el motor lee la marca Regularizadora, no su código.
  */
 export const CUENTAS_SISTEMA = {
   deudoresPorVentas: "1.1.2.01",
@@ -18,7 +22,9 @@ export const CUENTAS_SISTEMA = {
   cajaB: "6.1.1.01",
   /** Caja y Bancos: todo el grupo, por prefijo (no protege cada cuenta del grupo). */
   cajaYBancosPrefijo: "1.1.1.",
-  diferenciaDeCambio: { ganancia: "4.2.1.02", perdida: "5.4.1.03" },
+  /** Diferencia de cambio (CC-F6-02b, lib/contabilidad/moneda.ts): ganancia y pérdida. */
+  diferenciaDeCambioGanancia: "4.2.1.02",
+  diferenciaDeCambioPerdida: "5.4.1.03",
   /** Opciones de «Otros tributos» en Ventas. */
   otrosTributosVentas: ["2.1.3.03", "2.1.3.04", "2.1.3.12", "2.1.3.13", "2.1.3.31", "2.1.3.51", "2.1.3.81"],
   /** Opciones de «Otros tributos» en Compras. */

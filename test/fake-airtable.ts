@@ -42,6 +42,27 @@ export function createFakeAirtable() {
   };
   /** Registros que `list` no devuelve (simula una relectura que no trae lo recién escrito). */
   const hidden: { tableId: string; when: (rec: Rec) => boolean }[] = [];
+  /** Pares link ↔ inverso que el fake mantiene como Airtable (opt-in, ver `linkInverse`). */
+  const inverses: { source: string; link: string; target: string; inverse: string }[] = [];
+  const syncInverses = () => {
+    for (const pair of inverses) {
+      const targetIds = new Set(rows(pair.target).map((r) => r.id));
+      for (const r of rows(pair.source)) {
+        const v = r.fields[pair.link];
+        if (!Array.isArray(v)) continue;
+        const kept = v.filter((id) => targetIds.has(id));
+        if (kept.length > 0) r.fields[pair.link] = kept;
+        else delete r.fields[pair.link];
+      }
+      for (const t of rows(pair.target)) {
+        const linked = rows(pair.source)
+          .filter((r) => Array.isArray(r.fields[pair.link]) && (r.fields[pair.link] as unknown[]).includes(t.id))
+          .map((r) => r.id);
+        if (linked.length > 0) t.fields[pair.inverse] = linked;
+        else delete t.fields[pair.inverse];
+      }
+    }
+  };
   let seq = 0;
   const newId = () => `rec${String(++seq).padStart(14, "0")}`;
   const rows = (tableId: string) => {
@@ -89,6 +110,7 @@ export function createFakeAirtable() {
           deleted.push(id);
         }
       }
+      syncInverses();
       return deleted;
     },
     async create(tableId: string, records: Fields[]) {
@@ -97,11 +119,13 @@ export function createFakeAirtable() {
       records.forEach((fields) => assertWritableFields(tableId, fields));
       await hold("create", tableId);
       maybeFail("create", tableId, call);
-      return records.map((fields) => {
+      const out = records.map((fields) => {
         const rec = { id: newId(), createdTime: new Date().toISOString(), fields: { ...fields } };
         rows(tableId).push(rec);
         return { ...rec, fields: {} };
       });
+      syncInverses();
+      return out;
     },
     async update(tableId: string, records: { id: string; fields: Fields }[]) {
       const call: FakeCall = { method: "update", tableId, payload: records };
@@ -109,7 +133,7 @@ export function createFakeAirtable() {
       records.forEach((r) => assertWritableFields(tableId, r.fields));
       await hold("update", tableId);
       maybeFail("update", tableId, call);
-      return records.map(({ id, fields }) => {
+      const out = records.map(({ id, fields }) => {
         const rec = rows(tableId).find((r) => r.id === id);
         if (!rec) throw new Error(`no existe ${id}`);
         for (const [k, v] of Object.entries(fields)) {
@@ -118,6 +142,8 @@ export function createFakeAirtable() {
         }
         return { ...rec, fields: {} };
       });
+      syncInverses();
+      return out;
     },
   };
 
@@ -127,6 +153,7 @@ export function createFakeAirtable() {
     rows,
     seed(tableId: string, fields: Fields, id = newId()) {
       rows(tableId).push({ id, createdTime: new Date().toISOString(), fields: { ...fields } });
+      syncInverses();
       return id;
     },
     fail(method: FakeCall["method"], tableId: string, error = new Error("falla simulada")) {
@@ -144,6 +171,15 @@ export function createFakeAirtable() {
     hide(tableId: string, when: (rec: { id: string; fields: Fields }) => boolean) {
       hidden.push({ tableId, when });
     },
+    /**
+     * Mantiene el link inverso como Airtable: `inverse` en `target` = los registros de `source` cuyo
+     * `link` lo incluye; borrar un registro de `target` lo saca de `link`. Opt-in (los demás tests
+     * siguen sembrando sus inversos a mano).
+     */
+    linkInverse(source: string, link: string, target: string, inverse: string) {
+      inverses.push({ source, link, target, inverse });
+      syncInverses();
+    },
     /** Cambia el createdTime de un registro (para probar desempates). */
     setCreatedTime(tableId: string, id: string, createdTime: string) {
       rows(tableId).find((r) => r.id === id)!.createdTime = createdTime;
@@ -155,6 +191,7 @@ export function createFakeAirtable() {
       rules.length = 0;
       barriers.clear();
       hidden.length = 0;
+      inverses.length = 0;
     },
   };
 }

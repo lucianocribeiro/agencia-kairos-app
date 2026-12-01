@@ -1,5 +1,7 @@
 import {
   ArrowLeftRight,
+  BookOpen,
+  BookText,
   Briefcase,
   ChartColumn,
   Building2,
@@ -69,6 +71,9 @@ export const REPORTES_NAV: readonly NavLink[] = [
   { label: "Proforma", href: "/reportes/proforma", icon: FileText },
 ];
 
+/** Contabilidad (Fase 6). CC-F6-03a: solo el Diario; Mayores y Balance se suman en F6-03b (sin links muertos). */
+export const CONTABILIDAD_NAV: readonly NavLink[] = [{ label: "Diario", href: "/contabilidad/diario", icon: BookText }];
+
 export const NAV_BY_ROLE: Record<Role, readonly NavItem[]> = {
   Admin: [
     { label: "Dashboard", href: "/dashboard", icon: LayoutDashboard },
@@ -93,6 +98,7 @@ export const NAV_BY_ROLE: Record<Role, readonly NavItem[]> = {
     },
     { label: "Tesorería", href: "/tesoreria", icon: Wallet },
     { label: "Reportes", href: "/reportes", icon: ChartColumn, children: REPORTES_NAV },
+    { label: "Contabilidad", href: "/contabilidad", icon: BookOpen, children: CONTABILIDAD_NAV },
     { label: "Usuarios", href: "/usuarios", icon: Users },
     { label: "Maestros", href: "/maestros", icon: Database, children: MAESTROS },
     // Después de Maestros (donde está Clientes): un lead convertido pasa a Maestros › Clientes.

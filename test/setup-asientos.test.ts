@@ -201,6 +201,21 @@ describe("setup-asientos · --verify", () => {
       expect(r.err).toContain(mensaje);
     });
 
+    it.each([
+      ["líneas en [0,0]", [[0, 0], [0, 0]], 1],
+      ["negativos balanceados", [[-10, 0], [0, -10]], 1],
+      ["los dos lados positivos en una línea", [[10, 10], [0, 0]], 1],
+      ["nota de crédito válida", [[0, 121], [121, 0]], 0],
+      ["asiento multilínea válido", [[100, 0], [21, 0], [0, 121]], 0],
+    ] as [string, [number, number][], number][])("%s → exit %s", async (_n, pares, code) => {
+      const asientos = [asiento("recQ1", "2026-07-01T10:00:00.000Z", "Vigente", [], "Migración")];
+      const lineas = pares.map(([d, h], i) => linea(`recQL${i}`, "recQ1", d, h));
+      const r = await run(fakeAirtable(fullBase(), fullParams(), { asientos, lineas }), true);
+      expect(r.code).toBe(code);
+      expect(r.writes).toEqual([]);
+      if (code === 1) expect(r.err).toContain("una línea inválida (Debe y Haber en 0, los dos positivos, negativos o fuera de rango): recQ1");
+    });
+
     it("Migración, Apertura y Cierre sin registro de origen → 0", async () => {
       const asientos = ["Migración", "Apertura", "Cierre"].map((o, i) => asiento(`recK${i}`, "2026-07-01T10:00:00.000Z", "Vigente", [], o));
       const r = await run(fakeAirtable(fullBase(), fullParams(), { asientos, lineas: pares("recK0", "recK1", "recK2") }), true);

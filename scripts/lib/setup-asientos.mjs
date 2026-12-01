@@ -17,7 +17,10 @@
  *   sin el link a su origen; un Vigente con menos de 2 líneas; un Vigente con Debe ≠ Haber; un Vigente
  *   con algún Debe/Haber vacío o no numérico (nunca se toma como 0); un Vigente con Origen vacío o
  *   desconocido (CC-F6-02b-FIX3: fail-closed para todo registro activo).
- *   ⚠ aviso (→ 0): borradores huérfanos (Anulado, sin vincular, > 10 min), líneas sin asiento y
+ *   ✖ también: un Vigente con una línea que no cumple `lineaActivaValida` (CC-F6-02b-FIX4).
+ *   ⚠ aviso (→ 0): borradores huérfanos = todo asiento no Vigente y sin vincular de más de 10 minutos
+ *   (Anulado, o con Estado vacío/inválido; ahí aparecen también los asientos anulados y CONSERVADOS
+ *   para revisión manual), líneas sin asiento y
  *   líneas que apuntan a un asiento que no existe. Solo informa: nunca borra ni corrige nada. Se corre con `node --experimental-strip-types` para importar el .ts.
  * - Si algo se creó, imprime los IDs y → 1 («Actualizá schema.ts…»), como los demás setup.
  *
@@ -495,6 +498,7 @@ export async function setupAsientos({
     if (datos.vigentesConPocasLineas.length > 0) error(`✖ Asientos Vigentes con menos de 2 líneas: ${datos.vigentesConPocasLineas.join(", ")}`);
     if (datos.vigentesDesbalanceados.length > 0) error(`✖ Asientos Vigentes con Debe ≠ Haber: ${datos.vigentesDesbalanceados.join(", ")}`);
     if (datos.vigentesConImportesInvalidos.length > 0) error(`✖ Asientos Vigentes con una línea sin Debe o Haber numérico (no se toma como 0): ${datos.vigentesConImportesInvalidos.join(", ")}`);
+    if (datos.vigentesConLineasInvalidas.length > 0) error(`✖ Asientos Vigentes con una línea inválida (Debe y Haber en 0, los dos positivos, negativos o fuera de rango): ${datos.vigentesConLineasInvalidas.join(", ")}`);
     if (datos.vigentesOrigenDesconocido.length > 0) error(`✖ Asientos Vigentes con Origen vacío o desconocido: ${datos.vigentesOrigenDesconocido.join(", ")}`);
     return 1;
   }

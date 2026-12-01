@@ -18,7 +18,7 @@ import {
   type ReglaAsiento,
   type VinculosAsiento,
 } from "../asientos";
-import { elegirVigenteSano, type Candidato, type LineaEstado } from "../integridad";
+import { elegirVigenteSano, esVigenteSano, type Candidato, type LineaEstado } from "../integridad";
 import { esFechaIso, numerarAsientos, PARAM_CIERRE_EJERCICIO } from "../numeracion";
 import { verificarMesAbierto } from "./cierre";
 
@@ -62,7 +62,8 @@ import { verificarMesAbierto } from "./cierre";
  *
  * Contrato ante fallas (fail-closed): se deshace lo que se SABE que se creó (también las líneas que un
  * create aplicó aunque respondió con error: se releen desde el borrador); si el borrador no se puede
- * releer, se conserva el asiento (borrador huérfano) y se borran solo las líneas conocidas; lo que no
+ * releer, no se borra nada (borrador huérfano); todo borrado de un asiento pasa por
+ * `borrarAsientosConfirmados` (relee por ID y exige exactamente Anulado y sin links); lo que no
  * se puede deshacer se loguea solo por ID de registro y queda detectable con
  * `npm run setup:asientos -- --verify`. No se promete un rollback total.
  *
@@ -369,39 +370,66 @@ export async function leerAsientosNumerados(): Promise<{ ok: true; data: Asiento
 
 export type Reconciliacion = { ok: true; vigente: string | null; anulados: string[] } | { ok: false; anulados: string[] };
 
-/** Los Vigentes de un origen con sus líneas, para elegir el sano más nuevo. Líneas ilegibles → null. */
+/** Una lectura necesaria que no estuvo disponible (incertidumbre, no evidencia de nada). */
+class LecturaNoDisponible extends Error {
+  constructor(readonly ids: string[]) {
+    super("lectura no disponible");
+  }
+}
+
+/** Exactamente Anulado y sin ningún link de origen: lo único que se puede borrar. */
+const anuladoSinVincular = (a: AsientoLeido) => a.estado === "Anulado" && a.venta.length + a.compra.length + a.tesoreria.length === 0;
+
+/**
+ * Las líneas de un asiento (por su inverso), para el chequeo de salud. Se reintenta como una unidad.
+ * null = la lectura no estuvo disponible. Si se leyó pero faltan líneas del inverso, `completas: false`
+ * (eso sí es evidencia: el candidato no es sano).
+ */
+async function leerLineasDe(a: AsientoLeido): Promise<{ lineas: LineaEstado[]; completas: boolean } | null> {
+  if (a.lineas.length === 0) return { lineas: [], completas: true };
+  return conReintento(async () => {
+    const leidas = await leerPorIds(L.id, a.lineas, [L.fields.asiento, L.fields.debe, L.fields.haber]);
+    return {
+      lineas: leidas.map((r) => ({
+        id: r.id,
+        asiento: ids(r.fields[L.fields.asiento]),
+        debe: typeof r.fields[L.fields.debe] === "number" ? (r.fields[L.fields.debe] as number) : null,
+        haber: typeof r.fields[L.fields.haber] === "number" ? (r.fields[L.fields.haber] as number) : null,
+      })),
+      completas: leidas.length === new Set(a.lineas).size,
+    };
+  });
+}
+
+/**
+ * Los Vigentes de un origen con sus líneas. Todo o nada: si la lectura de las líneas de algún candidato
+ * sigue sin estar disponible después del reintento, lanza `LecturaNoDisponible` (no se clasifica a nadie).
+ * Solo una lectura EXITOSA que muestra líneas faltantes o inválidas deja a un candidato como no sano.
+ */
 async function candidatosDe(asientos: readonly AsientoLeido[], turno: () => Promise<void>): Promise<Candidato[]> {
   const out: Candidato[] = [];
+  const noDisponibles: string[] = [];
   for (const a of asientos.filter((x) => x.estado === "Vigente")) {
     await turno();
-    let lineas: LineaEstado[] | null;
-    try {
-      const leidas = a.lineas.length > 0 ? await leerPorIds(L.id, a.lineas, [L.fields.asiento, L.fields.debe, L.fields.haber]) : [];
-      // Una línea del inverso que no se pudo leer → no se adivina: el candidato no es sano.
-      lineas =
-        leidas.length === new Set(a.lineas).size
-          ? leidas.map((r) => ({
-              id: r.id,
-              asiento: ids(r.fields[L.fields.asiento]),
-              debe: typeof r.fields[L.fields.debe] === "number" ? (r.fields[L.fields.debe] as number) : null,
-              haber: typeof r.fields[L.fields.haber] === "number" ? (r.fields[L.fields.haber] as number) : null,
-            }))
-          : null;
-    } catch {
-      lineas = null;
+    const lectura = await leerLineasDe(a);
+    if (lectura === null) {
+      noDisponibles.push(a.id);
+      continue;
     }
-    out.push({ asiento: a, lineas });
+    out.push({ asiento: a, lineas: lectura.completas ? lectura.lineas : null });
   }
+  if (noDisponibles.length > 0) throw new LecturaNoDisponible(noDisponibles);
   return out;
 }
 
 /**
- * Converge un origen al invariante con «gana el más nuevo SANO» (CC-F6-02b-FIX3): si tiene más de un
- * asiento Vigente, se leen las líneas de cada uno (pausado y en tandas) y se elige con
+ * Converge un origen al invariante con «gana el más nuevo SANO» (CC-F6-02b-FIX3/FIX4). Lee las líneas
+ * de cada Vigente (pausado, en tandas, reintentando cada candidato como una unidad) y elige con
  * `elegirVigenteSano`: el sano más nuevo queda y todos los demás Vigentes pasan a Anulado y se
- * desvinculan (lotes de 10, ≤ 4 pedidos/s). Si NINGUNO es sano no se anula nada: ok: false, se
- * loguean los IDs y queda para --verify y la reparación manual. Relee hasta que queda uno. Con un
- * solo Vigente (o ninguno) no hay nada que converger. Nunca lanza.
+ * desvinculan (lotes de 10, ≤ 4 pedidos/s). **Todo o nada con las lecturas**: si alguna lectura
+ * necesaria sigue sin estar disponible, ok: false y no se escribe NADA. Si ningún candidato es sano,
+ * ok: false y no se anula nada. Con un solo Vigente también se chequea su salud: ok: true solo si está
+ * sano. Con ninguno: { ok: true, vigente: null } sin leer candidatos. Nunca lanza.
  */
 export async function reconciliarOrigen(ref: OrigenRef, deps: Deps = {}): Promise<Reconciliacion> {
   const link = LINK[ref.tabla].enAsiento;
@@ -410,24 +438,26 @@ export async function reconciliarOrigen(ref: OrigenRef, deps: Deps = {}): Promis
   for (let intento = 0; intento < 3; intento++) {
     const asientos = await conReintento(() => leerAsientosDeOrigen(ref));
     if (asientos === null) {
-      log("reconciliarOrigen: no se pudo leer el origen", { origen: ref.id });
+      log("reconciliarOrigen: no se pudo leer el origen; no se escribe nada", { origen: ref.id });
       return { ok: false, anulados };
     }
     const vigentes = asientos.filter((a) => a.estado === "Vigente");
-    if (vigentes.length <= 1) return { ok: true, vigente: vigentes[0]?.id ?? null, anulados };
-    if (intento === 2) {
-      log("reconciliarOrigen: siguen quedando varios Vigentes", { origen: ref.id, vigentes: vigentes.map((a) => a.id) });
-      return { ok: false, anulados };
-    }
+    if (vigentes.length === 0) return { ok: true, vigente: null, anulados };
     let candidatos: Candidato[];
     try {
       candidatos = await candidatosDe(asientos, turno);
-    } catch {
-      candidatos = vigentes.map((a) => ({ asiento: a, lineas: null }));
+    } catch (e) {
+      log("reconciliarOrigen: una lectura necesaria no está disponible; no se escribe nada", { origen: ref.id, asientos: e instanceof LecturaNoDisponible ? e.ids : vigentes.map((a) => a.id) });
+      return { ok: false, anulados };
     }
     const { ganador, perdedores, noSanos, sinSanos } = elegirVigenteSano(candidatos, ref.id);
     if (sinSanos || !ganador) {
       log("reconciliarOrigen: ningún Vigente sano; no se anula nada (queda para --verify y reparación manual)", { origen: ref.id, vigentes: vigentes.map((a) => a.id) });
+      return { ok: false, anulados };
+    }
+    if (perdedores.length === 0) return { ok: true, vigente: ganador, anulados };
+    if (intento === 2) {
+      log("reconciliarOrigen: siguen quedando varios Vigentes", { origen: ref.id, vigentes: vigentes.map((a) => a.id) });
       return { ok: false, anulados };
     }
     log("reconciliarOrigen: más de un Vigente, gana el más nuevo sano", { origen: ref.id, ganador, perdedores, noSanos });
@@ -568,13 +598,10 @@ async function crearBorrador(b: Borrador, p: Preparado, input: AsientoInput, dep
 type Descarte = "ok" | "incompleto";
 
 /**
- * Borra un borrador. Solo borra algo que, releído, está exactamente Anulado y sin vincular: si está
- * Vigente, con otro Estado o vacío, o tiene algún link de origen, no borra nada (ni líneas ni el
- * asiento) → «incompleto» con los IDs. Relee sus líneas desde el asiento (así se
- * borran también las que un create aplicó aunque respondió con error) y borra todo con relectura y
- * un reintento. Si el asiento NO se puede releer, no se borra el contenedor (podría tener líneas que
- * no conocemos): se borran solo las líneas conocidas, se loguean los IDs y queda como borrador
- * huérfano (Anulado, sin vincular) para --verify → «incompleto». Nunca lanza.
+ * Borra un borrador SOLO con `borrarAsientosConfirmados` (relee por ID justo antes de borrar y exige
+ * exactamente Anulado y sin links). Si el borrador no se puede releer, o no está exactamente Anulado y
+ * sin vincular, no borra NADA (ni líneas ni asiento): «incompleto» con los IDs; queda para --verify
+ * como borrador huérfano. Nunca lanza.
  */
 async function descartarBorrador(b: Borrador, deps: Deps, label: string): Promise<Descarte> {
   if (!b.asiento) {
@@ -583,26 +610,15 @@ async function descartarBorrador(b: Borrador, deps: Deps, label: string): Promis
   }
   const leido = await conReintento(() => leerAsiento(b.asiento!));
   if (!leido) {
-    const r = await borrarRegistros(b.lineas, [], deps);
-    log(`${label}: no se pudo releer el borrador; se conserva el asiento (borrador huérfano para --verify) y se borran solo las líneas conocidas`, {
-      asiento: b.asiento,
-      lineas: b.lineas,
-      ...(r.ok ? {} : { quedan: r.quedan }),
-    });
+    log(`${label}: no se pudo releer el borrador; no se borra nada (borrador huérfano para --verify)`, { asiento: b.asiento, lineas: b.lineas });
     return "incompleto";
   }
-  if (leido.estado !== "Anulado" || leido.venta.length + leido.compra.length + leido.tesoreria.length > 0) {
-    // Fail-closed (CC-F6-02b-FIX3): solo se borra algo exactamente Anulado y sin vincular. No se toca nada.
+  if (!anuladoSinVincular(leido)) {
     log(`${label}: el borrador no está Anulado y sin vincular; no se borra nada`, { asiento: b.asiento, estado: leido.estado, lineas: b.lineas });
     return "incompleto";
   }
-  const lineas = [...new Set([...b.lineas, ...leido.lineas])];
-  const r = await borrarRegistros(lineas, [b.asiento], deps);
-  if (!r.ok) {
-    log(`${label}: quedaron registros del borrador sin borrar (Anulados y sin vincular)`, { ids: r.quedan });
-    return "incompleto";
-  }
-  return "ok";
+  const r = await borrarAsientosConfirmados([b.asiento], deps, label, null, new Map([[b.asiento, b.lineas]]));
+  return r.ok ? "ok" : "incompleto";
 }
 
 /**
@@ -619,12 +635,26 @@ async function anular(id: string, deps: Deps): Promise<boolean> {
       // lo decide la relectura
     }
     const a = await conReintento(() => leerAsiento(id));
-    if (a && a.estado !== "Vigente" && a.venta.length + a.compra.length + a.tesoreria.length === 0) return true;
+    // Confirmado solo si quedó exactamente «Anulado» y sin links (vacío u otro Estado = no confirmado).
+    if (a && anuladoSinVincular(a)) return true;
   }
   return false;
 }
 
 type Restauracion = "intacto" | "restaurado" | "conflicto" | "fallo";
+
+/**
+ * ¿El asiento quedaría sano si se lo vuelve a Vigente vinculado a `ref`? Relee el asiento por ID y sus
+ * líneas. «ilegible» si alguna lectura no estuvo disponible (no se adivina).
+ */
+async function saludComoVigente(ref: OrigenRef, id: string): Promise<"sano" | "noSano" | "ilegible"> {
+  const a = await conReintento(() => leerAsiento(id));
+  if (!a) return "ilegible";
+  const lectura = await leerLineasDe(a);
+  if (lectura === null) return "ilegible";
+  const comoVigente = { ...a, estado: "Vigente", [LINK[ref.tabla].clave]: [ref.id] };
+  return esVigenteSano({ asiento: comoVigente, lineas: lectura.completas ? lectura.lineas : null }, ref.id) ? "sano" : "noSano";
+}
 
 /**
  * Vuelve a Vigente el asiento anterior de un origen SOLO si es seguro: relee el origen y, si hay algún
@@ -644,6 +674,12 @@ async function restaurarSiSeguro(ref: OrigenRef, anteriorId: string, deshaciendo
     return "conflicto";
   }
   if (vigentes.some((a) => a.id === anteriorId)) return "intacto";
+  // Restaurar es una activación: el anterior tiene que estar sano como Vigente (CC-F6-02b-FIX4).
+  const salud = await saludComoVigente(ref, anteriorId);
+  if (salud !== "sano") {
+    log(`${label}: el asiento anterior no se puede restaurar (${salud === "ilegible" ? "no se pudo leer" : "no está sano"}); no se restaura`, { origen: ref.id, anterior: anteriorId });
+    return "fallo";
+  }
   for (let intento = 0; intento < 2; intento++) {
     try {
       await getAirtableClient().update(A.id, [{ id: anteriorId, fields: { [A.fields.estado]: "Vigente", [link]: [ref.id] } }], { returnFields: [] });
@@ -924,15 +960,9 @@ async function regenerar(ref: OrigenRef, input: AsientoInput, actor: Actor, deps
   if (!r.ok) return r;
 
   // El anterior perdió (está Anulado y desvinculado): se borra con sus líneas.
-  const viejo = await conReintento(() => leerAsiento(anterior.id));
-  let limpio = false;
-  if (viejo && viejo.estado !== "Vigente" && viejo.venta.length + viejo.compra.length + viejo.tesoreria.length === 0) {
-    const borrado = await borrarRegistros(viejo.lineas, [viejo.id], deps);
-    limpio = borrado.ok;
-    if (!borrado.ok) log(`${label}: el asiento anterior quedó Anulado y desvinculado sin borrar`, { ids: borrado.quedan });
-  } else if (!viejo) {
-    log(`${label}: no se pudo releer el asiento anterior para borrarlo`, { anterior: anterior.id });
-  }
+  const borrado = await borrarAsientosConfirmados([anterior.id], deps, label, ref.id);
+  const limpio = borrado.ok;
+  if (!borrado.ok) log(`${label}: el asiento anterior no se borró (queda para --verify)`, { anterior: anterior.id });
   const final = await confirmarAntesDeOk(ref, b, deps, label);
   if (final) return final;
   return { ok: true, data: { id: r.data.id, anterior: anterior.id, limpieza: limpio ? "ok" : "pendiente" } };
@@ -997,6 +1027,14 @@ async function borrar(ref: OrigenRef, deps: Deps): Promise<ResultadoAsiento<{ id
       return fallo(409, "concurrente", ASIENTO_SERVER_MESSAGES.concurrente);
     }
     const restaurar = existentes.filter((a) => !quedan.some((q) => q.id === a.id));
+    // Volver un asiento a Vigente es una activación: cada uno tiene que estar sano (CC-F6-02b-FIX4).
+    for (const a of restaurar.filter((x) => x.estado === "Vigente")) {
+      const salud = await saludComoVigente(ref, a.id);
+      if (salud !== "sano") {
+        log(`${label}: un asiento a restaurar no está sano o no se pudo leer; no se restaura nada`, { origen: ref.id, asiento: a.id, salud });
+        return incompleto(label, { origen: ref.id, asientos: [...nuestros] });
+      }
+    }
     for (const lote of chunk(restaurar, LOTE)) {
       await turno();
       try {
@@ -1017,17 +1055,16 @@ async function borrar(ref: OrigenRef, deps: Deps): Promise<ResultadoAsiento<{ id
     return fallo(503, "revertido", ASIENTO_SERVER_MESSAGES.revertido);
   }
 
-  // Todos los nuestros quedaron Anulados y desvinculados: se borran con sus líneas.
-  const resultado = await borrarRegistros(
-    existentes.flatMap((a) => a.lineas),
-    [...nuestros],
-    deps,
-  );
-  if (!resultado.ok) return incompleto(label, { origen: ref.id, quedan: resultado.quedan });
+  // Los nuestros salieron del origen: se borran SOLO los que, releídos por ID justo antes del borrado,
+  // están exactamente Anulados y sin vincular (CC-F6-02b-FIX4). El resto no se toca.
+  const resultado = await borrarAsientosConfirmados([...nuestros], deps, label, ref.id, new Map(existentes.map((a) => [a.id, a.lineas])));
   // Relectura final: si apareció un Vigente que no es nuestro (antes o durante el borrado), no se toca → 409.
   const final = await conReintento(() => leerAsientosDeOrigen(ref));
   if (final === null) return incompleto(label, { origen: ref.id, motivo: "relectura final", asientos: [...nuestros] });
   const ajenosFinal = final.filter((a) => !nuestros.has(a.id) && a.estado === "Vigente");
+  if (!resultado.ok && ajenos.length === 0 && ajenosFinal.length === 0) {
+    return incompleto(label, { origen: ref.id, noConfirmados: resultado.noConfirmados, quedan: resultado.quedan });
+  }
   if (ajenos.length > 0 || ajenosFinal.length > 0) {
     log(`${label}: otra operación dejó un asiento Vigente nuevo en el origen (no se toca)`, { origen: ref.id, ajenos: [...new Set([...ajenos, ...ajenosFinal].map((a) => a.id))] });
     return fallo(409, "concurrente", ASIENTO_SERVER_MESSAGES.concurrente);
@@ -1036,43 +1073,90 @@ async function borrar(ref: OrigenRef, deps: Deps): Promise<ResultadoAsiento<{ id
 }
 
 /**
- * Borra líneas y después asientos (lotes de 10, ≤ 4 pedidos/s); relee qué quedó y reintenta una vez
- * exactamente eso. Nunca lanza.
+ * El ÚNICO camino para borrar asientos (CC-F6-02b-FIX4). Para cada objetivo, justo antes del borrado:
+ * 1. relee los objetivos POR ID y confirma que están exactamente «Anulado» y con los tres links de
+ *    origen vacíos; lo que no se puede confirmar (no se pudo leer, o en otro estado) NO se borra;
+ * 2. borra los asientos confirmados (lotes de 10, ≤ 4 pedidos/s), relee y reintenta una vez solo los
+ *    que siguen confirmados;
+ * 3. borra las líneas SOLO de los asientos que ya no existen (las conocidas por la relectura más las
+ *    `extras` conocidas por el llamador), relee y reintenta una vez.
+ * Loguea los IDs no confirmados y lo que quedó, con el origen. Nunca lanza.
  */
-async function borrarRegistros(lineaIds: readonly string[], asientoIds: readonly string[], deps: Deps): Promise<{ ok: true } | { ok: false; quedan: string[] }> {
+async function borrarAsientosConfirmados(
+  objetivos: readonly string[],
+  deps: Deps,
+  label: string,
+  origenId: string | null,
+  extras: ReadonlyMap<string, readonly string[]> = new Map(),
+): Promise<{ ok: true } | { ok: false; noConfirmados: string[]; quedan: string[] }> {
   const client = getAirtableClient();
   const turno = ritmo(deps);
-  const intentar = async (lineas: readonly string[], asientos: readonly string[]) => {
-    for (const [tableId, lista] of [
-      [L.id, lineas],
-      [A.id, asientos],
-    ] as const) {
-      for (const lote of chunk(lista, LOTE)) {
-        await turno();
-        try {
-          await client.delete(tableId, lote);
-        } catch {
-          // lo decide la relectura
-        }
+  const unicos = [...new Set(objetivos)];
+  if (unicos.length === 0) return { ok: true };
+  const noConfirmados = new Set<string>();
+  const lineasDe = new Map<string, string[]>();
+
+  /** Relee por ID y devuelve los que siguen confirmados (los que ya no existen se dan por borrados). */
+  const confirmar = async (ids: readonly string[]): Promise<{ confirmados: string[]; existentes: Set<string> } | null> => {
+    const leidos = await conReintento(async () => (await leerPorIds(A.id, ids, CAMPOS_ASIENTO)).map(toAsiento));
+    if (leidos === null) return null;
+    const confirmados: string[] = [];
+    for (const a of leidos) {
+      if (anuladoSinVincular(a)) {
+        confirmados.push(a.id);
+        lineasDe.set(a.id, [...new Set([...(lineasDe.get(a.id) ?? []), ...a.lineas, ...(extras.get(a.id) ?? [])])]);
+      } else noConfirmados.add(a.id);
+    }
+    return { confirmados, existentes: new Set(leidos.map((a) => a.id)) };
+  };
+  const borrarLotes = async (tableId: string, ids: readonly string[]) => {
+    for (const lote of chunk(ids, LOTE)) {
+      await turno();
+      try {
+        await client.delete(tableId, lote);
+      } catch {
+        // lo decide la relectura
       }
     }
   };
-  const quedan = async (): Promise<{ lineas: string[]; asientos: string[] } | null> => {
-    try {
-      return {
-        lineas: lineaIds.length > 0 ? (await leerPorIds(L.id, lineaIds, [L.fields.asiento])).map((r) => r.id) : [],
-        asientos: asientoIds.length > 0 ? (await leerPorIds(A.id, asientoIds, [A.fields.estado])).map((r) => r.id) : [],
-      };
-    } catch {
-      return null;
+
+  // 1-2. Asientos confirmados, con un reintento (que vuelve a confirmar antes de borrar).
+  let pendientes = unicos;
+  const borrados: string[] = [];
+  for (let intento = 0; intento < 2 && pendientes.length > 0; intento++) {
+    const c = await confirmar(pendientes);
+    if (c === null) {
+      pendientes.forEach((id) => noConfirmados.add(id));
+      break;
     }
-  };
-  await intentar(lineaIds, asientoIds);
-  let resto = await quedan();
-  if (resto === null || resto.lineas.length + resto.asientos.length > 0) {
-    await intentar(resto?.lineas ?? lineaIds, resto?.asientos ?? asientoIds);
-    resto = await quedan();
+    pendientes.filter((id) => !c.existentes.has(id) && !noConfirmados.has(id)).forEach((id) => borrados.push(id));
+    await borrarLotes(A.id, c.confirmados);
+    const despues = await conReintento(async () => new Set((await leerPorIds(A.id, c.confirmados, [A.fields.estado])).map((r) => r.id)));
+    if (despues === null) {
+      c.confirmados.forEach((id) => noConfirmados.add(id));
+      break;
+    }
+    c.confirmados.filter((id) => !despues.has(id)).forEach((id) => borrados.push(id));
+    pendientes = c.confirmados.filter((id) => despues.has(id));
   }
-  if (resto !== null && resto.lineas.length + resto.asientos.length === 0) return { ok: true };
-  return { ok: false, quedan: resto ? [...resto.lineas, ...resto.asientos] : [...lineaIds, ...asientoIds] };
+  const asientosQuedan = pendientes.filter((id) => !noConfirmados.has(id));
+
+  // 3. Líneas solo de los asientos que ya no existen.
+  const lineas = [...new Set(borrados.flatMap((id) => [...(lineasDe.get(id) ?? []), ...(extras.get(id) ?? [])]))];
+  let lineasQuedan: string[] = [];
+  if (lineas.length > 0) {
+    await borrarLotes(L.id, lineas);
+    let resto = await conReintento(async () => (await leerPorIds(L.id, lineas, [L.fields.asiento])).map((r) => r.id));
+    if (resto === null || resto.length > 0) {
+      await borrarLotes(L.id, resto ?? lineas);
+      resto = await conReintento(async () => (await leerPorIds(L.id, lineas, [L.fields.asiento])).map((r) => r.id));
+    }
+    lineasQuedan = resto ?? lineas;
+  }
+
+  if (noConfirmados.size > 0) log(`${label}: asientos que no se pudieron confirmar como Anulados y sin vincular; no se borran`, { origen: origenId, asientos: [...noConfirmados] });
+  const quedan = [...asientosQuedan, ...lineasQuedan];
+  if (quedan.length > 0) log(`${label}: quedaron registros sin borrar`, { origen: origenId, ids: quedan });
+  if (noConfirmados.size === 0 && quedan.length === 0) return { ok: true };
+  return { ok: false, noConfirmados: [...noConfirmados], quedan };
 }

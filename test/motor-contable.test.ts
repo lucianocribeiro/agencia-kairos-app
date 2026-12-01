@@ -18,7 +18,7 @@ import {
 } from "@/lib/contabilidad/asientos";
 import { CODIGOS_SISTEMA, CUENTAS_SISTEMA } from "@/lib/contabilidad/cuentas-sistema";
 import { aplicarDinero, convertirAPesos, MONEDA_MESSAGES, type Aplicacion } from "@/lib/contabilidad/moneda";
-import { BORRADOR_HUERFANO_MS, compararAntiguedad, detectarInconsistencias, elegirVigente, elegirVigenteSano, esVigenteSano, hayErrores } from "@/lib/contabilidad/integridad";
+import { BORRADOR_HUERFANO_MS, compararAntiguedad, detectarInconsistencias, elegirVigente, elegirVigenteSano, esVigenteSano, hayErrores, lineaActivaValida } from "@/lib/contabilidad/integridad";
 import { ejercicioDe, NUMERACION_MESSAGES, numerarAsientos, parseCierreEjercicio, type AsientoParaNumerar } from "@/lib/contabilidad/numeracion";
 import { esTcValido } from "@/lib/contabilidad/tipo-cambio";
 
@@ -534,6 +534,7 @@ describe("integridad por origen: gana el más nuevo; duplicados y restos", () =>
       vigentesConPocasLineas: [],
       vigentesDesbalanceados: ["rec3"],
       vigentesConImportesInvalidos: [],
+      vigentesConLineasInvalidas: [],
       vigentesOrigenDesconocido: [],
       borradores: ["rec11", "rec12", "rec6"],
       lineasSueltas: ["recLsuelta"],
@@ -545,7 +546,7 @@ describe("integridad por origen: gana el más nuevo; duplicados y restos", () =>
     expect(pocas.vigentesDesbalanceados).toEqual(["recX"]);
     expect(hayErrores(pocas)).toBe(true);
     const vacio = detectarInconsistencias([], [], ahora);
-    expect(vacio).toEqual({ duplicados: [], vigentesSinOrigen: [], vigentesConPocasLineas: [], vigentesDesbalanceados: [], vigentesConImportesInvalidos: [], vigentesOrigenDesconocido: [], borradores: [], lineasSueltas: [], lineasColgadas: [] });
+    expect(vacio).toEqual({ duplicados: [], vigentesSinOrigen: [], vigentesConPocasLineas: [], vigentesDesbalanceados: [], vigentesConImportesInvalidos: [], vigentesConLineasInvalidas: [], vigentesOrigenDesconocido: [], borradores: [], lineasSueltas: [], lineasColgadas: [] });
     expect(hayErrores(vacio)).toBe(false);
     expect(hayErrores({ ...vacio, borradores: ["rec1"], lineasSueltas: ["recL"], lineasColgadas: ["recL"] })).toBe(false);
     expect(BORRADOR_HUERFANO_MS).toBe(10 * 60 * 1000);
@@ -698,5 +699,35 @@ describe("FIX3 · aplicarDinero: un aplicado que no es entero seguro se rechaza 
     expect(aplicarDinero("cobranza", { moneda: "ARS", tc: 1 }, { moneda: "USD", importe: 9e15, tc: 1000 })).toEqual(desborde);
     expect(aplicarDinero("cobranza", { moneda: "ARS", tc: 1 }, { moneda: "ARS", importe: 9e15, tc: null }).ok).toBe(true);
     expect(aplicarDinero("cobranza", { moneda: "USD", tc: 1000 }, { moneda: "ARS", importe: 1_050_000_00, tc: 1050 }).ok).toBe(true);
+  });
+});
+
+describe("FIX4 · un solo predicado de línea activa (salud y --verify)", () => {
+  const ahora = Date.parse("2026-07-01T12:00:00.000Z");
+  const v = (id: string) => ({ id, createdTime: "2026-07-01T10:00:00.000Z", estado: "Vigente", origen: "Migración", venta: [], compra: [], tesoreria: [] });
+  const ls = (id: string, pares: [number, number][]) => pares.map(([debe, haber], i) => ({ id: `${id}L${i}`, asiento: [id], debe, haber }));
+
+  it("lineaActivaValida", () => {
+    expect(lineaActivaValida({ debe: 10, haber: 0 })).toBe(true);
+    expect(lineaActivaValida({ debe: 0, haber: 0.01 })).toBe(true);
+    for (const l of [{ debe: 0, haber: 0 }, { debe: 1, haber: 1 }, { debe: -1, haber: 0 }, { debe: 0, haber: -5 }, { debe: 1e300, haber: 0 }, { debe: null, haber: 1 }, { debe: Number.NaN, haber: 1 }]) {
+      expect(lineaActivaValida(l)).toBe(false);
+    }
+  });
+
+  it("[0,0], negativos balanceados y los dos lados positivos → error de --verify y no sano; nota de crédito y multilínea válidas → bien", () => {
+    const casos: [string, [number, number][], boolean][] = [
+      ["recCero", [[0, 0], [0, 0]], false],
+      ["recNeg", [[-10, 0], [0, -10]], false],
+      ["recAmbos", [[10, 10], [0, 0]], false],
+      ["recNC", [[0, 121], [121, 0]], true], // nota de crédito: Debe y Haber invertidos
+      ["recMulti", [[100, 0], [21, 0], [0, 121]], true],
+    ];
+    for (const [id, pares, valido] of casos) {
+      const r = detectarInconsistencias([v(id)], ls(id, pares), ahora);
+      expect(r.vigentesConLineasInvalidas).toEqual(valido ? [] : [id]);
+      expect(hayErrores(r)).toBe(!valido);
+      expect(esVigenteSano({ asiento: v(id), lineas: ls(id, pares) })).toBe(valido);
+    }
   });
 });

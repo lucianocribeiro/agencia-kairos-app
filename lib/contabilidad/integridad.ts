@@ -60,7 +60,8 @@ export interface Candidato {
  * - si su Origen es Venta, Compra o Tesorería, tiene el link a su registro de origen (y, si se pasa
  *   `origenId`, ese link incluye ese registro);
  * - tiene al menos 2 líneas vinculadas solo a él (cada línea con un único link, a este asiento; sin repetir);
- * - todas sus líneas tienen Debe y Haber numéricos finitos;
+ * - todas sus líneas cumplen `lineaActivaValida` (finitos, no negativos, centavos seguros, exactamente
+ *   uno de Debe/Haber mayor a 0);
  * - Σ Debe = Σ Haber en centavos de ARS.
  * Líneas que no se pudieron leer (null) → no sano (no se adivina).
  */
@@ -71,7 +72,7 @@ export function esVigenteSano(c: Candidato, origenId?: string): boolean {
   if (campo !== undefined && (a[campo].length === 0 || (origenId !== undefined && !a[campo].includes(origenId)))) return false;
   const propias = c.lineas.filter((l) => l.asiento.length === 1 && l.asiento[0] === a.id);
   if (propias.length !== c.lineas.length || new Set(propias.map((l) => l.id)).size !== propias.length || propias.length < 2) return false;
-  if (propias.some((l) => !importeValido(l.debe) || !importeValido(l.haber))) return false;
+  if (propias.some((l) => !lineaActivaValida(l))) return false;
   const debe = propias.reduce((s, l) => s + Math.round((l.debe as number) * 100), 0);
   const haber = propias.reduce((s, l) => s + Math.round((l.haber as number) * 100), 0);
   return debe === haber;
@@ -116,6 +117,11 @@ export interface Inconsistencias {
   vigentesDesbalanceados: string[];
   /** Vigentes con alguna línea cuyo Debe o Haber falta, es nulo o no es un número finito (nunca cuenta como 0). */
   vigentesConImportesInvalidos: string[];
+  /**
+   * Vigentes con alguna línea de importes numéricos que no cumple `lineaActivaValida` (Debe y Haber en 0,
+   * los dos positivos, negativos o fuera de los centavos seguros).
+   */
+  vigentesConLineasInvalidas: string[];
   /** Vigentes con Origen vacío o desconocido (fail-closed para todo registro activo). */
   vigentesOrigenDesconocido: string[];
   // ── Avisos (--verify → 0) ──
@@ -132,6 +138,18 @@ const ORIGEN_CON_REGISTRO: Record<string, "venta" | "compra" | "tesoreria"> = { 
 const centavos = (v: number | null | undefined) => (typeof v === "number" && Number.isFinite(v) ? Math.round(v * 100) : 0);
 /** ¿Importe válido? Un número finito. Vacío, nulo o no numérico NO es 0. */
 export const importeValido = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+/**
+ * Predicado ÚNICO de línea activa válida (CC-F6-02b-FIX4), compartido por la salud de un Vigente y por
+ * --verify: Debe y Haber finitos, no negativos, representables como centavos enteros seguros, y
+ * EXACTAMENTE uno de los dos mayor a 0. (Una nota de crédito, con Debe y Haber invertidos, sigue
+ * cumpliéndolo; una línea en USD también, porque Debe/Haber están en pesos.)
+ */
+export function lineaActivaValida(l: { debe?: unknown; haber?: unknown }): boolean {
+  const ok = (v: unknown): v is number => importeValido(v) && v >= 0 && Number.isSafeInteger(Math.round(v * 100));
+  if (!ok(l.debe) || !ok(l.haber)) return false;
+  return (l.debe > 0) !== (l.haber > 0);
+}
+
 /** Los Origen que existen (los mismos que la opción de Airtable). */
 export const ORIGENES_CONOCIDOS: readonly string[] = ["Venta", "Compra", "Tesorería", "Migración", "Apertura", "Cierre"];
 
@@ -143,6 +161,7 @@ export function hayErrores(i: Inconsistencias): boolean {
       i.vigentesConPocasLineas.length +
       i.vigentesDesbalanceados.length +
       i.vigentesConImportesInvalidos.length +
+      i.vigentesConLineasInvalidas.length +
       i.vigentesOrigenDesconocido.length >
     0
   );
@@ -217,6 +236,10 @@ export function detectarInconsistencias(asientos: readonly AsientoEstado[], line
     })
     .map((a) => a.id)
     .sort();
+  const vigentesConLineasInvalidas = vigentes
+    .filter((a) => (lineasDe.get(a.id) ?? []).some((l) => importeValido(l.debe) && importeValido(l.haber) && !lineaActivaValida(l)))
+    .map((a) => a.id)
+    .sort();
   const vigentesOrigenDesconocido = vigentes
     .filter((a) => typeof a.origen !== "string" || !ORIGENES_CONOCIDOS.includes(a.origen))
     .map((a) => a.id)
@@ -237,6 +260,7 @@ export function detectarInconsistencias(asientos: readonly AsientoEstado[], line
     vigentesConPocasLineas,
     vigentesDesbalanceados,
     vigentesConImportesInvalidos,
+    vigentesConLineasInvalidas,
     vigentesOrigenDesconocido,
     borradores,
     lineasSueltas: lineasSueltas.sort(),

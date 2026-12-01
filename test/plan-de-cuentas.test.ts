@@ -271,11 +271,14 @@ describe("Plan de cuentas · ABM", () => {
   it("config: tabla, todos los campos por ID, Código único, borrado con el punto de extensión de F6-02", async () => {
     const c = MAESTRO_CONFIGS[SLUG];
     expect(c.table).toBe("planDeCuentas");
-    expect(Object.values(c.fieldIds).sort()).toEqual(Object.values(F).sort());
+    // Todos los campos propios; el inverso «Líneas de asiento» (CC-F6-02a) nunca entra al ABM.
+    const { lineasDeAsiento, ...propios } = F;
+    expect(Object.values(c.fieldIds)).not.toContain(lineasDeAsiento);
+    expect(Object.values(c.fieldIds).sort()).toEqual(Object.values(propios).sort());
     expect(c.unique).toEqual(["codigo"]);
     expect(c.bloqueoDeBorrado).toBe(cuentaConLineasDeAsiento);
     expect(await cuentaConLineasDeAsiento("recXXXXXXXXXXXXXX")).toBeNull();
-    expect([...maestroInputKeys(SLUG)].sort()).toEqual(Object.keys(F).sort());
+    expect([...maestroInputKeys(SLUG)].sort()).toEqual(Object.keys(propios).sort());
   });
 
   it("alta, edición, desactivar, reactivar y borrado de una cuenta que no es del sistema", async () => {

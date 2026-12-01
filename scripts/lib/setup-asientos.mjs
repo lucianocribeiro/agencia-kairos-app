@@ -1,0 +1,428 @@
+/**
+ * Lógica de `npm run setup:asientos` (CC-F6-02a), con fetch, sleep y salida inyectables.
+ *
+ * Crea (o verifica) las cuatro tablas contables de Fase 6 —Asientos, Líneas de asiento,
+ * Aplicaciones y Cierres mensuales—, sus campos y links, y los 2 Parámetros contables.
+ * Solo estructura: ninguna lógica contable ni registros en las tablas nuevas.
+ *
+ * - Idempotente: una tabla o un campo que ya existe (por nombre) se verifica y se reusa; nunca
+ *   se duplica. Un campo con otro tipo no se puede arreglar por la Meta API: se informa (→ 1).
+ * - Los links crean su campo inverso en la tabla destino (Airtable no deja evitarlo). Se
+ *   reconocen por `inverseLinkFieldId` y sus IDs tienen que coincidir con schema.ts.
+ * - Parámetros: se crea el Concepto si falta; si existe con el Valor vacío se completa; si tiene
+ *   otro Valor no se pisa (se informa).
+ * - `--verify`: solo GET. Compara la base con este spec y con lib/airtable/schema.ts.
+ * - Si algo se creó, imprime los IDs y → 1 («Actualizá schema.ts…»), como los demás setup.
+ *
+ * Nunca imprime el token. Pedidos espaciados (≤ 4 por segundo; el límite de Airtable es 5).
+ */
+import { schemaTable } from "./schema-ids.mjs";
+
+export const UPDATE_SCHEMA_MESSAGE = "Actualizá schema.ts con estos IDs antes de usar la app.";
+export const MIN_INTERVAL_MS = 250;
+/** Tipos calculados: nunca pueden existir en una tabla contable (createdTime sí: lo llena Airtable). */
+const CALCULADOS = ["formula", "rollup", "lookup", "count", "multipleLookupValues"];
+
+const date = { dateFormat: { name: "european" } };
+const money = (name) => ({ name, type: "number", options: { precision: 2 } });
+const tc = (name) => ({ name, type: "number", options: { precision: 4 } });
+const text = (name, description) => ({ name, type: "singleLineText", ...(description ? { description } : {}) });
+const select = (name, choices) => ({ name, type: "singleSelect", options: { choices: choices.map((c) => ({ name: c })) } });
+
+export const ORIGENES = ["Venta", "Compra", "Tesorería", "Migración", "Apertura", "Cierre"];
+export const ESTADOS_ASIENTO = ["Vigente", "Anulado"];
+export const CLASES = ["Normal", "No documentado"];
+export const MONEDAS = ["ARS", "USD"];
+export const ESTADOS_CIERRE = ["Cerrado", "Reabierto"];
+
+/**
+ * Las 4 tablas, en orden de creación. `fields` = campos simples (el primero es el primario);
+ * `fallbackPrimary` = primario de texto si Airtable rechaza un número como primario (el número
+ * pasa a ser un campo común); `links` = links (un solo registro, por regla de la app), `target` = clave de schema.ts
+ * (o de una tabla de este spec) e `inverse` = clave del campo inverso en la tabla destino.
+ */
+export const TABLE_SPECS = [
+  {
+    key: "asientos",
+    name: "Asientos",
+    description: "Asientos contables (Fase 6). Solo Admin. El número se calcula al leer (Fecha y fecha de creación del registro); nunca se guarda.",
+    fields: [
+      { key: "concepto", ...text("Concepto") },
+      { key: "fecha", name: "Fecha", type: "date", options: date },
+      { key: "origen", ...select("Origen", ORIGENES) },
+      { key: "estado", ...select("Estado", ESTADOS_ASIENTO) },
+      { key: "clase", ...select("Clase", CLASES) },
+      { key: "creadoPor", ...text("Creado por", "Email del usuario que creó el asiento (lo escribe el servidor).") },
+      // Sin campo «Creado» (createdTime): la Meta API no lo crea (422 UNSUPPORTED_FIELD_TYPE_FOR_CREATE).
+      // El orden usa el `createdTime` que la API devuelve en todo registro (el mismo valor).
+    ],
+    links: [
+      { key: "venta", name: "Venta", target: "ventas", inverse: "asientos" },
+      { key: "compra", name: "Compra", target: "compras", inverse: "asientos" },
+      { key: "tesoreria", name: "Tesorería", target: "tesoreria", inverse: "asientos" },
+    ],
+  },
+  {
+    key: "lineasAsiento",
+    name: "Líneas de asiento",
+    description: "Líneas (debe y haber en pesos) de cada asiento contable (Fase 6). Solo Admin.",
+    fields: [
+      { key: "orden", name: "Orden", type: "number", options: { precision: 0 } },
+      { key: "debe", ...money("Debe") },
+      { key: "haber", ...money("Haber") },
+      { key: "monedaOriginal", ...select("Moneda original", MONEDAS) },
+      { key: "importeMonedaOriginal", ...money("Importe en moneda original") },
+      { key: "tc", ...tc("TC") },
+    ],
+    fallbackPrimary: { key: "linea", ...text("Línea") },
+    links: [
+      { key: "asiento", name: "Asiento", target: "asientos", inverse: "lineas" },
+      { key: "cuenta", name: "Cuenta", target: "planDeCuentas", inverse: "lineasDeAsiento" },
+      { key: "unidadNegocio", name: "UN", target: "unidadesNegocio", inverse: "lineasDeAsiento" },
+      { key: "proyecto", name: "Proyecto", target: "proyectos", inverse: "lineasDeAsiento" },
+      { key: "cliente", name: "Cliente", target: "clientes", inverse: "lineasDeAsiento" },
+      { key: "proveedor", name: "Proveedor", target: "proveedores", inverse: "lineasDeAsiento" },
+    ],
+  },
+  {
+    key: "aplicaciones",
+    name: "Aplicaciones",
+    description: "Aplicación de un movimiento de Tesorería a una Venta o Compra (Fase 6). Solo Admin.",
+    fields: [{ key: "importeAplicado", ...money("Importe aplicado") }],
+    fallbackPrimary: { key: "aplicacion", ...text("Aplicación") },
+    links: [
+      { key: "movimientoTesoreria", name: "Movimiento de Tesorería", target: "tesoreria", inverse: "aplicaciones" },
+      { key: "venta", name: "Venta", target: "ventas", inverse: "aplicaciones" },
+      { key: "compra", name: "Compra", target: "compras", inverse: "aplicaciones" },
+    ],
+  },
+  {
+    key: "cierresMensuales",
+    name: "Cierres mensuales",
+    description: "Cierre contable de cada mes (Fase 6). Solo Admin. Mes = AAAA-MM.",
+    fields: [
+      { key: "mes", ...text("Mes", "AAAA-MM (como los meses de la app).") },
+      { key: "tcCierre", ...tc("TC de cierre") },
+      { key: "estado", ...select("Estado", ESTADOS_CIERRE) },
+      { key: "cerradoPor", ...text("Cerrado por", "Email del usuario que cerró el mes (lo escribe el servidor).") },
+      { key: "fechaCierre", name: "Fecha de cierre", type: "date", options: date },
+    ],
+    links: [{ key: "asientoAjuste", name: "Asiento de ajuste", target: "asientos", inverse: "cierresMensuales" }],
+  },
+];
+
+/** Parámetros contables (Concepto → Valor), con el formato de los existentes (texto; tasas como decimal). */
+export const PARAMETROS = [
+  {
+    concepto: "Fecha de cierre del ejercicio",
+    valor: "06-30",
+    descripcion: "Día y mes de cierre del ejercicio contable, con formato MM-DD (30/06 = 06-30).",
+  },
+  {
+    concepto: "Participación SK",
+    valor: "0.5",
+    descripcion: "Participación de SK en los resultados, como decimal (0.5 = 50 %). LR es el resto (lo calcula la app).",
+  },
+];
+
+/** Claves de schema.ts de las tablas que reciben un link inverso (las existentes). */
+export const EXISTING_TARGETS = ["ventas", "compras", "tesoreria", "planDeCuentas", "unidadesNegocio", "proyectos", "clientes", "proveedores"];
+
+const sleepDefault = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** El campo tal como lo recibe la Meta API (sin la clave de schema.ts). */
+const withoutKey = (field) => Object.fromEntries(Object.entries(field).filter(([k]) => k !== "key"));
+
+function makeRequester(fetchImpl, token, sleep) {
+  let last = -Infinity;
+  return async function request(method, url, body) {
+    const wait = last + MIN_INTERVAL_MS - Date.now();
+    if (wait > 0) await sleep(wait);
+    last = Date.now();
+    const res = await fetchImpl(url, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const type = typeof data.error === "string" ? data.error : data.error?.type;
+      const err = new Error(`Airtable respondió ${res.status}${type ? ` (${type})` : ""}`);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  };
+}
+
+function trySchema(key, schemaSource) {
+  try {
+    return schemaTable(key, schemaSource);
+  } catch {
+    return null;
+  }
+}
+
+function linkField(link, linkedTableId) {
+  // Sin `prefersSingleRecordLink`: la Meta API lo rechaza al crear (422) y no deja cambiarlo
+  // después. «Un solo registro» lo hace cumplir la app (CC-F6-02b).
+  return { name: link.name, type: "multipleRecordLinks", options: { linkedTableId } };
+}
+
+/** Diferencias de tipo/opciones entre un campo real y el esperado. */
+function fieldProblems(table, real, want) {
+  const where = `${table} › ${want.name}`;
+  if (real.type !== want.type) return [`${where} es ${real.type}, se esperaba ${want.type}`];
+  const problems = [];
+  if (want.type === "number" && real.options?.precision !== want.options.precision) {
+    problems.push(`${where} tiene precisión ${real.options?.precision}, se esperaba ${want.options.precision}`);
+  }
+  if (want.type === "singleSelect") {
+    const got = (real.options?.choices ?? []).map((c) => c.name).sort();
+    const exp = want.options.choices.map((c) => c.name).sort();
+    if (JSON.stringify(got) !== JSON.stringify(exp)) problems.push(`${where} tiene las opciones [${got.join("|")}], se esperaban [${exp.join("|")}]`);
+  }
+  if (want.type === "multipleRecordLinks") {
+    if (real.options?.linkedTableId !== want.options.linkedTableId) problems.push(`${where} apunta a ${real.options?.linkedTableId}, se esperaba ${want.options.linkedTableId}`);
+  }
+  return problems;
+}
+
+/** Campos esperados de una tabla del spec (con los links resueltos), primario primero. */
+function expectedFields(spec, real, tableIdOf) {
+  const primaryName = real?.fields.find((f) => f.id === real.primaryFieldId)?.name;
+  const usesFallback = spec.fallbackPrimary && primaryName === spec.fallbackPrimary.name;
+  const simple = usesFallback ? [spec.fallbackPrimary, ...spec.fields] : spec.fields;
+  return {
+    primaryName: usesFallback ? spec.fallbackPrimary.name : spec.fields[0].name,
+    fields: [...simple, ...spec.links.map((l) => ({ key: l.key, ...linkField(l, tableIdOf(l.target)) }))],
+  };
+}
+
+/**
+ * Compara la base real con el spec y con schema.ts. Devuelve { problems, ids } donde ids son los
+ * IDs reales (tabla → { id, fields: { clave: id } }) para imprimir.
+ */
+export function verifyBase(tables, schemaSource) {
+  const problems = [];
+  const byName = new Map(tables.map((t) => [t.name, t]));
+  const byId = new Map(tables.map((t) => [t.id, t]));
+  const existingIds = Object.fromEntries(EXISTING_TARGETS.map((k) => [k, schemaTable(k, schemaSource).id]));
+  const tableIdOf = (key) => existingIds[key] ?? byName.get(TABLE_SPECS.find((s) => s.key === key)?.name)?.id ?? `(${key} no existe)`;
+  /** clave de tabla → { clave de campo → id real } (tablas nuevas e inversos en las existentes). */
+  const real = {};
+  const ensure = (k) => (real[k] ??= { id: null, fields: {} });
+
+  for (const spec of TABLE_SPECS) {
+    const table = byName.get(spec.name);
+    if (!table) {
+      problems.push(`falta la tabla «${spec.name}»`);
+      continue;
+    }
+    ensure(spec.key).id = table.id;
+    const { primaryName, fields } = expectedFields(spec, table, tableIdOf);
+    const primary = table.fields.find((f) => f.id === table.primaryFieldId);
+    if (primary?.name !== primaryName) problems.push(`${spec.name}: el campo primario es «${primary?.name}», se esperaba «${primaryName}»`);
+    for (const want of fields) {
+      const f = table.fields.find((x) => x.name === want.name);
+      if (!f) {
+        problems.push(`${spec.name}: falta el campo «${want.name}»`);
+        continue;
+      }
+      real[spec.key].fields[want.key] = f.id;
+      problems.push(...fieldProblems(spec.name, f, want));
+      if (want.type === "multipleRecordLinks") {
+        const link = spec.links.find((l) => l.key === want.key);
+        const inverseId = f.options?.inverseLinkFieldId;
+        if (!inverseId) problems.push(`${spec.name} › ${want.name}: no tiene campo inverso`);
+        else ensure(link.target).fields[link.inverse] = inverseId;
+      }
+    }
+    for (const f of table.fields) {
+      if (CALCULADOS.includes(f.type)) problems.push(`${spec.name}: el campo «${f.name}» es calculado (${f.type}): no puede existir`);
+    }
+  }
+
+  // Ningún campo de más en las tablas nuevas: solo los del spec y los inversos de otra tabla
+  // nueva (Asientos › Líneas de asiento / Cierres mensuales), ya registrados en `real`.
+  for (const spec of TABLE_SPECS) {
+    const table = byName.get(spec.name);
+    if (!table) continue;
+    const known = new Set(Object.values(real[spec.key].fields));
+    for (const f of table.fields) {
+      if (!known.has(f.id)) problems.push(`${spec.name}: campo no previsto «${f.name}» (${f.type})`);
+    }
+  }
+
+  // Contra schema.ts: cada tabla nueva y cada inverso registrado con su ID real.
+  for (const [key, got] of Object.entries(real)) {
+    const expected = trySchema(key, schemaSource);
+    const isNew = TABLE_SPECS.some((s) => s.key === key);
+    if (!expected) {
+      problems.push(`lib/airtable/schema.ts no tiene la tabla ${key}`);
+      continue;
+    }
+    if (isNew && expected.id !== got.id) problems.push(`${key}: real ${got.id} ≠ schema.ts ${expected.id}`);
+    for (const [fieldKey, id] of Object.entries(got.fields)) {
+      if (expected.fields[fieldKey] !== id) problems.push(`${key}.${fieldKey}: real ${id} ≠ schema.ts ${expected.fields[fieldKey] ?? "(falta)"}`);
+    }
+    if (!isNew && byId.get(expected.id) === undefined) problems.push(`no existe la tabla ${key} (${expected.id})`);
+  }
+  return { problems, real };
+}
+
+function idLines(real, tables) {
+  const name = (id) => {
+    for (const t of tables) {
+      const f = t.fields.find((x) => x.id === id);
+      if (f) return `${t.name} › ${f.name} (${f.type})`;
+    }
+    return "?";
+  };
+  return Object.entries(real).flatMap(([key, t]) => [
+    `  ${key}${t.id ? ` ${t.id}` : ""}`,
+    ...Object.entries(t.fields).map(([k, id]) => `    ${k}: "${id}",  // ${name(id)}`),
+  ]);
+}
+
+/** Parámetros por Concepto → { id, valor }. */
+async function readParametros(request, baseId, parametros) {
+  const P = parametros.fields;
+  const out = new Map();
+  let offset;
+  do {
+    const qs = new URLSearchParams({ returnFieldsByFieldId: "true", pageSize: "100" });
+    qs.append("fields[]", P.concepto);
+    qs.append("fields[]", P.valor);
+    if (offset) qs.set("offset", offset);
+    const data = await request("GET", `https://api.airtable.com/v0/${baseId}/${parametros.id}?${qs}`);
+    for (const r of data.records ?? []) {
+      const concepto = String(r.fields?.[P.concepto] ?? "").trim();
+      if (concepto) out.set(concepto, { id: r.id, valor: String(r.fields?.[P.valor] ?? "").trim() });
+    }
+    offset = data.offset;
+  } while (offset);
+  return out;
+}
+
+function parametroProblems(existentes) {
+  const problems = [];
+  for (const p of PARAMETROS) {
+    const got = existentes.get(p.concepto);
+    if (!got) problems.push(`Parámetros no tiene «${p.concepto}»`);
+    else if (got.valor !== p.valor) problems.push(`Parámetros › «${p.concepto}» vale «${got.valor}», se esperaba «${p.valor}»`);
+  }
+  return problems;
+}
+
+/**
+ * @param {{ token?: string, baseId?: string, verifyOnly?: boolean, fetch?: typeof fetch,
+ *           sleep?: (ms: number) => Promise<void>, log?: (s: string) => void,
+ *           error?: (s: string) => void, schemaSource?: string }} options
+ * @returns {Promise<0 | 1>}
+ */
+export async function setupAsientos({
+  token,
+  baseId,
+  verifyOnly = false,
+  fetch: fetchImpl = fetch,
+  sleep = sleepDefault,
+  log = console.log,
+  error = console.error,
+  schemaSource,
+}) {
+  if (!token || !baseId) {
+    error("✖ Faltan AIRTABLE_TOKEN o AIRTABLE_BASE_ID en .env.local.");
+    return 1;
+  }
+  const request = makeRequester(fetchImpl, token, sleep);
+  const meta = `https://api.airtable.com/v0/meta/bases/${baseId}/tables`;
+  const parametros = schemaTable("parametros", schemaSource);
+  const P = parametros.fields;
+  const changes = [];
+
+  let tables;
+  let existentes;
+  try {
+    tables = (await request("GET", meta)).tables;
+    existentes = await readParametros(request, baseId, parametros);
+  } catch (err) {
+    error(`✖ ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
+
+  if (!verifyOnly) {
+    try {
+      for (const spec of TABLE_SPECS) {
+        const byName = new Map(tables.map((t) => [t.name, t]));
+        const tableIdOf = (key) => (EXISTING_TARGETS.includes(key) ? schemaTable(key, schemaSource).id : byName.get(TABLE_SPECS.find((s) => s.key === key).name)?.id);
+        let table = byName.get(spec.name);
+        if (!table) {
+          try {
+            table = await request("POST", meta, { name: spec.name, description: spec.description, fields: spec.fields.map(withoutKey) });
+            changes.push(`tabla «${spec.name}» creada (${table.id})`);
+          } catch (err) {
+            if (!spec.fallbackPrimary || err.status !== 422) throw err;
+            table = await request("POST", meta, { name: spec.name, description: spec.description, fields: [spec.fallbackPrimary, ...spec.fields].map(withoutKey) });
+            changes.push(`tabla «${spec.name}» creada (${table.id}) con el primario de texto «${spec.fallbackPrimary.name}»: Airtable rechazó «${spec.fields[0].name}» (número) como primario`);
+          }
+          tables = [...tables, table];
+        }
+        const simpleMissing = spec.fields.filter((f) => !table.fields.some((x) => x.name === f.name));
+        for (const f of simpleMissing.map(withoutKey)) {
+          const created = await request("POST", `${meta}/${table.id}/fields`, f);
+          table.fields.push(created);
+          changes.push(`campo «${spec.name} › ${f.name}» creado (${created.id})`);
+        }
+        for (const link of spec.links) {
+          if (table.fields.some((x) => x.name === link.name)) continue;
+          const target = tableIdOf(link.target);
+          if (!target) throw new Error(`no existe la tabla destino de ${spec.name} › ${link.name}`);
+          const created = await request("POST", `${meta}/${table.id}/fields`, linkField(link, target));
+          table.fields.push(created);
+          changes.push(`link «${spec.name} › ${link.name}» creado (${created.id})`);
+        }
+      }
+
+      const nuevos = PARAMETROS.filter((p) => !existentes.has(p.concepto));
+      if (nuevos.length > 0) {
+        await request("POST", `https://api.airtable.com/v0/${baseId}/${parametros.id}`, {
+          records: nuevos.map((p) => ({ fields: { [P.concepto]: p.concepto, [P.valor]: p.valor, [P.descripcion]: p.descripcion } })),
+        });
+        for (const p of nuevos) changes.push(`Parámetros › «${p.concepto}» = «${p.valor}» creado`);
+      }
+      const vacios = PARAMETROS.filter((p) => existentes.get(p.concepto)?.valor === "");
+      if (vacios.length > 0) {
+        await request("PATCH", `https://api.airtable.com/v0/${baseId}/${parametros.id}`, {
+          records: vacios.map((p) => ({ id: existentes.get(p.concepto).id, fields: { [P.valor]: p.valor } })),
+        });
+        for (const p of vacios) changes.push(`Parámetros › «${p.concepto}» estaba vacío: ahora «${p.valor}»`);
+      }
+      if (changes.length > 0) {
+        tables = (await request("GET", meta)).tables;
+        existentes = await readParametros(request, baseId, parametros);
+      }
+    } catch (err) {
+      error(`✖ ${err instanceof Error ? err.message : String(err)}`);
+      for (const c of changes) error(`  hecho antes del error: ${c}`);
+      error("  Corré el script de nuevo: reusa lo que ya existe.");
+      return 1;
+    }
+  }
+
+  const { problems, real } = verifyBase(tables, schemaSource);
+  problems.push(...parametroProblems(existentes));
+  for (const c of changes) log(`+ ${c}`);
+  if (problems.length > 0) {
+    error(`✖ Las tablas contables no coinciden con el spec o con lib/airtable/schema.ts${verifyOnly ? " (modo --verify: no se crea nada)" : ""}:`);
+    for (const p of problems) error(`  - ${p}`);
+    error("IDs reales:");
+    for (const line of idLines(real, tables)) error(line);
+    if (changes.length > 0) error(`✖ ${UPDATE_SCHEMA_MESSAGE}`);
+    return 1;
+  }
+  log(`✔ Asientos, Líneas de asiento, Aplicaciones y Cierres mensuales existen y coinciden con lib/airtable/schema.ts (tipos, opciones, links, inversos e IDs).`);
+  for (const p of PARAMETROS) log(`✔ Parámetros › «${p.concepto}» = «${p.valor}»`);
+  for (const line of idLines(real, tables)) log(line);
+  return 0;
+}

@@ -43,7 +43,8 @@ describe("schema", () => {
     for (const id of [U.horasReverse, U.horas2Reverse, P.usuarios, TABLES.clientes.fields.proyectos, TABLES.categorias.fields.proveedores]) {
       expect(READ_ONLY_FIELDS.has(id)).toBe(true);
     }
-    expect(READ_ONLY_FIELDS.size).toBe(Object.values(REFERENCE_FIELDS).flat().length + INVERSE_ONLY_FIELDS.length + CONTABLE_INVERSE_FIELDS.length);
+    // Los inversos «Líneas de asiento» de Clientes, Proveedores, Proyectos y UN están en REFERENCE_FIELDS y en CONTABLE_INVERSE_FIELDS (CC-F6-02b).
+    expect(READ_ONLY_FIELDS.size).toBe(new Set([...Object.values(REFERENCE_FIELDS).flat(), ...INVERSE_ONLY_FIELDS, ...CONTABLE_INVERSE_FIELDS]).size);
     // los links que sí se escriben no son de solo lectura
     for (const id of [P.cliente, TABLES.usuarios.fields.proyectosAsignados, TABLES.proveedores.fields.categoriaPorDefecto]) {
       expect(READ_ONLY_FIELDS.has(id)).toBe(false);

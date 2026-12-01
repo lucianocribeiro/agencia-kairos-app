@@ -67,7 +67,7 @@ const { passwordFingerprint } = await import("@/lib/auth/password-hash");
 const { clearUserCache } = await import("@/lib/auth/user-cache");
 const { createMaestro, deleteCheckMaestro, deleteMaestro, loadMaestro, updateMaestro } = await import("@/lib/abm/server/maestros-service");
 const { MAESTRO_CONFIGS } = await import("@/lib/abm/server/maestros-config");
-const { cuentaConLineasDeAsiento } = await import("@/lib/contabilidad/server/plan-de-cuentas");
+const { bloqueoBorradoCuenta, cuentaConLineasDeAsiento } = await import("@/lib/contabilidad/server/plan-de-cuentas");
 const { MaestroPage } = await import("@/components/abm/server/maestro-page");
 const { NAV_BY_ROLE, MAESTROS } = await import("@/components/shell/nav-config");
 
@@ -268,7 +268,7 @@ describe("scripts/data/plan-de-cuentas.csv", () => {
 // ── ABM (servicio) ──────────────────────────────────────────────────────────
 
 describe("Plan de cuentas · ABM", () => {
-  it("config: tabla, todos los campos por ID, Código único, borrado con el punto de extensión de F6-02", async () => {
+  it("config: tabla, todos los campos por ID, Código único, borrado bloqueado con líneas de asiento (CC-F6-02b)", async () => {
     const c = MAESTRO_CONFIGS[SLUG];
     expect(c.table).toBe("planDeCuentas");
     // Todos los campos propios; el inverso «Líneas de asiento» (CC-F6-02a) nunca entra al ABM.
@@ -276,8 +276,10 @@ describe("Plan de cuentas · ABM", () => {
     expect(Object.values(c.fieldIds)).not.toContain(lineasDeAsiento);
     expect(Object.values(c.fieldIds).sort()).toEqual(Object.values(propios).sort());
     expect(c.unique).toEqual(["codigo"]);
-    expect(c.bloqueoDeBorrado).toBe(cuentaConLineasDeAsiento);
-    expect(await cuentaConLineasDeAsiento("recXXXXXXXXXXXXXX")).toBeNull();
+    expect(c.bloqueoDeBorrado).toBe(bloqueoBorradoCuenta);
+    // Cuenta inexistente: 0 líneas, se puede borrar (el 404 lo da el chequeo de existencia).
+    expect(await cuentaConLineasDeAsiento("recXXXXXXXXXXXXXX")).toBe(0);
+    expect(await bloqueoBorradoCuenta("recXXXXXXXXXXXXXX")).toBeNull();
     expect([...maestroInputKeys(SLUG)].sort()).toEqual(Object.keys(propios).sort());
   });
 

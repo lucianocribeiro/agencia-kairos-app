@@ -42,6 +42,27 @@ export function createFakeAirtable() {
   };
   /** Registros que `list` no devuelve (simula una relectura que no trae lo recién escrito). */
   const hidden: { tableId: string; when: (rec: Rec) => boolean }[] = [];
+  /** Pares link ↔ inverso que el fake mantiene como Airtable (opt-in, ver `linkInverse`). */
+  const inverses: { source: string; link: string; target: string; inverse: string }[] = [];
+  const syncInverses = () => {
+    for (const pair of inverses) {
+      const targetIds = new Set(rows(pair.target).map((r) => r.id));
+      for (const r of rows(pair.source)) {
+        const v = r.fields[pair.link];
+        if (!Array.isArray(v)) continue;
+        const kept = v.filter((id) => targetIds.has(id));
+        if (kept.length > 0) r.fields[pair.link] = kept;
+        else delete r.fields[pair.link];
+      }
+      for (const t of rows(pair.target)) {
+        const linked = rows(pair.source)
+          .filter((r) => Array.isArray(r.fields[pair.link]) && (r.fields[pair.link] as unknown[]).includes(t.id))
+          .map((r) => r.id);
+        if (linked.length > 0) t.fields[pair.inverse] = linked;
+        else delete t.fields[pair.inverse];
+      }
+    }
+  };
   let seq = 0;
   const newId = () => `rec${String(++seq).padStart(14, "0")}`;
   const rows = (tableId: string) => {
@@ -55,6 +76,22 @@ export function createFakeAirtable() {
     const rule = rules.find((r) => r.when(call, index));
     if (rule) throw rule.error;
   };
+  /**
+   * Fallas DESPUÉS de aplicar (CC-F6-02b-FIX): el lote se aplica en parte (los primeros N registros, o
+   * los índices pedidos) o entero ("todo": error ambiguo) y recién después la llamada lanza.
+   */
+  const partials: { when: (call: FakeCall, index: number) => boolean; aplicar: number | number[] | "todo"; error: Error }[] = [];
+  const partialFor = (call: FakeCall) => {
+    const index = calls.filter((c) => c.method === call.method && c.tableId === call.tableId).indexOf(call);
+    return partials.find((r) => r.when(call, index));
+  };
+  const aplicados = (rule: (typeof partials)[number] | undefined, total: number): Set<number> => {
+    if (!rule || rule.aplicar === "todo") return new Set(Array.from({ length: total }, (_, i) => i));
+    if (typeof rule.aplicar === "number") return new Set(Array.from({ length: Math.min(rule.aplicar, total) }, (_, i) => i));
+    return new Set(rule.aplicar);
+  };
+  /** Transforma lo que se guarda en un create (simula que Airtable guardó otro valor). */
+  const alteraciones: { tableId: string; fn: (fields: Fields, index: number) => Fields }[] = [];
   const pick = (fields: Fields, keys: readonly string[]) =>
     Object.fromEntries(keys.filter((k) => k in fields).map((k) => [k, fields[k]]));
 
@@ -78,17 +115,22 @@ export function createFakeAirtable() {
       return rec ? { ...rec, fields: pick(rec.fields, options.fields) } : null;
     },
     async delete(tableId: string, ids: readonly string[]) {
-      calls.push({ method: "delete", tableId, payload: ids });
-      maybeFail("delete", tableId);
+      const call: FakeCall = { method: "delete", tableId, payload: ids };
+      calls.push(call);
+      const parcial = partialFor(call);
+      if (!parcial) maybeFail("delete", tableId, call);
+      const aplicar = aplicados(parcial, ids.length);
       const list = rows(tableId);
       const deleted: string[] = [];
-      for (const id of ids) {
+      for (const id of ids.filter((_, i) => aplicar.has(i))) {
         const i = list.findIndex((r) => r.id === id);
         if (i >= 0) {
           list.splice(i, 1);
           deleted.push(id);
         }
       }
+      syncInverses();
+      if (parcial) throw parcial.error;
       return deleted;
     },
     async create(tableId: string, records: Fields[]) {
@@ -96,20 +138,30 @@ export function createFakeAirtable() {
       calls.push(call);
       records.forEach((fields) => assertWritableFields(tableId, fields));
       await hold("create", tableId);
-      maybeFail("create", tableId, call);
-      return records.map((fields) => {
-        const rec = { id: newId(), createdTime: new Date().toISOString(), fields: { ...fields } };
+      const parcial = partialFor(call);
+      if (!parcial) maybeFail("create", tableId, call);
+      const aplicar = aplicados(parcial, records.length);
+      const out = records.flatMap((fields, i) => {
+        if (!aplicar.has(i)) return [];
+        let stored = { ...fields };
+        for (const a of alteraciones) if (a.tableId === tableId) stored = a.fn(stored, i);
+        const rec = { id: newId(), createdTime: new Date().toISOString(), fields: stored };
         rows(tableId).push(rec);
-        return { ...rec, fields: {} };
+        return [{ ...rec, fields: {} }];
       });
+      syncInverses();
+      if (parcial) throw parcial.error;
+      return out;
     },
     async update(tableId: string, records: { id: string; fields: Fields }[]) {
       const call: FakeCall = { method: "update", tableId, payload: records };
       calls.push(call);
       records.forEach((r) => assertWritableFields(tableId, r.fields));
       await hold("update", tableId);
-      maybeFail("update", tableId, call);
-      return records.map(({ id, fields }) => {
+      const parcial = partialFor(call);
+      if (!parcial) maybeFail("update", tableId, call);
+      const aplicar = aplicados(parcial, records.length);
+      const out = records.filter((_, i) => aplicar.has(i)).map(({ id, fields }) => {
         const rec = rows(tableId).find((r) => r.id === id);
         if (!rec) throw new Error(`no existe ${id}`);
         for (const [k, v] of Object.entries(fields)) {
@@ -118,6 +170,9 @@ export function createFakeAirtable() {
         }
         return { ...rec, fields: {} };
       });
+      syncInverses();
+      if (parcial) throw parcial.error;
+      return out;
     },
   };
 
@@ -127,6 +182,7 @@ export function createFakeAirtable() {
     rows,
     seed(tableId: string, fields: Fields, id = newId()) {
       rows(tableId).push({ id, createdTime: new Date().toISOString(), fields: { ...fields } });
+      syncInverses();
       return id;
     },
     fail(method: FakeCall["method"], tableId: string, error = new Error("falla simulada")) {
@@ -136,6 +192,18 @@ export function createFakeAirtable() {
     failWhen(when: (call: FakeCall, index: number) => boolean, error: Error = new Error("falla simulada")) {
       rules.push({ when, error });
     },
+    /**
+     * La llamada (create, update o delete) que cumpla `when` aplica parte del lote (los primeros N
+     * registros, o esos índices) o todo ("todo") y DESPUÉS lanza: simula un lote aplicado en parte o un
+     * error ambiguo.
+     */
+    failAfter(when: (call: FakeCall, index: number) => boolean, aplicar: number | number[] | "todo", error: Error = new Error("falla después de aplicar")) {
+      partials.push({ when, aplicar, error });
+    },
+    /** Lo que se guarda en cada create de `tableId` pasa por `fn` (simula que Airtable guardó otro valor). */
+    alterarAlCrear(tableId: string, fn: (fields: Fields, index: number) => Fields) {
+      alteraciones.push({ tableId, fn });
+    },
     /** Las primeras `count` llamadas de `method` a `tableId` esperan a que lleguen todas. */
     barrier(method: "create" | "update", tableId: string, count: number) {
       barriers.set(`${method}:${tableId}`, { count, waiting: [], arrived: 0 });
@@ -143,6 +211,15 @@ export function createFakeAirtable() {
     /** `list` deja de devolver los registros de `tableId` que cumplan `when` (se evalúa en cada lectura). */
     hide(tableId: string, when: (rec: { id: string; fields: Fields }) => boolean) {
       hidden.push({ tableId, when });
+    },
+    /**
+     * Mantiene el link inverso como Airtable: `inverse` en `target` = los registros de `source` cuyo
+     * `link` lo incluye; borrar un registro de `target` lo saca de `link`. Opt-in (los demás tests
+     * siguen sembrando sus inversos a mano).
+     */
+    linkInverse(source: string, link: string, target: string, inverse: string) {
+      inverses.push({ source, link, target, inverse });
+      syncInverses();
     },
     /** Cambia el createdTime de un registro (para probar desempates). */
     setCreatedTime(tableId: string, id: string, createdTime: string) {
@@ -155,6 +232,9 @@ export function createFakeAirtable() {
       rules.length = 0;
       barriers.clear();
       hidden.length = 0;
+      inverses.length = 0;
+      partials.length = 0;
+      alteraciones.length = 0;
     },
   };
 }

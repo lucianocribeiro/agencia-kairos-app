@@ -857,10 +857,14 @@ export const REFERENCE_FIELDS = {
   // Como Horas › «Cargado por»: un usuario con sincronizaciones ARCA no se borra (se desactiva).
   usuarios: [F.usuarios.horasReverse, F.usuarios.horas2Reverse, F.usuarios.sincronizacionesArca, F.usuarios.comprobantesEmitidos],
   socios: [TABLES.socios.fields.usuarios, TABLES.socios.fields.compras, TABLES.socios.fields.tesoreria],
+  // CC-F6-02b: Clientes, Proveedores, Proyectos y Unidades de negocio con líneas de asiento no se borran
+  // (lib/contabilidad/server/referencias.ts). Ventas, Compras y Tesorería no: su borrado arrastrará el
+  // asiento (F6-04/05/06). Plan de cuentas: `bloqueoBorradoCuenta`.
   unidadesNegocio: [
     TABLES.unidadesNegocio.fields.proyectos,
     TABLES.unidadesNegocio.fields.ventas,
     TABLES.unidadesNegocio.fields.compras,
+    TABLES.unidadesNegocio.fields.lineasDeAsiento,
   ],
   categorias: [
     TABLES.categorias.fields.tiposOperacion,
@@ -872,10 +876,10 @@ export const REFERENCE_FIELDS = {
   cuentas: [TABLES.cuentas.fields.tesoreria],
   tiposComprobante: [TABLES.tiposComprobante.fields.ventas, TABLES.tiposComprobante.fields.compras],
   // CC-F5-10: un cliente con comprobantes emitidos no se borra (se pasa a Inactivo).
-  clientes: [TABLES.clientes.fields.proyectos, TABLES.clientes.fields.ventas, TABLES.clientes.fields.tesoreria, TABLES.clientes.fields.comprobantesEmitidos],
+  clientes: [TABLES.clientes.fields.proyectos, TABLES.clientes.fields.ventas, TABLES.clientes.fields.tesoreria, TABLES.clientes.fields.comprobantesEmitidos, TABLES.clientes.fields.lineasDeAsiento],
   tiposOperacion: [TABLES.tiposOperacion.fields.tesoreria],
-  proyectos: [F.proyectos.usuarios, TABLES.proyectos.fields.ventas, TABLES.proyectos.fields.compras, TABLES.proyectos.fields.horas],
-  proveedores: [TABLES.proveedores.fields.compras, TABLES.proveedores.fields.tesoreria],
+  proyectos: [F.proyectos.usuarios, TABLES.proyectos.fields.ventas, TABLES.proyectos.fields.compras, TABLES.proyectos.fields.horas, TABLES.proyectos.fields.lineasDeAsiento],
+  proveedores: [TABLES.proveedores.fields.compras, TABLES.proveedores.fields.tesoreria, TABLES.proveedores.fields.lineasDeAsiento],
   parametros: [],
   // CC-F5-10: una Venta registrada desde una factura emitida no se borra. Nadie apunta a Compras.
   ventas: [TABLES.ventas.fields.comprobantesEmitidos],
@@ -891,10 +895,10 @@ export const REFERENCE_FIELDS = {
   sincronizacionesArca: [],
   // Una factura corregida por una Nota de Crédito no se borra (la app no borra facturas autorizadas).
   comprobantesEmitidos: [TABLES.comprobantesEmitidos.fields.corregidoPor],
-  // El inverso «Líneas de asiento» existe desde CC-F6-02a (CONTABLE_INVERSE_FIELDS) pero todavía no
-  // bloquea el borrado: CC-F6-02b (ver `cuentaConLineasDeAsiento` en lib/contabilidad/server/plan-de-cuentas.ts).
+  // El inverso «Líneas de asiento» no está acá: el borrado lo bloquea `bloqueoBorradoCuenta`
+  // (lib/contabilidad/server/plan-de-cuentas.ts) con la cantidad en el mensaje.
   planDeCuentas: [],
-  // Tablas contables (CC-F6-02a): sin referencias todavía. Las reglas de borrado de Fase 6 van en CC-F6-02b.
+  // Tablas contables: la app las escribe solo desde lib/contabilidad/server/asientos.ts (sin ABM).
   asientos: [],
   lineasAsiento: [],
   aplicaciones: [],
@@ -912,7 +916,8 @@ export const INVERSE_ONLY_FIELDS = [TABLES.clientes.fields.leads] as const satis
  * cuentas, Ventas, Compras, Tesorería, Unidades de negocio, Proyectos, Clientes, Proveedores) y 2
  * dentro de Asientos. Airtable los crea solo; no se borran ni se renombran. Son contables (solo
  * Admin), de solo lectura, y ninguna pantalla, ABM, lista, exportación ni reporte existente los lee
- * ni los muestra (test/tablas-contables.test.ts). No bloquean borrados (todavía; ver CC-F6-02b).
+ * ni los muestra (test/tablas-contables.test.ts). Los de Clientes, Proveedores, Proyectos y Unidades de
+ * negocio bloquean el borrado (REFERENCE_FIELDS, CC-F6-02b).
  */
 export const CONTABLE_INVERSE_FIELDS = [
   TABLES.planDeCuentas.fields.lineasDeAsiento,

@@ -119,7 +119,7 @@ export interface Inconsistencias {
   /** Vigentes con Origen vacío o desconocido (fail-closed para todo registro activo). */
   vigentesOrigenDesconocido: string[];
   // ── Avisos (--verify → 0) ──
-  /** Borradores huérfanos: Anulado, sin vincular a ningún origen y con más de 10 minutos. */
+  /** Borradores huérfanos: no Vigentes (Anulado, o Estado vacío/inválido), sin vincular y con más de 10 minutos. */
   borradores: string[];
   /** Líneas sin asiento. */
   lineasSueltas: string[];
@@ -223,7 +223,8 @@ export function detectarInconsistencias(asientos: readonly AsientoEstado[], line
     .sort();
 
   const borradores = asientos
-    .filter((a) => a.estado === "Anulado" && a.venta.length + a.compra.length + a.tesoreria.length === 0)
+    // Todo registro no Vigente y sin vincular (Anulado, o con Estado vacío/inválido) que quedó de una escritura.
+    .filter((a) => a.estado !== "Vigente" && a.venta.length + a.compra.length + a.tesoreria.length === 0)
     .filter((a) => {
       const t = Date.parse(a.createdTime);
       return !Number.isNaN(t) && ahora - t > BORRADOR_HUERFANO_MS;

@@ -483,7 +483,7 @@ export async function setupAsientos({
     error(`✖ No se pudieron leer los asientos: ${err instanceof Error ? err.message : String(err)}`);
     return 1;
   }
-  for (const id of datos.borradores) log(`⚠ Borrador huérfano (Anulado, sin vincular, de más de 10 minutos): ${id}`);
+  for (const id of datos.borradores) log(`⚠ Borrador huérfano (no Vigente, sin vincular, de más de 10 minutos): ${id}`);
   for (const id of datos.lineasSueltas) log(`⚠ Línea de asiento sin asiento: ${id}`);
   for (const id of datos.lineasColgadas) log(`⚠ Línea de asiento que apunta a un asiento que no existe: ${id}`);
   if (hayErrores(datos)) {

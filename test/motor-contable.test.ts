@@ -507,6 +507,8 @@ describe("integridad por origen: gana el más nuevo; duplicados y restos", () =>
       a("rec6", "2026-07-01T11:00:00.000Z", "Anulado"), // borrador huérfano (1 h)
       a("rec7", "2026-07-01T11:55:00.000Z", "Anulado"), // 5 minutos: todavía no
       a("rec8", "2026-07-01T09:00:00.000Z", "Anulado", ["recT3"]), // anulado pero vinculado: no es borrador
+      a("rec11", "2026-07-01T11:00:00.000Z", ""), // Estado vacío, sin vincular: también es un resto (FIX3)
+      a("rec12", "2026-07-01T11:00:00.000Z", "Otro"), // Estado inválido, sin vincular: también
     ];
     const par = (asiento: string, debe: number, haber: number) => [
       { id: `recL${asiento}a`, asiento: [asiento], debe, haber: 0 },
@@ -533,7 +535,7 @@ describe("integridad por origen: gana el más nuevo; duplicados y restos", () =>
       vigentesDesbalanceados: ["rec3"],
       vigentesConImportesInvalidos: [],
       vigentesOrigenDesconocido: [],
-      borradores: ["rec6"],
+      borradores: ["rec11", "rec12", "rec6"],
       lineasSueltas: ["recLsuelta"],
       lineasColgadas: ["recLcolgada"],
     });

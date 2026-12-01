@@ -172,7 +172,7 @@ describe("setup-asientos · --verify", () => {
       const r = await run(fakeAirtable(fullBase(), fullParams(), { asientos, lineas }), true);
       expect(r.code).toBe(0);
       expect(r.writes).toEqual([]);
-      expect(r.out).toContain("⚠ Borrador huérfano (Anulado, sin vincular, de más de 10 minutos): recB1");
+      expect(r.out).toContain("⚠ Borrador huérfano (no Vigente, sin vincular, de más de 10 minutos): recB1");
       expect(r.out).not.toContain("recB2");
       expect(r.out).toContain("⚠ Línea de asiento sin asiento: recL1");
       expect(r.out).toContain("⚠ Línea de asiento que apunta a un asiento que no existe: recLcolgada");

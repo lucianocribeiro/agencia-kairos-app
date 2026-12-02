@@ -7,34 +7,25 @@ import type { CuentaCompra } from "../compras";
 import { CAMPOS_CUENTA, toCuenta } from "./asientos";
 
 /**
- * Lectura del Plan de cuentas para Compras (CC-F6-05a-FIX). Además de lo que necesita el motor, lee la
- * marca **Regularizadora**, obligatoria en `CuentaCompra`. Airtable omite un checkbox desmarcado, así
- * que «ausente» solo significa `false` si el campo se pidió en la lectura: si no se pidió, la lectura
- * se rechaza (fail closed), nunca se toma como `false`. Todavía no la usa ningún flujo (lo cablea 05b).
+ * Lectura del Plan de cuentas para Compras (CC-F6-05a-FIX / FIX2). Además de lo que necesita el motor,
+ * lee la marca **Regularizadora**, obligatoria en `CuentaCompra`. Airtable omite un checkbox desmarcado,
+ * así que «ausente» solo significa `false` si el campo se pidió en la lectura. Por eso **el único
+ * constructor de `CuentaCompra` desde registros es `cargarCuentasCompras()`**: pide los campos y los
+ * mapea en la misma función. El mapeo es privado; no hay ninguna función exportada que arme una
+ * `CuentaCompra` a partir de un registro cualquiera (un registro leído sin Regularizadora pasaría por
+ * `false`). Todavía no la usa ningún flujo (lo cablea 05b).
  */
 
 const P = TABLES.planDeCuentas;
 
-/** Los campos que tiene que pedir toda lectura de cuentas para Compras. */
-export const CAMPOS_CUENTA_COMPRA: readonly string[] = [...CAMPOS_CUENTA, P.fields.regularizadora];
+/** Los campos que pide `cargarCuentasCompras` (los del motor + Regularizadora). Solo informativo: congelado. */
+export const CAMPOS_CUENTA_COMPRA: readonly string[] = Object.freeze([...CAMPOS_CUENTA, P.fields.regularizadora]);
 
-export const CUENTAS_COMPRAS_MESSAGES = {
-  faltanCampos: (faltan: readonly string[]) =>
-    `La lectura del Plan de cuentas para Compras no pidió ${faltan.join(", ")}: no se puede saber si una cuenta es regularizadora.`,
-} as const;
+/** Privado: solo es correcto para registros leídos con `CAMPOS_CUENTA_COMPRA` (checkbox desmarcado → false). */
+const aCuentaCompra = (r: AirtableRecord): CuentaCompra => ({ ...toCuenta(r), regularizadora: r.fields[P.fields.regularizadora] === true });
 
-/**
- * Una cuenta para Compras desde un registro del Plan leído con `camposLeidos`. Lanza si la lectura no
- * pidió todos los `CAMPOS_CUENTA_COMPRA` (en especial Regularizadora); un checkbox desmarcado → false.
- */
-export function toCuentaCompra(r: AirtableRecord, camposLeidos: readonly string[]): CuentaCompra {
-  const faltan = CAMPOS_CUENTA_COMPRA.filter((f) => !camposLeidos.includes(f));
-  if (faltan.length > 0) throw new Error(CUENTAS_COMPRAS_MESSAGES.faltanCampos(faltan));
-  return { ...toCuenta(r), regularizadora: r.fields[P.fields.regularizadora] === true };
-}
-
-/** Todas las cuentas del Plan, con la marca Regularizadora (siempre pedida). */
+/** Todas las cuentas del Plan, con la marca Regularizadora (siempre pedida acá mismo). */
 export async function cargarCuentasCompras(): Promise<CuentaCompra[]> {
-  const campos = CAMPOS_CUENTA_COMPRA;
-  return (await getAirtableClient().list(P.id, { fields: campos })).map((r) => toCuentaCompra(r, campos));
+  const registros = await getAirtableClient().list(P.id, { fields: [...CAMPOS_CUENTA, P.fields.regularizadora] });
+  return registros.map(aCuentaCompra);
 }

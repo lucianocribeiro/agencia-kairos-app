@@ -18,7 +18,7 @@
     "setup:sincronizaciones-arca": "node scripts/setup-sincronizaciones-arca.mjs",
     "setup:comprobantes-emitidos": "node scripts/setup-comprobantes-emitidos.mjs",
     "setup:plan-de-cuentas": "node scripts/setup-plan-de-cuentas.mjs",
-    "setup:asientos": "node --experimental-strip-types --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/setup-asientos.mjs",
+    "setup:asientos": "node --experimental-strip-types --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --import ./scripts/lib/ts-paths.mjs scripts/setup-asientos.mjs",
     "setup:ventas-contabilidad": "node --experimental-strip-types --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/setup-ventas-contabilidad.mjs",
     "migrate:clientes-estado": "node scripts/migrate-clientes-estado.mjs",
     "bootstrap:admin": "node --experimental-strip-types --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/bootstrap-admin.mjs"

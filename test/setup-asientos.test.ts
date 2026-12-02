@@ -1,8 +1,13 @@
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import { TABLES } from "@/lib/airtable/schema";
 
 import { EXISTING_TARGETS, PARAMETROS, setupAsientos, TABLE_SPECS, UPDATE_SCHEMA_MESSAGE } from "../scripts/lib/setup-asientos.mjs";
+import { ROOT } from "./source-files";
 
 type Field = { id: string; name: string; type: string; options?: Record<string, unknown> };
 type Table = { id: string; name: string; primaryFieldId: string; fields: Field[] };
@@ -56,7 +61,11 @@ const fullParams = (): Rec[] => PARAMETROS.map((p: { concepto: string; valor: st
 
 /** Meta API + Parámetros en memoria. `rejectNumberPrimary`: 422 si el primario es un número. */
 type Registro = { id: string; createdTime: string; fields: Record<string, unknown> };
-function fakeAirtable(tables: Table[], params: Rec[], opts: { rejectNumberPrimary?: boolean; asientos?: Registro[]; lineas?: Registro[]; ventas?: Registro[] } = {}) {
+function fakeAirtable(
+  tables: Table[],
+  params: Rec[],
+  opts: { rejectNumberPrimary?: boolean; asientos?: Registro[]; lineas?: Registro[]; ventas?: Registro[]; tipos?: Registro[]; proyectos?: Registro[]; plan?: Registro[] } = {},
+) {
   const calls: { method: string; url: string; body?: unknown }[] = [];
   const fn = async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
@@ -66,6 +75,9 @@ function fakeAirtable(tables: Table[], params: Rec[], opts: { rejectNumberPrimar
     if (method === "GET" && url.includes(`/v0/appxGhn6qLbmWvMke/${TABLES.asientos.id}?`)) return Response.json({ records: opts.asientos ?? [] });
     if (method === "GET" && url.includes(`/v0/appxGhn6qLbmWvMke/${TABLES.lineasAsiento.id}?`)) return Response.json({ records: opts.lineas ?? [] });
     if (method === "GET" && url.includes(`/v0/appxGhn6qLbmWvMke/${TABLES.ventas.id}?`)) return Response.json({ records: opts.ventas ?? [] });
+    if (method === "GET" && url.includes(`/v0/appxGhn6qLbmWvMke/${TABLES.tiposComprobante.id}?`)) return Response.json({ records: opts.tipos ?? [] });
+    if (method === "GET" && url.includes(`/v0/appxGhn6qLbmWvMke/${TABLES.proyectos.id}?`)) return Response.json({ records: opts.proyectos ?? [] });
+    if (method === "GET" && url.includes(`/v0/appxGhn6qLbmWvMke/${TABLES.planDeCuentas.id}?`)) return Response.json({ records: opts.plan ?? [] });
     if (url.includes(`/${TABLES.parametros.id}`)) {
       if (method === "GET") return Response.json({ records: params });
       if (method === "POST") {
@@ -232,11 +244,52 @@ describe("setup-asientos · --verify", () => {
       const VF = TABLES.ventas.fields;
       const venta = (id: string, clave: string, cuenta: boolean) => ({ id, createdTime: "2026-07-01T10:00:00.000Z", fields: { [VF.claveArca]: clave, ...(cuenta ? { [VF.categoriaCuenta]: ["recCUENTA0000001"] } : {}) } });
       const deVenta = (id: string, estado: string, ventaId: string) => ({ id, createdTime: "2026-07-01T10:00:00.000Z", fields: { [AF.estado]: estado, [AF.origen]: "Venta", [AF.venta]: [ventaId] } });
+      // CC-F6-04c: una Venta con su asiento COHERENTE (escrito a mano: Total 1.210, IVA 210, Neto 1.000, pesos).
+      const LF = TABLES.lineasAsiento.fields;
+      const PC = TABLES.planDeCuentas.fields;
+      const cuenta = (id: string, codigo: string) => ({ id, createdTime: "2026-07-01T10:00:00.000Z", fields: { [PC.codigo]: codigo, [PC.imputable]: true, [PC.estado]: "Activa", [PC.moneda]: "ARS" } });
+      const contexto = {
+        tipos: [{ id: "recTIPOFACTURA001", createdTime: "2026-07-01T10:00:00.000Z", fields: { [TABLES.tiposComprobante.fields.signo]: 1 } }],
+        proyectos: [{ id: "recPROYECTO000001", createdTime: "2026-07-01T10:00:00.000Z", fields: { [TABLES.proyectos.fields.unidadNegocio]: ["recUNDELPROYECT1"] } }],
+        plan: [cuenta("recCDEUDORES00001", "1.1.2.01"), cuenta("recCIVADEBITO0001", "2.1.3.01"), cuenta("recCUENTA0000001", "4.1.1.04"), cuenta("recCOTRA00000001", "4.1.1.05")],
+      };
+      const linea4 = (id: string, asiento: string, orden: number, cuentaId: string, debe: number, haber: number, extra: Record<string, unknown> = {}) => ({
+        id,
+        createdTime: "2026-07-01T10:00:00.000Z",
+        fields: { [LF.asiento]: [asiento], [LF.orden]: orden, [LF.cuenta]: [cuentaId], [LF.debe]: debe, [LF.haber]: haber, [LF.monedaOriginal]: "ARS", [LF.importeMonedaOriginal]: debe || haber, [LF.tc]: 1, ...extra },
+      });
+      function consistente(over: { venta?: Record<string, unknown>; lineas?: Record<number, Record<string, unknown>> } = {}) {
+        const venta = {
+          id: "recVOK00000000003",
+          createdTime: "2026-07-01T10:00:00.000Z",
+          fields: {
+            [VF.claveArca]: "11|2|3|30111111118",
+            [VF.categoriaCuenta]: ["recCUENTA0000001"],
+            [VF.tipoComprobante]: ["recTIPOFACTURA001"],
+            [VF.fecha]: "2026-07-01",
+            [VF.moneda]: "$",
+            [VF.tipoCambio]: 1,
+            [VF.impTotal]: 1210,
+            [VF.totalIva]: 210,
+            [VF.proyecto]: ["recPROYECTO000001"],
+            [VF.cliente]: ["recCLIENTE0000001"],
+            ...over.venta,
+          },
+        };
+        const base = [
+          linea4("recLOK1", "recAOK", 1, "recCDEUDORES00001", 1210, 0, { [LF.cliente]: ["recCLIENTE0000001"] }),
+          linea4("recLOK2", "recAOK", 2, "recCUENTA0000001", 0, 1000, { [LF.unidadNegocio]: ["recUNDELPROYECT1"], [LF.proyecto]: ["recPROYECTO000001"] }),
+          linea4("recLOK3", "recAOK", 3, "recCIVADEBITO0001", 0, 210),
+        ];
+        const lineas = base.map((l, i) => ({ ...l, fields: { ...l.fields, ...(over.lineas?.[i + 1] ?? {}) } }));
+        return { venta, asiento: deVenta("recAOK", "Vigente", "recVOK00000000003"), lineas };
+      }
 
       it("una Venta con cuenta y sin Vigente (sin asiento, o solo Anulado) → 1 con el ID y la Clave; la vieja sin cuenta no cuenta; solo GET", async () => {
-        const ventas = [venta("recVSIN0000000001", "11|2|1|30111111118", true), venta("recVANU0000000002", "11|2|2|30111111118", true), venta("recVOK00000000003", "11|2|3|30111111118", true), venta("recVVIEJA00000004", "11|2|4|30111111118", false)];
-        const asientos = [deVenta("recAANU", "Anulado", "recVANU0000000002"), deVenta("recAOK", "Vigente", "recVOK00000000003")];
-        const r = await run(fakeAirtable(fullBase(), fullParams(), { ventas, asientos, lineas: pares("recAOK") }), true);
+        const ok = consistente();
+        const ventas = [venta("recVSIN0000000001", "11|2|1|30111111118", true), venta("recVANU0000000002", "11|2|2|30111111118", true), ok.venta, venta("recVVIEJA00000004", "11|2|4|30111111118", false)];
+        const asientos = [deVenta("recAANU", "Anulado", "recVANU0000000002"), ok.asiento];
+        const r = await run(fakeAirtable(fullBase(), fullParams(), { ventas, asientos, lineas: ok.lineas, ...contexto }), true);
         expect(r.code).toBe(1);
         expect(r.writes).toEqual([]);
         expect(r.err).toContain("Ventas con «Categoría cuenta» y sin asiento Vigente");
@@ -246,11 +299,42 @@ describe("setup-asientos · --verify", () => {
         expect(r.err).not.toContain("recVVIEJA00000004");
       });
 
-      it("todas con su Vigente, o Ventas viejas sin cuenta ni asiento → 0", async () => {
-        const ventas = [venta("recVOK00000000003", "11|2|3|30111111118", true), venta("recVVIEJA00000004", "11|2|4|30111111118", false)];
-        const r = await run(fakeAirtable(fullBase(), fullParams(), { ventas, asientos: [deVenta("recAOK", "Vigente", "recVOK00000000003")], lineas: pares("recAOK") }), true);
+      it("todas con su Vigente (que coincide con la venta), o Ventas viejas sin cuenta ni asiento → 0", async () => {
+        const ok = consistente();
+        const ventas = [ok.venta, venta("recVVIEJA00000004", "11|2|4|30111111118", false)];
+        const r = await run(fakeAirtable(fullBase(), fullParams(), { ventas, asientos: [ok.asiento], lineas: ok.lineas, ...contexto }), true);
         expect(r.code).toBe(0);
-        expect(r.out).toContain("ninguna Venta con «Categoría cuenta» sin asiento Vigente");
+        expect(r.out).toContain("ninguna Venta con «Categoría cuenta» sin asiento Vigente y todas las que lo tienen coinciden con su asiento");
+      });
+
+      it.each<[string, Parameters<typeof consistente>[0], string]>([
+        ["la venta cambió de cuenta y el asiento no (edición a medias)", { venta: { [VF.categoriaCuenta]: ["recCOTRA00000001"] } }, "línea 2: Cuenta recCUENTA0000001 (la venta pide recCOTRA00000001)"],
+        ["la venta cambió de Cliente y el asiento no", { venta: { [VF.cliente]: ["recCLIENTE0000002"] } }, "línea 1: Cliente recCLIENTE0000001 (la venta pide recCLIENTE0000002)"],
+        ["la venta cambió de Proyecto (y su UN) y el asiento no", { venta: { [VF.proyecto]: [] } }, "línea 2: UN recUNDELPROYECT1 (la venta pide (vacío)); línea 2: Proyecto recPROYECTO000001 (la venta pide (vacío))"],
+        ["la venta tiene una UN propia distinta", { venta: { [VF.unidadNegocio]: ["recOTRAUN0000001"] } }, "línea 2: UN recUNDELPROYECT1 (la venta pide recOTRAUN0000001)"],
+        ["un Debe distinto (importe)", { lineas: { 1: { [LF.debe]: 1200 } } }, "línea 1: Debe 120000 (la venta pide 121000)"],
+        ["un Haber distinto", { lineas: { 3: { [LF.haber]: 200 } } }, "línea 3: Haber 20000 (la venta pide 21000)"],
+        ["la moneda original", { lineas: { 1: { [LF.monedaOriginal]: "USD" } } }, "línea 1: Moneda original USD (la venta pide ARS)"],
+        ["el TC", { lineas: { 1: { [LF.tc]: 2 } } }, "línea 1: TC 2 (la venta pide 1)"],
+        ["el importe original", { lineas: { 2: { [LF.importeMonedaOriginal]: 999 } } }, "línea 2: Importe original 99900 (la venta pide 100000)"],
+        ["un Proveedor que no va", { lineas: { 3: { [LF.proveedor]: ["recPROVEEDOR00001"] } } }, "línea 3: Proveedor recPROVEEDOR00001 (la venta pide (vacío))"],
+      ])("CC-F6-04c: asiento que no coincide con su venta (%s) → 1 con los IDs; solo GET", async (_n, over, detalle) => {
+        const c = consistente(over);
+        const r = await run(fakeAirtable(fullBase(), fullParams(), { ventas: [c.venta], asientos: [c.asiento], lineas: c.lineas, ...contexto }), true);
+        expect(r.code).toBe(1);
+        expect(r.writes).toEqual([]);
+        expect(r.err).toContain("Ventas cuyo asiento Vigente no coincide con la venta");
+        expect(r.err).toContain(`  - venta recVOK00000000003 · Clave ARCA 11|2|3|30111111118 · asiento recAOK: ${detalle}`);
+      });
+
+      it("CC-F6-04c: una línea de menos → 1; una cuenta que después pasó a Inactiva o a pedir UN NO es diferencia → 0", async () => {
+        const c = consistente();
+        const menos = await run(fakeAirtable(fullBase(), fullParams(), { ventas: [c.venta], asientos: [c.asiento], lineas: c.lineas.slice(0, 2), ...contexto }), true);
+        expect(menos.code).toBe(1);
+        expect(menos.err).toContain("asiento recAOK: tiene 2 líneas y la venta pide 3");
+        const plan = contexto.plan.map((p) => (p.id === "recCUENTA0000001" ? { ...p, fields: { ...p.fields, [PC.estado]: "Inactiva", [PC.requiereUn]: true, [PC.requiereProyecto]: true } } : p));
+        const inactiva = await run(fakeAirtable(fullBase(), fullParams(), { ventas: [c.venta], asientos: [c.asiento], lineas: c.lineas, ...contexto, plan }), true);
+        expect(inactiva.code).toBe(0);
       });
 
       it("el helper puro (compartido con la app)", async () => {
@@ -347,5 +431,22 @@ describe("setup-asientos · creación idempotente", () => {
     const fake = fakeAirtable(fullBase(), fullParams());
     expect(await setupAsientos({ token: "", baseId: "appxGhn6qLbmWvMke", fetch: fake.fn, error: () => {} })).toBe(1);
     expect(fake.calls).toEqual([]);
+  });
+});
+
+describe("CC-F6-04c · scripts/lib/ts-paths.mjs (Node real, como `npm run setup:asientos`)", () => {
+  it("con el hook, Node carga el comparador TS de la app (alias @/ y .ts sin extensión) y lo usa", () => {
+    const codigo = [
+      'const m = await import("./lib/contabilidad/verificar-ventas.ts");',
+      'const r = m.compararLineas([{ orden: 1, cuenta: "recA", debe: 100, haber: 0, monedaOriginal: "ARS", importeOriginal: 100, tc: 1, unidadNegocio: null, proyecto: null, cliente: null, proveedor: null }], []);',
+      "console.log(typeof m.diferenciasAsientoVenta, JSON.stringify(r));",
+    ].join("\n");
+    const salida = execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--import", "./scripts/lib/ts-paths.mjs", "--input-type=module", "-e", codigo], { cwd: ROOT, encoding: "utf8" });
+    expect(salida.trim()).toBe('function ["tiene 0 líneas y la venta pide 1"]');
+  });
+
+  it("package.json corre setup:asientos con el hook", () => {
+    const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { scripts: Record<string, string> };
+    expect(pkg.scripts["setup:asientos"]).toContain("--import ./scripts/lib/ts-paths.mjs");
   });
 });

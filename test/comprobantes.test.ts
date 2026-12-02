@@ -5,7 +5,6 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { TABLES } from "@/lib/airtable/schema";
 import { cuitSintetico } from "./arca-fixture";
 import { createFakeAirtable } from "./fake-airtable";
-import { registrarInversosContables } from "./contable-fixture";
 
 /** Listas, edición y borrado de comprobantes (rutas + servicio + Airtable falso). Datos sintéticos. */
 const SECRET = "a".repeat(44);
@@ -28,7 +27,6 @@ const itemRoute = await import("@/app/api/admin/comprobantes/[tabla]/[id]/route"
 const maestroItem = await import("@/app/api/admin/maestros/[tabla]/[id]/route");
 const coll = await import("@/app/api/admin/maestros/[tabla]/route");
 const { MENSAJES } = await import("@/lib/ventas-compras/rules");
-const { COMPROBANTE_MESSAGES } = await import("@/lib/ventas-compras/server/comprobantes");
 const { FIELD_TABLE } = await import("@/lib/airtable/schema");
 
 const T = TABLES;
@@ -435,72 +433,5 @@ describe("guard", () => {
     expect((await patch("ventas", id, { observaciones: "x" })).status).toBe(403);
     expect((await del("ventas", id)).status).toBe(403);
     expect(fake.calls.some((c) => c.method !== "list" || c.tableId === T.ventas.id)).toBe(false);
-  });
-});
-
-describe("guardas temporales CC-F6-04b (remove in CC-F6-04c): Venta con asiento Vigente", () => {
-  beforeEach(() => loginAs(ids.admin));
-  const A = T.asientos;
-  function conAsiento(estado = "Vigente") {
-    registrarInversosContables(fake);
-    const id = venta({ [V.cliente]: [ids.clienteA] });
-    fake.seed(A.id, { [A.fields.estado]: estado, [A.fields.venta]: [id] });
-    return id;
-  }
-
-  it("la constante existe y está activa", async () => {
-    const { GUARDA_ASIENTO_VENTAS_04B } = await import("@/lib/ventas-compras/server/comprobantes");
-    expect(GUARDA_ASIENTO_VENTAS_04B).toBe(true);
-  });
-
-  it.each<[string, () => Record<string, unknown>]>([
-    ["Categoría", () => ({ categoria: ids.ingreso })],
-    ["Proyecto (cambia también el Cliente)", () => ({ proyecto: ids.proyecto })],
-    ["Unidad de negocio", () => ({ unidadNegocio: ids.un })],
-  ])("cambiar %s → 409 sin escribir", async (_n, body) => {
-    const id = conAsiento();
-    const res = await patch("ventas", id, body());
-    expect(res).toEqual({ status: 409, json: { error: COMPROBANTE_MESSAGES.asientoEdicion } });
-    expect(fake.calls.some((c) => c.method === "update" && c.tableId === T.ventas.id)).toBe(false);
-  });
-
-  it("Mes devengado y Observaciones sí se editan (200)", async () => {
-    const id = conAsiento();
-    const res = await patch("ventas", id, { mesDevengado: "2026-09", observaciones: "nota" });
-    expect(res.status).toBe(200);
-    expect(fake.rows(T.ventas.id).find((r) => r.id === id)!.fields).toMatchObject({ [V.mesDevengado]: "2026-09-01", [V.observaciones]: "nota" });
-  });
-
-  it("borrar → 409; con el asiento Anulado (no Vigente) sí se borra", async () => {
-    const id = conAsiento();
-    expect(await del("ventas", id)).toEqual({ status: 409, json: { error: COMPROBANTE_MESSAGES.asientoBorrado } });
-    expect(fake.rows(T.ventas.id).some((r) => r.id === id)).toBe(true);
-    const anulada = conAsiento("Anulado");
-    expect((await del("ventas", anulada)).status).toBe(200);
-  });
-
-  it("sin asiento: editar Categoría y borrar funcionan como siempre", async () => {
-    registrarInversosContables(fake);
-    const id = venta();
-    expect((await patch("ventas", id, { categoria: ids.ingreso })).status).toBe(200);
-    expect((await del("ventas", id)).status).toBe(200);
-  });
-
-  it("no se puede leer el asiento → 503 (falla cerrado) en edición y en borrado", async () => {
-    const id = conAsiento();
-    fake.failWhen((call) => call.method === "list" && call.tableId === A.id, new Error("caída"));
-    expect((await patch("ventas", id, { categoria: ids.ingreso })).status).toBe(503);
-    expect((await del("ventas", id)).status).toBe(503);
-    expect(fake.rows(T.ventas.id).some((r) => r.id === id)).toBe(true);
-  });
-
-  it("Compras no tiene la guarda; las cuentas no son editables desde la lista (la clave se ignora: no se escribe nada)", async () => {
-    const id = conAsiento();
-    expect((await patch("ventas", id, { cuenta: "recX", cuentaOt: "recY" })).status).toBe(200);
-    // Solo se reescribe el mismo Cliente (como siempre); ninguna cuenta.
-    const escritos = fake.calls.filter((c) => c.method === "update" && c.tableId === T.ventas.id).flatMap((c) => (c.payload as { fields: Record<string, unknown> }[]).flatMap((p) => Object.keys(p.fields)));
-    expect(escritos.every((k) => k === V.cliente)).toBe(true);
-    const c = compra();
-    expect((await del("compras", c)).status).toBe(200);
   });
 });

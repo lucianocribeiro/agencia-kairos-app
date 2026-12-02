@@ -1,5 +1,7 @@
 import "server-only";
 
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import { getAirtableClient, type AirtableRecord, type Fields } from "@/lib/airtable/client";
 import { and, field, formula, or, recordIdIs } from "@/lib/airtable/formula";
 import { invalidFieldIds } from "@/lib/airtable/payload";
@@ -200,6 +202,8 @@ async function conReintento<T>(leer: () => Promise<T>): Promise<T | null> {
 // ── Candado por origen (solo dentro de esta instancia) ───────────────────────
 
 const colas = new Map<string, Promise<void>>();
+/** Los candados que tiene la cadena asíncrona en curso (CC-F6-04c: el candado es reentrante). */
+const tomados = new AsyncLocalStorage<ReadonlySet<string>>();
 
 /** Cantidad de orígenes con operaciones en curso (para tests: se limpia al quedar libre). */
 export function origenesOcupados(): number {
@@ -209,12 +213,21 @@ export function origenesOcupados(): number {
 /**
  * Serializa las operaciones sobre un mismo origen dentro de ESTE proceso: una cadena de promesas por
  * «tabla:ID». Dos instancias distintas no se ven entre sí (riesgo residual, ver AGENTS.md).
+ *
+ * Reentrante (CC-F6-04c): si la cadena asíncrona que llama YA tiene el candado de ese origen (está
+ * dentro de `enExclusivaDeOrigen`), `fn` corre directo, sin esperar a sí misma. Así la edición y el
+ * borrado de una Venta toman el candado una vez y adentro llaman a `regenerarAsiento`,
+ * `guardarAsiento` o `borrarAsientoDeOrigen` del mismo origen. Lo que corre adentro va EN SECUENCIA
+ * (nunca dos escrituras del motor del mismo origen en paralelo dentro del mismo candado).
  */
 async function porOrigen<T>(ref: OrigenRef | null, fn: () => Promise<T>): Promise<T> {
   if (!ref) return fn();
   const clave = `${ref.tabla}:${ref.id}`;
+  const propios = tomados.getStore();
+  if (propios?.has(clave)) return fn();
+  const conCandado = () => tomados.run(new Set([...(propios ?? []), clave]), fn);
   const previa = colas.get(clave) ?? Promise.resolve();
-  const actual = previa.then(fn);
+  const actual = previa.then(conCandado);
   const cola = actual.then(
     () => undefined,
     () => undefined,
@@ -1053,8 +1066,9 @@ export async function borrarAsientoPorId(ref: OrigenRef, asientoId: string, deps
 /**
  * El candado por origen del motor, para que un llamador relea y escriba EL ORIGEN (p. ej. borrar una
  * Venta recién creada en un rollback) sin que un `guardarAsiento` de la misma instancia se intercale
- * (CC-F6-04b-FIX3). Solo dentro de este proceso (ver `porOrigen`). Dentro de `fn` NO se llama a una
- * escritura del motor del mismo origen (esperaría a sí misma).
+ * (CC-F6-04b-FIX3). Solo dentro de este proceso (ver `porOrigen`). Desde CC-F6-04c es reentrante:
+ * dentro de `fn` se puede llamar a una escritura del motor del MISMO origen (corre sin esperar, en
+ * secuencia); la edición y el borrado de una Venta sostienen el candado durante toda la secuencia.
  */
 export function enExclusivaDeOrigen<T>(ref: OrigenRef, fn: () => Promise<T>): Promise<T> {
   return porOrigen(ref, fn);

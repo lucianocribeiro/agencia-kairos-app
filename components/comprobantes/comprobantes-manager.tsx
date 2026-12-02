@@ -29,6 +29,8 @@ import {
 } from "@/components/ui";
 import { MES_ANIO_MESSAGES, MesAnioInput } from "@/components/ui/mes-anio-select";
 import { cn } from "@/lib/cn";
+import { cuentasCategoriaVentas, cuentasOtrosTributosVentas } from "@/lib/contabilidad/ventas";
+import { controlEdicionVenta, etiquetaCuenta } from "@/lib/contabilidad/ventas-importacion";
 import { formatCuit } from "@/lib/cuit";
 import { formatNumber } from "@/lib/format";
 import { displayDate, displayMonth, type DateRange } from "@/lib/horas/dates";
@@ -57,8 +59,11 @@ interface Filtros {
 }
 const SIN_FILTROS: Filtros = { mesDesde: "", mesHasta: "", contraparte: "", proyecto: "", categoria: "", control: "" };
 
-/** `mesDevengado`: "AAAA-MM", "" (vacío = mes de la Fecha) o null (mes o año sin elegir: no se guarda). */
-type Form = { mesDevengado: string | null; proyecto: string; unidadNegocio: string; categoria: string; socio: string; observaciones: string };
+/**
+ * `mesDevengado`: "AAAA-MM", "" (vacío = mes de la Fecha) o null (mes o año sin elegir: no se guarda).
+ * `cuenta` / `cuentaOt`: solo Ventas (CC-F6-04c), IDs del Plan de cuentas ("" = sin cuenta).
+ */
+type Form = { mesDevengado: string | null; proyecto: string; unidadNegocio: string; categoria: string; socio: string; observaciones: string; cuenta: string; cuentaOt: string };
 
 const pesos = (cents: number) => formatNumber(cents / 100, { decimals: 2 });
 const num = (v: unknown) => (typeof v === "number" ? formatNumber(v, { maxDecimals: 4 }) : String(v ?? ""));
@@ -105,7 +110,7 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
 
   function open(row: FilaListado) {
     setEditing(row);
-    setForm({ ...row.guardado });
+    setForm({ ...row.guardado, cuenta: row.contable?.cuenta ?? "", cuentaOt: row.contable?.cuentaOt ?? "" });
     setFormError(null);
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
@@ -115,7 +120,8 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
     if (!editing || !form) return;
     if (form.mesDevengado === null) return setFormError(MES_ANIO_MESSAGES.incompleto);
     setSaving(true);
-    const body = kind === "ventas" ? { ...form, socio: undefined } : form;
+    // Ventas: la Categoría vieja es de solo lectura (legado) y van las cuentas; Compras, sin cuentas.
+    const body = kind === "ventas" ? { ...form, socio: undefined, categoria: undefined } : { ...form, cuenta: undefined, cuentaOt: undefined };
     const res = await callApi("PATCH", `/api/admin/comprobantes/${kind}/${editing.id}`, body);
     setSaving(false);
     if (!res.ok) return setFormError(res.error ?? "No se pudo guardar.");
@@ -143,8 +149,23 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
   const proyectoOpts = (keep: string) => ctx.proyectos.filter((p) => p.activo || p.id === keep).map((p) => ({ value: p.id, label: p.activo ? p.codigo : `${p.codigo} (no activo)` }));
   const unidadOpts = ctx.unidades.map((u) => ({ value: u.id, label: u.nombre }));
   const socioOpts = ctx.socios.map((s) => ({ value: s.id, label: s.nombre }));
+  // Ventas (CC-F6-04c): cuentas «código nombre» del Plan (solo las permitidas, más la guardada si ya no lo es).
+  const plan = ctx.contable?.plan ?? [];
+  const cuentaLabel = (id: string | null) => {
+    if (!id) return null;
+    const c = plan.find((x) => x.id === id);
+    return c ? etiquetaCuenta(c) : "(cuenta inexistente)";
+  };
+  const conGuardada = (opts: { value: string; label: string }[], guardada: string | null | undefined) =>
+    guardada && !opts.some((o) => o.value === guardada) ? [...opts, { value: guardada, label: `${cuentaLabel(guardada)} (no permitida)` }] : opts;
+  const cuentaOpts = cuentasCategoriaVentas(plan).map((c) => ({ value: c.id, label: etiquetaCuenta(c) }));
+  const cuentaOtOpts = cuentasOtrosTributosVentas(plan).map((c) => ({ value: c.id, label: etiquetaCuenta(c) }));
+  const controlEdicion =
+    kind === "ventas" && editing?.contable && form
+      ? controlEdicionVenta(editing.datos, editing.contable, { proyecto: form.proyecto, unidadNegocio: form.unidadNegocio, cuenta: form.cuenta, cuentaOt: form.cuentaOt }, ctx)
+      : null;
   const t = data.totales;
-  const colSpan = kind === "ventas" ? 16 : 18;
+  const colSpan = kind === "ventas" ? 17 : 18;
 
   return (
     <div className="mx-auto flex w-full max-w-[1600px] flex-col gap-6">
@@ -192,12 +213,40 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
                 <FormField label="Unidad de negocio" hint="Vacío: la del proyecto.">
                   <Select value={form.unidadNegocio} onChange={(e) => setForm({ ...form, unidadNegocio: e.target.value })} placeholder="La del proyecto" options={unidadOpts} disabled={saving} />
                 </FormField>
-                <FormField
-                  label="Categoría"
-                  hint={kind === "ventas" ? `Vacío: ${ctx.categoriaVentasPorDefecto.nombre ?? "sin categoría por defecto"} (Parámetro).` : "Vacío: la categoría por defecto del proveedor."}
-                >
-                  <Select value={form.categoria} onChange={(e) => setForm({ ...form, categoria: e.target.value })} placeholder="Por defecto" options={categoriaOpts} disabled={saving} />
-                </FormField>
+                {kind === "ventas" ? (
+                  <>
+                    <FormField
+                      label="Categoría (cuenta)"
+                      hint={editing.contable?.cuenta ? "Si cambiás la cuenta, el Proyecto, la UN o el Cliente, al guardar se regenera el asiento." : "Venta vieja sin asiento: si elegís una cuenta, al guardar se registra su asiento."}
+                    >
+                      <Select
+                        value={form.cuenta}
+                        onChange={(e) => setForm({ ...form, cuenta: e.target.value })}
+                        placeholder={editing.contable?.cuenta ? "Elegí una cuenta" : "Sin cuenta (sin asiento)"}
+                        options={conGuardada(cuentaOpts, editing.contable?.cuenta)}
+                        disabled={saving}
+                      />
+                    </FormField>
+                    {editing.contable && editing.contable.importes.otros !== 0 && (
+                      <FormField label="Cuenta Otros Tributos">
+                        <Select
+                          value={form.cuentaOt}
+                          onChange={(e) => setForm({ ...form, cuentaOt: e.target.value })}
+                          placeholder="Elegí una cuenta"
+                          options={conGuardada(cuentaOtOpts, editing.contable.cuentaOt)}
+                          disabled={saving}
+                        />
+                      </FormField>
+                    )}
+                    <FormField label="Categoría (legado)" hint="La categoría anterior a las cuentas contables. Solo lectura.">
+                      <p className="py-2 text-sm text-muted">{editing.categoria?.nombre ?? "—"}</p>
+                    </FormField>
+                  </>
+                ) : (
+                  <FormField label="Categoría" hint="Vacío: la categoría por defecto del proveedor.">
+                    <Select value={form.categoria} onChange={(e) => setForm({ ...form, categoria: e.target.value })} placeholder="Por defecto" options={categoriaOpts} disabled={saving} />
+                  </FormField>
+                )}
                 {kind === "compras" && (
                   <FormField label="Imputar a socio">
                     <Select value={form.socio} onChange={(e) => setForm({ ...form, socio: e.target.value })} placeholder="No" options={socioOpts} disabled={saving} />
@@ -207,6 +256,11 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
                   <Input value={form.observaciones} maxLength={OBSERVACIONES_MAX} onChange={(e) => setForm({ ...form, observaciones: e.target.value })} disabled={saving} />
                 </FormField>
               </div>
+              {controlEdicion && (
+                <InlineMessage tone={controlEdicion.ok ? "success" : "danger"} title="Control del asiento">
+                  {controlEdicion.ok ? "OK: el asiento se puede registrar." : controlEdicion.control}
+                </InlineMessage>
+              )}
               <div className="flex flex-wrap items-center gap-2">
                 <Button type="submit" disabled={saving}>
                   {saving ? "Guardando…" : "Guardar"}
@@ -294,6 +348,7 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
             <TableHeaderCell>UN</TableHeaderCell>
             <TableHeaderCell>Categoría</TableHeaderCell>
             <TableHeaderCell>Control</TableHeaderCell>
+            {kind === "ventas" && <TableHeaderCell>Asiento</TableHeaderCell>}
             <TableHeaderCell>
               <span className="sr-only">Acciones</span>
             </TableHeaderCell>
@@ -330,8 +385,30 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
                   <TableCell className="whitespace-nowrap tabular-nums">{displayMonth(r.mesDevengado)}</TableCell>
                   <TableCell className="whitespace-nowrap">{r.proyecto?.codigo ?? "—"}</TableCell>
                   <TableCell>{r.unidadNegocio?.nombre ?? "—"}</TableCell>
-                  <TableCell className="min-w-40">{r.categoria?.nombre ?? "—"}</TableCell>
+                  <TableCell className="min-w-40">
+                    {kind === "ventas" && r.contable?.cuenta ? (
+                      cuentaLabel(r.contable.cuenta)
+                    ) : (
+                      <>
+                        {r.categoria?.nombre ?? "—"}
+                        {kind === "ventas" && <span className="block text-xs text-muted">legado</span>}
+                      </>
+                    )}
+                  </TableCell>
                   <TableCell className={cn("min-w-40", observado && "italic")}>{r.control}</TableCell>
+                  {kind === "ventas" && (
+                    <TableCell className="whitespace-nowrap">
+                      {r.contable?.asiento ? (
+                        <Link href={`/contabilidad/diario/${r.contable.asiento}`} className="text-accent-text hover:underline" aria-label={`Ver asiento de ${r.clave}`}>
+                          Ver asiento
+                        </Link>
+                      ) : r.contable?.cuenta ? (
+                        <span className="italic">Falta asiento</span>
+                      ) : (
+                        "—"
+                      )}
+                    </TableCell>
+                  )}
                   <TableCell className="whitespace-nowrap text-right">
                     <Button variant="ghost" size="sm" aria-label={`Editar ${r.clave}`} onClick={() => open(r)}>
                       <Pencil aria-hidden="true" className="size-4" />

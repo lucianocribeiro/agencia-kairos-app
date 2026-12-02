@@ -60,6 +60,16 @@ export function ejercicioDe(fecha: string, cierre: CierreEjercicio): number {
   return despuesDelCierre ? anio + 1 : anio;
 }
 
+/**
+ * Primer día (AAAA-MM-DD) del ejercicio de `fecha` (CC-F6-03a): el día siguiente al cierre del
+ * ejercicio anterior. Con cierre 06-30: 2026-07-01 para toda fecha del ejercicio 2027.
+ */
+export function inicioEjercicio(fecha: string, cierre: CierreEjercicio): string {
+  const anterior = ejercicioDe(fecha, cierre) - 1;
+  const d = new Date(Date.UTC(anterior, cierre.mes - 1, cierre.dia + 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+}
+
 export interface AsientoParaNumerar {
   id: string;
   fecha: string | null;

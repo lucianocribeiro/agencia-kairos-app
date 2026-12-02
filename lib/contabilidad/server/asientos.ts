@@ -1,10 +1,11 @@
 import "server-only";
 
 import { getAirtableClient, type AirtableRecord, type Fields } from "@/lib/airtable/client";
-import { or, recordIdIs } from "@/lib/airtable/formula";
+import { and, field, formula, or, recordIdIs } from "@/lib/airtable/formula";
 import { invalidFieldIds } from "@/lib/airtable/payload";
 import { TABLES } from "@/lib/airtable/schema";
 import { WRITE_MESSAGES } from "@/lib/abm/server/compensation";
+import { addDays } from "@/lib/horas/dates";
 import { toCents } from "@/lib/ventas-compras/money";
 
 import {
@@ -19,7 +20,7 @@ import {
   type VinculosAsiento,
 } from "../asientos";
 import { elegirVigenteSano, esVigenteSano, type Candidato, type LineaEstado } from "../integridad";
-import { esFechaIso, numerarAsientos, PARAM_CIERRE_EJERCICIO } from "../numeracion";
+import { esFechaIso, inicioEjercicio, numerarAsientos, PARAM_CIERRE_EJERCICIO, parseCierreEjercicio } from "../numeracion";
 import { verificarMesAbierto } from "./cierre";
 
 /**
@@ -280,7 +281,7 @@ function toAsiento(r: AirtableRecord): AsientoLeido {
 }
 
 /** Registros por ID (fórmula por ID y otra vez en código), en tandas. */
-async function leerPorIds(tableId: string, recordIds: readonly string[], fields: readonly string[]): Promise<AirtableRecord[]> {
+export async function leerPorIds(tableId: string, recordIds: readonly string[], fields: readonly string[]): Promise<AirtableRecord[]> {
   const out: AirtableRecord[] = [];
   for (const tanda of chunk([...new Set(recordIds)], IDS_POR_LECTURA)) {
     const pedidos = new Set(tanda);
@@ -351,17 +352,46 @@ export interface AsientoNumerado extends AsientoLeido {
   ejercicio: number | null;
 }
 
+/** Fechas (AAAA-MM-DD, las dos incluidas) que se leen con `leerAsientosNumerados(rango)`. */
+export interface RangoAsientos {
+  desde: string;
+  hasta: string;
+}
+
 /**
  * Todos los asientos con su número calculado (numerarAsientos): ordenados por Fecha, createdTime
  * e ID. El Parámetro «Fecha de cierre del ejercicio» inválido o ausente → error (no se numera).
+ *
+ * Con `rango` (CC-F6-03a, Diario) no se lee la tabla entera: solo los asientos desde el PRIMER DÍA
+ * DEL EJERCICIO de `rango.desde` hasta `rango.hasta` (más los que no tienen Fecha, para que un Vigente
+ * sin fecha siga siendo un error). La numeración es la misma que con la tabla entera: el número de un
+ * asiento depende solo de los Vigentes anteriores de su ejercicio. Sin `rango`, igual que siempre.
  */
-export async function leerAsientosNumerados(): Promise<{ ok: true; data: AsientoNumerado[] } | { ok: false; error: string }> {
+export async function leerAsientosNumerados(rango?: RangoAsientos): Promise<{ ok: true; data: AsientoNumerado[] } | { ok: false; error: string }> {
   const client = getAirtableClient();
-  const [asientos, parametros] = await Promise.all([
-    client.list(A.id, { fields: CAMPOS_ASIENTO }),
-    client.list(PARAM.id, { fields: [PARAM.fields.concepto, PARAM.fields.valor] }),
-  ]);
-  const cierre = parametros.find((r) => text(r.fields[PARAM.fields.concepto]).trim() === PARAM_CIERRE_EJERCICIO)?.fields[PARAM.fields.valor];
+  const leerParametros = () => client.list(PARAM.id, { fields: [PARAM.fields.concepto, PARAM.fields.valor] });
+  const cierreDe = (parametros: AirtableRecord[]) =>
+    parametros.find((r) => text(r.fields[PARAM.fields.concepto]).trim() === PARAM_CIERRE_EJERCICIO)?.fields[PARAM.fields.valor];
+  let asientos: AirtableRecord[];
+  let cierre: unknown;
+  if (!rango) {
+    const [todos, parametros] = await Promise.all([client.list(A.id, { fields: CAMPOS_ASIENTO }), leerParametros()]);
+    asientos = todos;
+    cierre = cierreDe(parametros);
+  } else {
+    if (!esFechaIso(rango.desde) || !esFechaIso(rango.hasta) || rango.desde > rango.hasta) throw new TypeError("leerAsientosNumerados: rango inválido");
+    cierre = cierreDe(await leerParametros());
+    const parsed = parseCierreEjercicio(cierre ?? "");
+    if (!parsed.ok) return parsed;
+    const inicio = inicioEjercicio(rango.desde, parsed.data);
+    const f = field(A.fields.fecha);
+    // Fecha vacía o dentro de [inicio, hasta]; se vuelve a filtrar en código.
+    const formulaRango = or(formula`${f} = BLANK()`, and(formula`IS_AFTER(${f}, ${addDays(inicio, -1)})`, formula`IS_BEFORE(${f}, ${addDays(rango.hasta, 1)})`));
+    asientos = (await client.list(A.id, { fields: CAMPOS_ASIENTO, filterByFormula: formulaRango })).filter((r) => {
+      const fecha = r.fields[A.fields.fecha];
+      return typeof fecha !== "string" || (fecha >= inicio && fecha <= rango.hasta);
+    });
+  }
   const leidos = asientos.map(toAsiento);
   const numeros = numerarAsientos(leidos, cierre ?? "");
   if (!numeros.ok) return numeros;

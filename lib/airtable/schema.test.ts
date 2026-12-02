@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { canReadField, readableFields, redactFields } from "./access";
-import { COMPUTED_FIELDS, CONTABLE_FIELDS, CONTABLE_INVERSE_FIELDS, FIELD_TABLE, INVERSE_ONLY_FIELDS, READ_ONLY_FIELDS, REFERENCE_FIELDS, RESTRICTED_FIELDS, TABLES } from "./schema";
+import { COMPUTED_FIELDS, CONTABLE_FIELDS, CONTABLE_INVERSE_FIELDS, CONTABLE_LINK_FIELDS, FIELD_TABLE, INVERSE_ONLY_FIELDS, READ_ONLY_FIELDS, REFERENCE_FIELDS, RESTRICTED_FIELDS, TABLES } from "./schema";
 
 const H = TABLES.horas.fields;
 const U = TABLES.usuarios.fields;
@@ -72,13 +72,13 @@ describe("schema", () => {
     expect([...RESTRICTED_FIELDS].sort()).toEqual([U.passwordHash, P.valorHora, P.monedaValorHora, P.cliente, H.estadoFacturacion, U.sincronizacionesArca, ...sync, U.comprobantesEmitidos, H.comprobantesEmitidos, ...emitidos, ...contables].sort());
   });
 
-  it("CC-F6-01 / CC-F6-02a: contables = todos los campos de las 5 tablas contables + los inversos que crearon; nadie las referencia todavía", () => {
+  it("CC-F6-01 / CC-F6-02a / CC-F6-04a: contables = todos los campos de las 5 tablas contables + los inversos que crearon + los links contables de Ventas; nadie las referencia todavía", () => {
     const tablas = [TABLES.planDeCuentas, TABLES.asientos, TABLES.lineasAsiento, TABLES.aplicaciones, TABLES.cierresMensuales];
-    expect([...CONTABLE_FIELDS].sort()).toEqual([...new Set([...tablas.flatMap((t) => Object.values(t.fields)), ...CONTABLE_INVERSE_FIELDS])].sort());
+    expect([...CONTABLE_FIELDS].sort()).toEqual([...new Set([...tablas.flatMap((t) => Object.values(t.fields)), ...CONTABLE_INVERSE_FIELDS, ...CONTABLE_LINK_FIELDS])].sort());
     for (const key of ["planDeCuentas", "asientos", "lineasAsiento", "aplicaciones", "cierresMensuales"] as const) expect(REFERENCE_FIELDS[key]).toEqual([]);
     const contableIds = new Set<string>(tablas.map((t) => t.id));
     for (const id of CONTABLE_FIELDS) {
-      if (!(CONTABLE_INVERSE_FIELDS as readonly string[]).includes(id)) expect(contableIds.has(FIELD_TABLE.get(id)!)).toBe(true);
+      if (![...CONTABLE_INVERSE_FIELDS, ...CONTABLE_LINK_FIELDS].includes(id as never)) expect(contableIds.has(FIELD_TABLE.get(id)!)).toBe(true);
     }
   });
 

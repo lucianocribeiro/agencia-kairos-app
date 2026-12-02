@@ -12,6 +12,7 @@ import {
   COMPUTED_FIELDS,
   CONTABLE_FIELDS,
   CONTABLE_INVERSE_FIELDS,
+  CONTABLE_LINK_FIELDS,
   CONTABLE_TABLES,
   FIELD_TABLE,
   READ_ONLY_FIELDS,
@@ -26,10 +27,10 @@ import { read, sourceFiles, stripComments } from "./source-files";
 
 const NUEVAS = ["asientos", "lineasAsiento", "aplicaciones", "cierresMensuales"] as const;
 const camposDe = (key: (typeof CONTABLE_TABLES)[number]) => Object.values(TABLES[key].fields) as string[];
-const TODOS = [...new Set([...CONTABLE_TABLES.flatMap(camposDe), ...CONTABLE_INVERSE_FIELDS])];
+const TODOS = [...new Set([...CONTABLE_TABLES.flatMap(camposDe), ...CONTABLE_INVERSE_FIELDS, ...CONTABLE_LINK_FIELDS])];
 /** Las tablas existentes que recibieron un inverso → sus claves en schema.ts. */
 const INVERSOS_EN_EXISTENTES = {
-  planDeCuentas: ["lineasDeAsiento"],
+  planDeCuentas: ["lineasDeAsiento", "ventasCategoria", "ventasOtrosTributos"],
   ventas: ["asientos", "aplicaciones"],
   compras: ["asientos", "aplicaciones"],
   tesoreria: ["asientos", "aplicaciones"],
@@ -62,8 +63,8 @@ describe("tablas contables · schema.ts", () => {
     expect(Object.keys(TABLES.aplicaciones.fields).sort()).toEqual(["compra", "importeAplicado", "movimientoTesoreria", "venta"]);
   });
 
-  it("13 inversos registrados, cada uno en su tabla; de solo lectura; bloquean el borrado solo los de Clientes, Proveedores, Proyectos y UN", () => {
-    expect(CONTABLE_INVERSE_FIELDS).toHaveLength(13);
+  it("15 inversos registrados (13 de F6-02a y 2 de F6-04a en Plan de cuentas), cada uno en su tabla; de solo lectura; bloquean el borrado solo los de Clientes, Proveedores, Proyectos y UN", () => {
+    expect(CONTABLE_INVERSE_FIELDS).toHaveLength(15);
     for (const [table, keys] of Object.entries(INVERSOS_EN_EXISTENTES)) {
       for (const key of keys) {
         const id = (TABLES[table as keyof typeof INVERSOS_EN_EXISTENTES].fields as Record<string, string>)[key];
@@ -80,6 +81,20 @@ describe("tablas contables · schema.ts", () => {
       expect(READ_ONLY_FIELDS.has(id)).toBe(true);
       expect(referencias.has(id)).toBe((bloquean as string[]).includes(id));
     }
+  });
+
+  it("CC-F6-04a: los 2 links contables de Ventas (a Plan de cuentas) son contables y escribibles (no de solo lectura ni referencias); sin campo «Asiento» nuevo", () => {
+    expect(CONTABLE_LINK_FIELDS).toEqual([TABLES.ventas.fields.categoriaCuenta, TABLES.ventas.fields.cuentaOtrosTributos]);
+    const referencias = new Set<string>(Object.values(REFERENCE_FIELDS).flat());
+    for (const id of CONTABLE_LINK_FIELDS) {
+      expect(FIELD_TABLE.get(id)).toBe(TABLES.ventas.id);
+      expect(READ_ONLY_FIELDS.has(id)).toBe(false);
+      expect(referencias.has(id)).toBe(false);
+      expect(CONTABLE_INVERSE_FIELDS).not.toContain(id);
+    }
+    expect(Object.keys(TABLES.ventas.fields)).not.toContain("asiento");
+    // Los inversos en Plan de cuentas no bloquean el borrado de una cuenta (lo hace bloqueoBorradoCuenta).
+    expect(REFERENCE_FIELDS.planDeCuentas).toEqual([]);
   });
 
   it("ningún campo calculado: el número de asiento no se guarda (ni campo createdTime ni autoNumber)", () => {
@@ -99,7 +114,7 @@ describe("tablas contables · acceso: solo Admin", () => {
   });
 
   it("readableFields y redactFields los sacan para Empleado y Cliente", () => {
-    const ventas = [TABLES.ventas.fields.claveArca, TABLES.ventas.fields.asientos, TABLES.ventas.fields.aplicaciones];
+    const ventas = [TABLES.ventas.fields.claveArca, TABLES.ventas.fields.asientos, TABLES.ventas.fields.aplicaciones, TABLES.ventas.fields.categoriaCuenta, TABLES.ventas.fields.cuentaOtrosTributos];
     expect(readableFields(ventas, "Admin")).toEqual(ventas);
     for (const role of ["Empleado", "Cliente"] as Role[]) {
       expect(readableFields(ventas, role)).toEqual([TABLES.ventas.fields.claveArca]);
@@ -113,7 +128,7 @@ describe("tablas contables · acceso: solo Admin", () => {
     for (const id of CONTABLE_INVERSE_FIELDS) expect(READ_ONLY_FIELDS.has(id)).toBe(true);
     const files = [...sourceFiles("app/api/me"), ...sourceFiles("app/api/cliente"), ...sourceFiles("lib/cliente"), ...sourceFiles("app/(empleado)"), ...sourceFiles("app/(cliente)")];
     expect(files.length).toBeGreaterThan(0);
-    for (const file of files) expect(stripComments(read(file))).not.toMatch(/contabilidad|planDeCuentas|asientos|lineasAsiento|aplicaciones|cierresMensuales/);
+    for (const file of files) expect(stripComments(read(file))).not.toMatch(/contabilidad|planDeCuentas|asientos|lineasAsiento|aplicaciones|cierresMensuales|categoriaCuenta|cuentaOtrosTributos/);
   });
 });
 
@@ -121,7 +136,7 @@ describe("tablas contables · los inversos no se exponen", () => {
   it("ningún Maestro los lee, los muestra ni los acepta en un body", () => {
     for (const slug of MAESTRO_SLUGS) {
       const ids = Object.values(MAESTRO_CONFIGS[slug].fieldIds) as string[];
-      for (const id of CONTABLE_INVERSE_FIELDS) expect(ids).not.toContain(id);
+      for (const id of [...CONTABLE_INVERSE_FIELDS, ...CONTABLE_LINK_FIELDS]) expect(ids).not.toContain(id);
       for (const keys of Object.values(INVERSOS_EN_EXISTENTES)) for (const key of keys) {
         if (MAESTRO_CONFIGS[slug].table !== "planDeCuentas" && !Object.keys(INVERSOS_EN_EXISTENTES).includes(MAESTRO_CONFIGS[slug].table)) continue;
         expect(maestroInputKeys(slug)).not.toContain(key);
@@ -132,10 +147,10 @@ describe("tablas contables · los inversos no se exponen", () => {
   it("ningún archivo de la app los nombra ni lee todos los campos de una tabla que los tiene (salvo schema.ts y lib/contabilidad)", () => {
     const permitido = (f: string) => f === "lib/airtable/schema.ts" || f.startsWith("lib/contabilidad/") || /\.test\.tsx?$/.test(f);
     const files = [...sourceFiles("lib"), ...sourceFiles("app"), ...sourceFiles("components")].filter((f) => !permitido(f));
-    const inversos = /\.(lineasDeAsiento|aplicaciones|asientos)\b|fields\.(lineas|cierresMensuales)\b/;
+    const inversos = /\.(lineasDeAsiento|aplicaciones|asientos|ventasCategoria|ventasOtrosTributos|categoriaCuenta|cuentaOtrosTributos)\b|fields\.(lineas|cierresMensuales)\b/;
     const tablas = /TABLES\.(asientos|lineasAsiento|aplicaciones|cierresMensuales)\b|TABLES\[["'](asientos|lineasAsiento|aplicaciones|cierresMensuales)["']\]/;
     const todos = /Object\.(values|entries|keys)\(\s*(TABLES|T)\.(ventas|compras|tesoreria|planDeCuentas|unidadesNegocio|proyectos|clientes|proveedores)\.fields\s*\)/;
-    const ids = new RegExp(CONTABLE_INVERSE_FIELDS.join("|"));
+    const ids = new RegExp([...CONTABLE_INVERSE_FIELDS, ...CONTABLE_LINK_FIELDS].join("|"));
     const hits = files.filter((f) => {
       const code = stripComments(read(f));
       return inversos.test(code) || tablas.test(code) || todos.test(code) || ids.test(code);

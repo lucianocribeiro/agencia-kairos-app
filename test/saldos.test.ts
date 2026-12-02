@@ -91,6 +91,8 @@ interface LineaSeed {
   proyecto?: string;
   cliente?: string;
   proveedor?: string;
+  /** Sin «Importe en moneda original» (solo editando Airtable a mano: validarAsiento no lo deja grabar). */
+  sinOriginal?: boolean;
 }
 
 let ids: Record<string, string>;
@@ -114,7 +116,7 @@ function asiento(fecha: string, lineas: LineaSeed[], extra: { clase?: string; es
       [L.fields.debe]: l.debe ?? 0,
       [L.fields.haber]: l.haber ?? 0,
       [L.fields.monedaOriginal]: l.moneda ?? "ARS",
-      [L.fields.importeMonedaOriginal]: l.original ?? (l.debe || l.haber || 0),
+      ...(l.sinOriginal ? {} : { [L.fields.importeMonedaOriginal]: l.original ?? (l.debe || l.haber || 0) }),
       [L.fields.tc]: l.tc ?? 1,
       ...(l.un ? { [L.fields.unidadNegocio]: [l.un] } : {}),
       ...(l.proyecto ? { [L.fields.proyecto]: [l.proyecto] } : {}),
@@ -571,6 +573,9 @@ async function call(file: string, path: string) {
 const comoExcel = (cols: readonly { tipo: string }[], filas: readonly Fila[]) =>
   filas.map((f) => f.celdas.map((v, i) => (v === null || v === "" ? null : typeof v === "number" && cols[i].tipo === "money" ? v / 100 : i === 0 && typeof v === "string" && f.profundidad > 0 ? `${"  ".repeat(f.profundidad)}${v}` : v)));
 const cuerpoExcel = async (res: Response, ncols: number, desde: number) => readFirstSheet(new Uint8Array(await res.arrayBuffer())).slice(desde).map((r) => Array.from({ length: ncols }, (_, i) => r[i] ?? null));
+/** El pie del Excel como filas (columna A): una fila vacía, el título del bloque y sus líneas. */
+const pieComoExcel = (ncols: number, bloques: readonly { titulo: string; lineas: readonly string[] }[]) =>
+  bloques.flatMap((b) => [[], [b.titulo], ...b.lineas.map((l) => [l])]).map((r) => Array.from({ length: ncols }, (_, i) => r[i] ?? null));
 
 describe("Excel = pantalla", () => {
   it.each([
@@ -595,10 +600,13 @@ describe("Excel = pantalla", () => {
     const res = await call(R("mayores/excel"), `/api/admin/contabilidad/mayores/excel?${params}`);
     expect(res.status).toBe(200);
     expect(res.headers.get("content-disposition")).toMatch(/^attachment; filename="Mayor_[\d.]+_\d{8}_\d{8}\.xlsx"$/);
-    const encabezado = 4 + (movimientos.length === 0 ? 1 : 0);
-    const rows = await cuerpoExcel(res, pagina1.columnas.length, encabezado);
+    const rows = await cuerpoExcel(res, pagina1.columnas.length, 4);
     expect(rows[0]).toEqual(pagina1.columnas.map((c: { label: string }) => c.label));
-    expect(rows.slice(1)).toEqual(comoExcel(pagina1.columnas, [pagina1.saldoAnterior, ...movimientos, pagina1.total]));
+    const cuerpo = comoExcel(pagina1.columnas, [pagina1.saldoAnterior, ...movimientos, pagina1.total]);
+    expect(rows.slice(1, 1 + cuerpo.length)).toEqual(cuerpo);
+    // Pie: los avisos de la pantalla (sin controles: el Mayor no tiene).
+    const avisos = [...(movimientos.length === 0 ? [mayores.MAYORES_MESSAGES.vacio] : []), ...pagina1.avisos];
+    expect(rows.slice(1 + cuerpo.length)).toEqual(pieComoExcel(pagina1.columnas.length, saldos.piePorBloques(avisos, [])));
     expect(writes()).toEqual([]);
   });
 
@@ -614,7 +622,11 @@ describe("Excel = pantalla", () => {
     expect(res.headers.get("content-disposition")).toContain(`filename="Balance_${saldos.VISTAS_BALANCE.find((v) => v.value === vista)!.archivo}_20260701_20260831.xlsx"`);
     const rows = await cuerpoExcel(res, tabla.columnas.length, 3);
     expect(rows[0]).toEqual(tabla.columnas.map((c) => c.label));
-    expect(rows.slice(1)).toEqual(comoExcel(tabla.columnas, tabla.filas));
+    const cuerpo = comoExcel(tabla.columnas, tabla.filas);
+    expect(rows.slice(1, 1 + cuerpo.length)).toEqual(cuerpo);
+    // Pie: avisos y TODOS los controles (los que cierran también), después de la tabla.
+    expect(rows.slice(1 + cuerpo.length)).toEqual(pieComoExcel(tabla.columnas.length, saldos.piePorBloques(json.avisos, json.controles)));
+    expect(rows.slice(1 + cuerpo.length).flat()).toContain(`✓ Libros formales · ${saldos.LABEL_CONTROL.debeHaber} · cierra`);
     expect(writes()).toEqual([]);
   });
 });
@@ -652,5 +664,208 @@ describe("Mayores y Balance · solo Admin", () => {
     const b = await BalancePage({ searchParams: Promise.resolve({ desde: "2026-07-01", hasta: "2026-08-31" }) });
     expect(b.props.initial.controles.every((c: { ok: boolean }) => c.ok)).toBe(true);
     expect(writes()).toEqual([]);
+  });
+});
+
+// ── CC-F6-03b-FIX ───────────────────────────────────────────────────────────
+
+const seedCuenta = (codigo: string, nombre: string, o: { imputable?: boolean; moneda?: string } = {}) =>
+  fake.seed(P.id, { [P.fields.codigo]: codigo, [P.fields.nombre]: nombre, [P.fields.imputable]: o.imputable ?? true, [P.fields.estado]: "Activa", [P.fields.moneda]: o.moneda ?? "ARS", [P.fields.regularizadora]: false });
+const filasExcel = async (res: Response) => readFirstSheet(new Uint8Array(await res.arrayBuffer())).map((r) => r[0] ?? null);
+
+describe("FIX · títulos mixtos en Mayores (regla de los datos)", () => {
+  const cta = (id: string, codigo: string, imputable = true) => ({ id, codigo, nombre: codigo, imputable, moneda: "ARS", regularizadora: false, rubroEr: null });
+
+  it("el título 6 no se ofrece y se rechaza con 400 (servicio y API), con sus subgrupos en el mensaje", async () => {
+    base();
+    seedCuenta("6.2", "Pasivos ND", { imputable: false });
+    seedCuenta("6.3", "Ingresos ND", { imputable: false });
+    const sin = await mayor("", {});
+    expect(sin.opciones.cuentas.map((o) => o.value)).not.toContain(ids.t6);
+    expect(sin.opciones.cuentas.map((o) => o.value)).toEqual(expect.arrayContaining([ids.t61, ids.t64, ids.t1, ids.cajaB]));
+    const res = await cargarMayor(mayores.queryMayor((k) => ({ cuenta: ids.t6, desde: "2026-07-01", hasta: "2026-08-31", clase: "todas" })[k as "cuenta"] ?? null), "pagina", NOW);
+    expect(res).toEqual({ ok: false, status: 400, error: "El título 6 mezcla subgrupos con distinta naturaleza. Elegí 6.1, 6.2, 6.3, 6.4 o una cuenta." });
+    await loginAs(ids.admin);
+    for (const r of ["mayores", "mayores/excel"]) {
+      const api = await call(R(r), `/api/admin/contabilidad/${r}?cuenta=${ids.t6}&desde=2026-07-01&hasta=2026-07-31&clase=todas`);
+      expect(api.status).toBe(400);
+      expect((await api.json()).error).toContain("El título 6 mezcla subgrupos");
+    }
+    expect(writes()).toEqual([]);
+  });
+
+  it("el título 6.1 sigue funcionando (una sola naturaleza)", async () => {
+    base();
+    const d = await mayor(ids.t61, { clase: "todas" });
+    expect(d.cuenta).toMatchObject({ codigo: "6.1", titulo: true, naturaleza: "deudora" });
+    const i = col(d.columnas, "saldo");
+    expect(d.total!.celdas[i]).toBe(C(-80));
+  });
+
+  it("regla de los datos, no del código «6»: mezcla de naturaleza o de acumulación → mixto; una sola → no", () => {
+    const t6 = cta("t", "6", false);
+    expect(saldos.esTituloMixto(t6, [cta("a", "6.1.1.01"), cta("b", "6.2.1.01")])).toBe(true); // deudora vs acreedora
+    expect(saldos.esTituloMixto(t6, [cta("a", "6.1.1.01"), cta("b", "6.4.1.01")])).toBe(true); // patrimonial vs resultado
+    expect(saldos.esTituloMixto(t6, [cta("a", "6.3.1.01"), cta("b", "6.4.1.01")])).toBe(true);
+    expect(saldos.esTituloMixto(t6, [cta("a", "6.1.1.01"), cta("b", "6.1.2.01")])).toBe(false); // un 6 con solo 6.1 sí tiene Mayor
+    expect(saldos.esTituloMixto(cta("t", "1", false), [cta("a", "1.1.1.01"), cta("b", "1.1.2.02")])).toBe(false);
+    const cuentas = [t6, cta("t1", "6.1", false), cta("t2", "6.2", false), cta("a", "6.1.1.01"), cta("b", "6.2.1.01")];
+    expect(mayores.validarCuentaMayor("t", cuentas)).toEqual({ ok: false, error: "El título 6 mezcla subgrupos con distinta naturaleza. Elegí 6.1, 6.2 o una cuenta." });
+    expect(mayores.validarCuentaMayor("t", [t6, cta("t1", "6.1", false), cta("a", "6.1.1.01")])).toMatchObject({ ok: true });
+  });
+
+  it("Balance: el título 6 no aplica una naturaleza (Sumas y saldos = Debe, Haber y Debe − Haber; no está en Situación patrimonial)", async () => {
+    base();
+    const d = await balance({ clase: "no-documentado" });
+    const t = d.sumasYSaldos;
+    expect(["saldoAnterior", "debe", "haber", "saldoDeudor", "saldoAcreedor", "saldoUsd"].map((k) => celda(t, "6", k))).toEqual([0, C(80), C(80), null, null, null]);
+    expect(["debe", "haber", "saldoAcreedor"].map((k) => celda(t, "6.1", k))).toEqual([0, C(80), C(80)]);
+    expect(["debe", "haber", "saldoDeudor"].map((k) => celda(t, "6.4", k))).toEqual([C(80), 0, C(80)]);
+    expect(d.situacion.filas.some((f) => f.codigo === "6")).toBe(false);
+  });
+});
+
+describe("FIX · signo USD con la naturaleza de la cuenta (un solo helper)", () => {
+  it("Pasivo USD con Haber $ 100 (USD 1): +1 USD en Sumas y saldos, Situación patrimonial y Mayor; el Activo USD sigue +", async () => {
+    base();
+    const deuda = seedCuenta("2.1.1.02", "QA Deuda USD", { moneda: "USD" });
+    asiento("2026-07-20", [{ cuenta: ids.caja, debe: 100 }, { cuenta: deuda, haber: 100, moneda: "USD", original: 1, tc: 100 }]);
+    const d = await balance();
+    expect(celda(d.sumasYSaldos, "2.1.1.02", "saldoUsd")).toBe(C(1));
+    expect(celda(d.sumasYSaldos, "2.1.1.02", "saldoAcreedor")).toBe(C(100));
+    expect(celda(d.situacion, "2.1.1.02", "saldoUsd")).toBe(C(1));
+    expect(celda(d.sumasYSaldos, "1.1.1.02", "saldoUsd")).toBe(C(1));
+    expect(celda(d.situacion, "1.1.1.02", "saldoUsd")).toBe(C(1));
+    const m = await mayor(deuda);
+    const i = col(m.columnas, "saldoUsd");
+    expect([m.movimientos[0].celdas[i], m.total!.celdas[i]]).toEqual([C(1), C(1)]);
+    expect(saldos.usdConNaturaleza(C(-1), "2.1.1.02")).toBe(C(1));
+    expect(saldos.usdConNaturaleza(C(1), "1.1.1.02")).toBe(C(1));
+    expect(Object.is(saldos.usdConNaturaleza(0, "2.1.1.02"), 0)).toBe(true);
+  });
+});
+
+describe("FIX · línea USD sin importe original", () => {
+  const aviso = () => saldos.BALANCE_MESSAGES.usdSinOriginal([{ etiqueta: "1.1.1.02 QA Banco USD", lineas: 1 }]);
+  const conLinea = () => {
+    base();
+    asiento("2026-08-15", [{ cuenta: ids.bancoUsd, debe: 500, moneda: "USD", tc: 1050, sinOriginal: true }, { cuenta: ids.caja, haber: 500 }]);
+  };
+
+  it("Balance: ARS la suma, USD la excluye, aviso con cuenta y cantidad, controles sobre ARS", async () => {
+    conLinea();
+    const d = await balance();
+    expect(celda(d.sumasYSaldos, "1.1.1.02", "debe")).toBe(C(1550));
+    expect(celda(d.sumasYSaldos, "1.1.1.02", "saldoUsd")).toBe(C(1));
+    expect(celda(d.situacion, "1.1.1.02", "importe")).toBe(C(1550));
+    expect(celda(d.situacion, "1.1.1.02", "saldoUsd")).toBe(C(1));
+    expect(d.avisos).toContain(aviso());
+    expect(d.controles.every((c) => c.ok)).toBe(true);
+  });
+
+  it("Mayor: ARS la suma, USD la excluye, aviso en pantalla y en el pie del Excel", async () => {
+    conLinea();
+    const m = await mayor(ids.bancoUsd);
+    expect(m.total!.celdas[col(m.columnas, "debe")]).toBe(C(1550));
+    expect(m.total!.celdas[col(m.columnas, "saldoUsd")]).toBe(C(1));
+    expect(m.avisos).toEqual([aviso()]);
+    await loginAs(ids.admin);
+    const res = await call(R("mayores/excel"), `/api/admin/contabilidad/mayores/excel?cuenta=${ids.bancoUsd}&desde=2026-07-01&hasta=2026-08-31`);
+    expect((await filasExcel(res)).slice(-2)).toEqual([saldos.PIE_MESSAGES.avisos, aviso()]);
+  });
+
+  it("Balance Excel: el aviso va en el pie, después de la tabla", async () => {
+    conLinea();
+    await loginAs(ids.admin);
+    const filas = await filasExcel(await call(R("balance/excel"), "/api/admin/contabilidad/balance/excel?desde=2026-07-01&hasta=2026-08-31"));
+    const iTotal = filas.lastIndexOf("Total");
+    expect(filas.indexOf(aviso())).toBeGreaterThan(iTotal);
+    expect(filas.indexOf(saldos.PIE_MESSAGES.avisos)).toBeGreaterThan(iTotal);
+  });
+
+  it("con Clase Normal, una línea así del rubro 6 no se avisa (no se muestra esa sección)", () => {
+    const cuentas = [{ id: "nd", codigo: "6.1.1.02", nombre: "Caja B USD", imputable: true, moneda: "USD", regularizadora: false, rubroEr: null }];
+    const ac = saldos.acumularSaldos(cuentas, [{ cuenta: "nd", fecha: "2026-07-02", debe: C(10), haber: 0, moneda: "USD", original: null }], { desde: "2026-07-01", hasta: "2026-07-31" }, { mes: 6, dia: 30 });
+    expect(ac.usdSinOriginal.get("nd")).toBe(1);
+    expect(ac.porCuenta.get("nd")).toMatchObject({ debe: C(10), usdPeriodo: 0 });
+  });
+});
+
+describe("FIX · Excel: avisos y controles en el pie", () => {
+  it("con una línea inválida: el aviso y los tres controles (que cierran) después de la tabla", async () => {
+    base();
+    asiento("2026-08-20", [{ cuenta: ids.caja, debe: 10 }, { cuenta: ids.capital, haber: 10 }, { cuenta: ids.ingresos, debe: 5, haber: 5 }]);
+    await loginAs(ids.admin);
+    const json = await (await call(R("balance"), "/api/admin/contabilidad/balance?desde=2026-07-01&hasta=2026-08-31")).json();
+    expect(json.avisos).toContain(saldos.BALANCE_MESSAGES.lineasInvalidas(1));
+    const filas = await filasExcel(await call(R("balance/excel"), "/api/admin/contabilidad/balance/excel?desde=2026-07-01&hasta=2026-08-31"));
+    const iPie = filas.indexOf(saldos.PIE_MESSAGES.avisos);
+    expect(iPie).toBeGreaterThan(filas.lastIndexOf("Total"));
+    expect(filas.slice(iPie)).toEqual([
+      saldos.PIE_MESSAGES.avisos,
+      saldos.BALANCE_MESSAGES.lineasInvalidas(1),
+      null,
+      saldos.PIE_MESSAGES.controles,
+      `✓ ${saldos.LABEL_CONTROL.debeHaber} · cierra`,
+      `✓ ${saldos.LABEL_CONTROL.saldos} · cierra`,
+      `✓ ${saldos.LABEL_CONTROL.patrimonio} · cierra`,
+    ]);
+    // Arriba del encabezado quedan solo el título y el período.
+    expect(filas.slice(0, 3)).toEqual(["Balance de sumas y saldos", "Del 01/07/2026 al 31/08/2026", null]);
+    const mayorFilas = await filasExcel(await call(R("mayores/excel"), `/api/admin/contabilidad/mayores/excel?cuenta=${ids.ingresos}&desde=2026-07-01&hasta=2026-08-31`));
+    expect(mayorFilas.slice(-2)).toEqual([saldos.PIE_MESSAGES.avisos, saldos.BALANCE_MESSAGES.lineasInvalidas(1)]);
+  });
+
+  it("con un control que falla: la diferencia en $, y los que cierran también, por sección", async () => {
+    base();
+    asiento("2026-08-20", [{ cuenta: ids.caja, debe: 10 }, { cuenta: ids.capital, haber: 7 }]);
+    await loginAs(ids.admin);
+    for (const vista of ["sumas-y-saldos", "situacion", "resultados"]) {
+      const filas = await filasExcel(await call(R("balance/excel"), `/api/admin/contabilidad/balance/excel?desde=2026-07-01&hasta=2026-08-31&clase=todas&vista=${vista}`));
+      const pie = filas.slice(filas.indexOf(saldos.PIE_MESSAGES.controles));
+      expect(pie).toContain(`⚠ Libros formales · ${saldos.LABEL_CONTROL.debeHaber}: no cierra. Diferencia $ 3,00.`);
+      expect(pie).toContain(`⚠ Libros formales · ${saldos.LABEL_CONTROL.patrimonio}: no cierra. Diferencia $ 3,00.`);
+      expect(pie).toContain(`✓ No documentado (rubro 6) · ${saldos.LABEL_CONTROL.debeHaber} · cierra`);
+      expect(pie.filter((x) => typeof x === "string" && /^[✓⚠] /.test(x))).toHaveLength(6);
+    }
+  });
+});
+
+describe("FIX · códigos repetidos en el Plan de cuentas (falla cerrado)", () => {
+  it("Balance y Mayores responden 409 con los códigos; la página muestra el error y ningún importe", async () => {
+    base();
+    seedCuenta("1.1.1.01", "QA Caja repetida");
+    const msg = saldos.BALANCE_MESSAGES.codigosDuplicados(["1.1.1.01"]);
+    expect(msg).toContain("1.1.1.01");
+    const b = await cargarBalance(saldos.queryBalance(() => null), NOW);
+    expect(b).toEqual({ ok: false, status: 409, error: msg });
+    const m = await cargarMayor(mayores.queryMayor(() => null), "pagina", NOW);
+    expect(m).toEqual({ ok: false, status: 409, error: msg });
+    await loginAs(ids.admin);
+    for (const r of ["balance", "balance/excel", "mayores"]) {
+      const res = await call(R(r), `/api/admin/contabilidad/${r}`);
+      expect(res.status).toBe(409);
+      expect((await res.json()).error).toBe(msg);
+    }
+    // El texto del árbol que devuelve la página (sin renderizar): el error y ningún manager con importes.
+    const textos = (n: unknown): string[] => {
+      if (typeof n === "string") return [n];
+      if (Array.isArray(n)) return n.flatMap(textos);
+      if (n && typeof n === "object" && "props" in n) return textos((n as { props: { children?: unknown } }).props.children);
+      return [];
+    };
+    const balancePage = await BalancePage({ searchParams: Promise.resolve({}) });
+    expect(textos(balancePage)).toContain(msg);
+    expect(JSON.stringify(Object.keys((balancePage as { props: object }).props))).not.toContain("initial");
+    expect(textos(await MayoresPage({ searchParams: Promise.resolve({}) }))).toContain(msg);
+  });
+
+  it("se comparan como texto: 1.1.1.01 y 1.1.1.010 no se juntan", async () => {
+    expect(saldos.codigosDuplicados([{ codigo: "1.1.1.01" }, { codigo: "1.1.1.010" }, { codigo: "1.1.1.1" }])).toEqual([]);
+    expect(saldos.codigosDuplicados([{ codigo: "2.1" }, { codigo: "1.1.1.01" }, { codigo: "2.1" }, { codigo: "1.1.1.01" }])).toEqual(["1.1.1.01", "2.1"]);
+    base();
+    seedCuenta("1.1.1.010", "QA Caja otra");
+    const res = await cargarBalance(saldos.queryBalance(() => null), NOW);
+    expect(res.ok).toBe(true);
   });
 });

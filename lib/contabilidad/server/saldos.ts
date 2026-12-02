@@ -3,7 +3,7 @@ import "server-only";
 import type { ServiceResult } from "@/lib/abm/types";
 import { getAirtableClient, type AirtableRecord } from "@/lib/airtable/client";
 import { TABLES } from "@/lib/airtable/schema";
-import { formatNumber, isoToDisplayDate } from "@/lib/format";
+import { isoToDisplayDate } from "@/lib/format";
 import { todayInBuenosAires, type DateRange } from "@/lib/horas/dates";
 import { resolveRange } from "@/lib/horas/server/write";
 import { toCents } from "@/lib/ventas-compras/money";
@@ -21,6 +21,7 @@ import {
   nombreArchivoMayor,
   paginarMayor,
   parseFiltrosMayor,
+  tieneMayor,
   validarCuentaMayor,
   type FiltrosMayor,
   type LineaMayor,
@@ -30,12 +31,15 @@ import { inicioEjercicio } from "../numeracion";
 import { compararCodigos, esCodigoValido, etiquetaCuenta } from "../plan-de-cuentas";
 import {
   acumularSaldos,
+  avisoUsdSinOriginal,
   BALANCE_MESSAGES,
+  codigosDuplicados,
   cuentasSinMadre,
   estadoResultados,
   naturalezaDe,
   nombreArchivoBalance,
   parseFiltrosBalance,
+  piePorBloques,
   seccionDe,
   seccionesDeClase,
   situacionPatrimonial,
@@ -84,8 +88,14 @@ const cents = (v: unknown) => {
 
 const CAMPOS_PLAN = [P.fields.codigo, P.fields.nombre, P.fields.imputable, P.fields.moneda, P.fields.regularizadora, P.fields.rubroEr];
 
-/** El Plan de cuentas (solo códigos válidos). Con `conLineas`, también el link inverso «Líneas de asiento» de cada cuenta. */
-async function leerPlanSaldos(conLineas: boolean): Promise<{ cuentas: CuentaSaldos[]; lineasPorCuenta: Map<string, string[]> }> {
+type PlanSaldos = { ok: true; cuentas: CuentaSaldos[]; lineasPorCuenta: Map<string, string[]> } | { ok: false; status: 409; error: string };
+
+/**
+ * El Plan de cuentas (solo códigos válidos). Con `conLineas`, también el link inverso «Líneas de asiento»
+ * de cada cuenta. Falla cerrado: con un código repetido (comparado como texto) no devuelve cuentas,
+ * así Mayores y Balance nunca muestran números armados con un plan ambiguo.
+ */
+async function leerPlanSaldos(conLineas: boolean): Promise<PlanSaldos> {
   const records = await getAirtableClient().list(P.id, { fields: conLineas ? [...CAMPOS_PLAN, P.fields.lineasDeAsiento] : CAMPOS_PLAN });
   const cuentas: CuentaSaldos[] = [];
   const lineasPorCuenta = new Map<string, string[]>();
@@ -103,8 +113,10 @@ async function leerPlanSaldos(conLineas: boolean): Promise<{ cuentas: CuentaSald
     });
     if (conLineas) lineasPorCuenta.set(r.id, ids(r.fields[P.fields.lineasDeAsiento]));
   }
+  const repetidos = codigosDuplicados(cuentas);
+  if (repetidos.length > 0) return { ok: false, status: 409, error: BALANCE_MESSAGES.codigosDuplicados(repetidos) };
   cuentas.sort((a, b) => compararCodigos(a.codigo, b.codigo));
-  return { cuentas, lineasPorCuenta };
+  return { ok: true, cuentas, lineasPorCuenta };
 }
 
 /** Vigentes con Fecha, por ID. */
@@ -149,6 +161,7 @@ export async function cargarBalance(q: QueryBalance, now = new Date()): Promise<
 
   const [numerados, plan, lineas] = await Promise.all([leerAsientosNumerados(), leerPlanSaldos(false), getAirtableClient().list(L.id, { fields: CAMPOS_LINEA_BALANCE })]);
   if (!numerados.ok) return { ok: false, status: 500, error: numerados.error };
+  if (!plan.ok) return plan;
   const { cierre } = numerados;
   const ejercicioActual: DateRange = { desde: inicioEjercicio(today, cierre), hasta: today };
   const range: DateRange = pedido ?? ejercicioActual;
@@ -169,6 +182,11 @@ export async function cargarBalance(q: QueryBalance, now = new Date()): Promise<
   if (acumulado.desconocidas.size > 0) avisos.push(BALANCE_MESSAGES.desconocidas(acumulado.desconocidas.size));
   if (invalidas > 0) avisos.push(BALANCE_MESSAGES.lineasInvalidas(invalidas));
   if (er.sinRubro.length > 0) avisos.push(BALANCE_MESSAGES.sinRubroEr(er.sinRubro));
+  const usd = avisoUsdSinOriginal(
+    cuentas.filter((c) => secciones.includes(seccionDe(c.codigo))),
+    acumulado.usdSinOriginal,
+  );
+  if (usd) avisos.push(usd);
 
   return {
     ok: true,
@@ -226,10 +244,18 @@ const ANCHO: Record<string, number> = { cuenta: 48, concepto: 40, fecha: 12, num
 const FILAS_NEGRITA = new Set<FilaReporte["tipo"]>(["seccion", "titulo", "subtotal", "total"]);
 
 /**
- * Una tabla (el mismo modelo que la pantalla) → hoja de Excel: título, período, encabezado y las filas.
- * La primera columna de texto lleva la sangría de la jerarquía (dos espacios por nivel).
+ * Una tabla (el mismo modelo que la pantalla) → hoja de Excel: título, subtítulos (cuenta y período),
+ * encabezado, las filas y, DESPUÉS de las filas, el pie: todos los avisos y todos los controles
+ * (`piePorBloques`). La primera columna de texto lleva la sangría de la jerarquía (dos espacios por nivel).
  */
-export function tablaToSheet(titulo: string, subtitulos: readonly string[], columnas: readonly ColumnaReporte[], filas: readonly FilaReporte[], nombre: string): XlsxSheet {
+export function tablaToSheet(
+  titulo: string,
+  subtitulos: readonly string[],
+  columnas: readonly ColumnaReporte[],
+  filas: readonly FilaReporte[],
+  nombre: string,
+  pie: readonly { titulo: string; lineas: readonly string[] }[] = [],
+): XlsxSheet {
   const encabezado: XlsxWriteCell[] = columnas.map((c) => ({ v: c.label, s: "bold" as const }));
   const rows = filas.map((f): XlsxWriteCell[] =>
     f.celdas.map((v, i) => {
@@ -244,7 +270,14 @@ export function tablaToSheet(titulo: string, subtitulos: readonly string[], colu
   return {
     name: nombre,
     widths: columnas.map((c) => ANCHO[c.key] ?? 16),
-    rows: [[{ v: titulo, s: "title" }], ...subtitulos.map((s) => [s]), [], encabezado, ...rows],
+    rows: [
+      [{ v: titulo, s: "title" }],
+      ...subtitulos.map((s) => [s]),
+      [],
+      encabezado,
+      ...rows,
+      ...pie.flatMap((b): XlsxWriteCell[][] => [[], [{ v: b.titulo, s: "bold" }], ...b.lineas.map((l) => [l])]),
+    ],
   };
 }
 
@@ -252,8 +285,7 @@ export function balanceXlsx(d: BalanceData, vista: VistaBalance): { bytes: Buffe
   const v = VISTAS_BALANCE.find((x) => x.value === vista)!;
   const tabla = tablaDeBalance(d, vista);
   const periodo = vista === "situacion" ? `Al ${isoToDisplayDate(d.range.hasta)}` : textoPeriodo(d.range);
-  const controles = d.controles.filter((c) => !c.ok).map((c) => `⚠ ${c.label}: no cierra (diferencia $ ${formatNumber(c.diferencia / 100, { decimals: 2 })})`);
-  const sheet = tablaToSheet(v.titulo, [periodo, ...controles], tabla.columnas, tabla.filas, tabla.nombre);
+  const sheet = tablaToSheet(v.titulo, [periodo], tabla.columnas, tabla.filas, tabla.nombre, piePorBloques(d.avisos, d.controles));
   return { bytes: writeXlsx(sheet), filename: nombreArchivoBalance(v.archivo, d.range) };
 }
 
@@ -326,6 +358,7 @@ export async function cargarMayor(q: QueryMayor, alcance: "pagina" | "todo" = "p
     lineasDeMaestro(T.clientes.id, T.clientes.fields.lineasDeAsiento, filtros.cliente),
     lineasDeMaestro(T.proveedores.id, T.proveedores.fields.lineasDeAsiento, filtros.proveedor),
   ]);
+  if (!plan.ok) return plan;
   const opciones = opcionesMayor(plan.cuentas, maestros.opciones, maestros.refs);
   const vacio: MayorData = { range, filtros, cuenta: null, columnas: [], primera: null, movimientos: [], total: null, saldoAnterior: null, pagina: 1, paginas: 1, cantidad: 0, avisos: [], opciones };
   if (!filtros.cuenta || !numerados) return { ok: true, data: vacio };
@@ -403,6 +436,8 @@ export async function cargarMayor(q: QueryMayor, alcance: "pagina" | "todo" = "p
   const avisos: string[] = [];
   if (invalidas > 0) avisos.push(BALANCE_MESSAGES.lineasInvalidas(invalidas));
   if (seccionDe(raiz.codigo) === "noDocumentado" && filtros.clase === "normal") avisos.push(MAYORES_MESSAGES.rubro6Normal);
+  const usd = avisoUsdSinOriginal(subarbol, mayor.usdSinOriginal);
+  if (usd) avisos.push(usd);
   return {
     ok: true,
     data: {
@@ -421,12 +456,12 @@ export async function cargarMayor(q: QueryMayor, alcance: "pagina" | "todo" = "p
   };
 }
 
-/** Cuentas para elegir: imputables y títulos con alguna imputable debajo, en orden de código. */
+/** Cuentas para elegir: imputables y títulos con alguna imputable debajo que no sean mixtos (`tieneMayor`), en orden de código. */
 function opcionesMayor(cuentas: readonly CuentaSaldos[], base: { unidades: Opcion[]; proyectos: Opcion[] }, refs: { clientes: ReadonlyMap<string, string>; proveedores: ReadonlyMap<string, string> }): OpcionesMayor {
   const porLabel = (a: Opcion, b: Opcion) => a.label.localeCompare(b.label, "es");
   return {
     cuentas: cuentas
-      .filter((c) => c.imputable || cuentas.some((h) => h.imputable && h.codigo.startsWith(`${c.codigo}.`)))
+      .filter((c) => tieneMayor(c, cuentas))
       .map((c) => ({ value: c.id, label: `${etiquetaCuenta(c.codigo, c.nombre)}${c.imputable ? "" : " (título)"}` })),
     unidades: base.unidades,
     proyectos: base.proyectos,
@@ -437,6 +472,7 @@ function opcionesMayor(cuentas: readonly CuentaSaldos[], base: { unidades: Opcio
 
 export function mayorXlsx(d: MayorData): { bytes: Buffer; filename: string } {
   const filas = [d.saldoAnterior!, ...d.movimientos, d.total!];
-  const subtitulos = [d.cuenta!.label, textoPeriodo(d.range), ...(d.movimientos.length === 0 ? [MAYORES_MESSAGES.vacio] : [])];
-  return { bytes: writeXlsx(tablaToSheet("Mayor", subtitulos, d.columnas, filas, "Mayor")), filename: nombreArchivoMayor(d.cuenta!.codigo, d.range) };
+  const avisos = [...(d.movimientos.length === 0 ? [MAYORES_MESSAGES.vacio] : []), ...d.avisos];
+  const sheet = tablaToSheet("Mayor", [d.cuenta!.label, textoPeriodo(d.range)], d.columnas, filas, "Mayor", piePorBloques(avisos, []));
+  return { bytes: writeXlsx(sheet), filename: nombreArchivoMayor(d.cuenta!.codigo, d.range) };
 }

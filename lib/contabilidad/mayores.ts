@@ -16,8 +16,22 @@ import { formatNumber } from "@/lib/format";
 
 import { CLASE_POR_DEFECTO, CLASES_FILTRO, type ClaseFiltro, type CeldaDiario } from "./diario";
 import { ejercicioDe, inicioEjercicio, type CierreEjercicio } from "./numeracion";
-import { etiquetaCuenta } from "./plan-de-cuentas";
-import { esCuentaUsd, esDeResultado, fila, naturalezaDe, saldoNatural, usdDeLinea, type ColumnaReporte, type CuentaSaldos, type FilaReporte, type Periodo } from "./saldos";
+import { compararCodigos, etiquetaCuenta, padreDe } from "./plan-de-cuentas";
+import {
+  esCuentaUsd,
+  esDeResultado,
+  esTituloMixto,
+  esUsdSinOriginal,
+  fila,
+  naturalezaDe,
+  saldoNatural,
+  usdConNaturaleza,
+  usdDeLinea,
+  type ColumnaReporte,
+  type CuentaSaldos,
+  type FilaReporte,
+  type Periodo,
+} from "./saldos";
 
 /** Movimientos por página (como el Diario y las listas: 50). */
 export const MAYOR_POR_PAGINA = 50;
@@ -29,6 +43,8 @@ export const MAYORES_MESSAGES = {
   sinCuenta: "Elegí una cuenta para ver su Mayor.",
   cuentaNoExiste: "La cuenta elegida no existe en el Plan de cuentas.",
   noImputable: "La cuenta elegida no es imputable ni es un título con cuentas debajo: no tiene Mayor.",
+  tituloMixto: (codigo: string, hijos: readonly string[]) =>
+    `El título ${codigo} mezcla subgrupos con distinta naturaleza. Elegí ${hijos.length > 0 ? `${hijos.join(", ")} o una cuenta` : "una cuenta"}.`,
   unEjercicio: (desde: string, hasta: string) =>
     `Es una cuenta de resultado: su saldo vuelve a 0 en cada ejercicio. Elegí un período dentro de un mismo ejercicio (por ejemplo del ${desde} al ${hasta}).`,
   vacio: "No hay movimientos en el período para los filtros elegidos.",
@@ -112,14 +128,32 @@ export interface LineaMayor {
   haber: number;
 }
 
-/** Validación de la cuenta elegida: existe, es imputable o es un título con cuentas debajo. */
+/** Las cuentas imputables debajo de un título (por prefijo de código). */
+export const imputablesDe = (raiz: Pick<CuentaSaldos, "codigo">, cuentas: readonly CuentaSaldos[]) => cuentas.filter((c) => c.imputable && c.codigo.startsWith(`${raiz.codigo}.`));
+
+/** ¿Se puede pedir el Mayor de esta cuenta? Imputable, o título con imputables debajo que no sea mixto (`esTituloMixto`). */
+export const tieneMayor = (c: CuentaSaldos, cuentas: readonly CuentaSaldos[]) => {
+  if (c.imputable) return true;
+  const sub = imputablesDe(c, cuentas);
+  return sub.length > 0 && !esTituloMixto(c, sub);
+};
+
+/**
+ * Validación de la cuenta elegida: existe, es imputable o es un título con cuentas debajo. Un título
+ * mixto (hijas con distinta naturaleza o regla de acumulación, hoy el «6») no tiene Mayor: el mensaje
+ * nombra sus subgrupos directos.
+ */
 export function validarCuentaMayor(cuentaId: string, cuentas: readonly CuentaSaldos[]): { ok: true; raiz: CuentaSaldos; subarbol: CuentaSaldos[] } | { ok: false; error: string } {
   const raiz = cuentas.find((c) => c.id === cuentaId);
   if (!raiz) return { ok: false, error: MAYORES_MESSAGES.cuentaNoExiste };
   if (raiz.imputable) return { ok: true, raiz, subarbol: [raiz] };
-  const prefijo = `${raiz.codigo}.`;
-  const subarbol = cuentas.filter((c) => c.imputable && c.codigo.startsWith(prefijo));
+  const subarbol = imputablesDe(raiz, cuentas);
   if (subarbol.length === 0) return { ok: false, error: MAYORES_MESSAGES.noImputable };
+  if (esTituloMixto(raiz, subarbol)) {
+    const codigos = new Set(cuentas.map((c) => c.codigo));
+    const hijos = cuentas.filter((c) => padreDe(c.codigo, codigos) === raiz.codigo).map((c) => c.codigo).sort(compararCodigos);
+    return { ok: false, error: MAYORES_MESSAGES.tituloMixto(raiz.codigo, hijos) };
+  }
   return { ok: true, raiz, subarbol };
 }
 
@@ -164,6 +198,8 @@ export interface Mayor {
   movimientos: FilaReporte[];
   total: FilaReporte;
   resumen: { saldoAnterior: number; debe: number; haber: number; saldoFinal: number; usdAnterior: number | null; usdFinal: number | null };
+  /** Líneas en USD sin importe original que sumaron (por ID de cuenta): en ARS sí, en USD no. */
+  usdSinOriginal: Map<string, number>;
 }
 
 /**
@@ -180,14 +216,21 @@ export function armarMayor(raiz: CuentaSaldos, subarbol: readonly CuentaSaldos[]
 
   let anterior = 0;
   let usdAnterior = 0;
+  const usdSinOriginal = new Map<string, number>();
+  const contarUsd = (l: LineaMayor) => {
+    if (esUsdSinOriginal(l)) usdSinOriginal.set(l.cuentaId, (usdSinOriginal.get(l.cuentaId) ?? 0) + 1);
+  };
   const delPeriodo: LineaMayor[] = [];
   for (const l of lineas) {
     const cuenta = porId.get(l.cuentaId);
     if (!cuenta || l.fecha > periodo.hasta) continue;
-    if (l.fecha >= periodo.desde) delPeriodo.push(l);
-    else if (cuentaEnAnterior(cuenta.codigo, l.fecha, periodo, cierre)) {
+    if (l.fecha >= periodo.desde) {
+      delPeriodo.push(l);
+      contarUsd(l);
+    } else if (cuentaEnAnterior(cuenta.codigo, l.fecha, periodo, cierre)) {
       anterior += saldoNatural(l.debe, l.haber, naturaleza);
-      usdAnterior += naturaleza === "deudora" ? usdDeLinea(l) : -usdDeLinea(l);
+      usdAnterior += usdConNaturaleza(usdDeLinea(l), raiz.codigo);
+      contarUsd(l);
     }
   }
   delPeriodo.sort(
@@ -205,7 +248,7 @@ export function armarMayor(raiz: CuentaSaldos, subarbol: readonly CuentaSaldos[]
   let haber = 0;
   const movimientos = delPeriodo.map((l): FilaReporte => {
     saldo += saldoNatural(l.debe, l.haber, naturaleza);
-    saldoUsd += naturaleza === "deudora" ? usdDeLinea(l) : -usdDeLinea(l);
+    saldoUsd += usdConNaturaleza(usdDeLinea(l), raiz.codigo);
     debe += l.debe;
     haber += l.haber;
     const cuenta = porId.get(l.cuentaId)!;
@@ -237,6 +280,7 @@ export function armarMayor(raiz: CuentaSaldos, subarbol: readonly CuentaSaldos[]
     movimientos,
     total: fila("total", celdas({ concepto: MAYORES_MESSAGES.totales, debe, haber, saldo, saldoUsd: usd ? saldoUsd : null })),
     resumen: { saldoAnterior: anterior, debe, haber, saldoFinal: saldo, usdAnterior: usd ? usdAnterior : null, usdFinal: usd ? saldoUsd : null },
+    usdSinOriginal,
   };
 }
 

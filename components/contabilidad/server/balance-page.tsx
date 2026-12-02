@@ -23,7 +23,7 @@ export async function BalancePage({ searchParams }: { searchParams?: SearchParam
   const now = new Date();
   const res = await cargarBalance(queryBalance((k) => (typeof sp[k] === "string" ? (sp[k] as string) : null)), now);
   if (!res.ok) {
-    if (res.status !== 400 && res.status !== 500) throw new Error(res.error);
+    if (res.status !== 400 && res.status !== 409 && res.status !== 500) throw new Error(res.error);
     return (
       <div className="mx-auto flex w-full max-w-7xl flex-col gap-4">
         <h1 className="text-2xl font-semibold tracking-tight text-strong">Balance</h1>

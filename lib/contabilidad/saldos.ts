@@ -61,6 +61,26 @@ export const seccionDe = (codigo: string): Seccion => (rubroDe(codigo) === 6 ? "
 /** Saldo con la naturaleza de la cuenta: deudora Debe − Haber, acreedora Haber − Debe. */
 export const saldoNatural = (debe: number, haber: number, naturaleza: Naturaleza): number => (naturaleza === "deudora" ? debe - haber : haber - debe);
 
+/**
+ * Saldo USD de una cuenta con su naturaleza, a partir de su Debe − Haber en USD: deudora igual,
+ * acreedora invertido (un Pasivo con Haber USD 1 muestra +1). La ÚNICA regla de signo USD: la usan
+ * Sumas y saldos, Situación patrimonial y Mayores.
+ */
+export const usdConNaturaleza = (usdDebeMenosHaber: number, codigo: string): number => {
+  const v = naturalezaDe(codigo) === "deudora" ? usdDebeMenosHaber : -usdDebeMenosHaber;
+  return v === 0 ? 0 : v;
+};
+
+/**
+ * Un título «mixto»: sus cuentas imputables no comparten naturaleza ni regla de acumulación
+ * (patrimonial o de resultado). Un solo saldo acumulado no tiene sentido. Hoy, solo el título «6».
+ * Se deriva de los datos (las hijas), nunca de un código fijo.
+ */
+export function esTituloMixto(raiz: Pick<CuentaSaldos, "imputable">, imputables: readonly Pick<CuentaSaldos, "codigo">[]): boolean {
+  if (raiz.imputable) return false;
+  return new Set(imputables.map((c) => `${naturalezaDe(c.codigo)}|${esDeResultado(c.codigo)}`)).size > 1;
+}
+
 // ── Entradas ────────────────────────────────────────────────────────────────
 
 /** Una cuenta del Plan de cuentas, como la leen Mayores y Balance. */
@@ -92,10 +112,24 @@ export interface Periodo {
 
 export const esCuentaUsd = (c: Pick<CuentaSaldos, "moneda">) => c.moneda === "USD";
 
-/** Saldo en USD de una línea en USD (Debe → +, Haber → −); 0 si no es USD. */
+/** ¿Línea en USD sin un importe original finito? (suma en ARS, no en USD, y se avisa) */
+export const esUsdSinOriginal = (m: Pick<MovimientoSaldos, "moneda" | "original">) => m.moneda === "USD" && (m.original === null || !Number.isFinite(m.original));
+
+/** Saldo en USD de una línea en USD (Debe → +, Haber → −); 0 si no es USD o no tiene importe original. */
 export function usdDeLinea(m: Pick<MovimientoSaldos, "debe" | "haber" | "moneda" | "original">): number {
-  if (m.moneda !== "USD" || m.original === null) return 0;
-  return m.debe > 0 ? m.original : -m.original;
+  if (m.moneda !== "USD" || esUsdSinOriginal(m)) return 0;
+  return m.debe > 0 ? m.original! : -m.original!;
+}
+
+/** Códigos repetidos del plan (comparados como texto: 1.1.1.01 y 1.1.1.010 son distintos), en orden. */
+export function codigosDuplicados(cuentas: readonly Pick<CuentaSaldos, "codigo">[]): string[] {
+  const vistos = new Set<string>();
+  const repetidos = new Set<string>();
+  for (const c of cuentas) {
+    if (vistos.has(c.codigo)) repetidos.add(c.codigo);
+    vistos.add(c.codigo);
+  }
+  return [...repetidos].sort(compararCodigos);
 }
 
 // ── Acumulación ─────────────────────────────────────────────────────────────
@@ -123,6 +157,11 @@ export interface Acumulado {
   desconocidas: Set<string>;
   /** Primer día del ejercicio de la fecha de corte. */
   inicioEjercicio: string;
+  /**
+   * Líneas en USD sin importe original (por ID de cuenta): suman en ARS (moneda funcional) y quedan
+   * afuera de todo saldo USD. `validarAsiento` no deja grabarlas: solo pasan editando Airtable a mano.
+   */
+  usdSinOriginal: Map<string, number>;
 }
 
 /**
@@ -136,6 +175,7 @@ export function acumularSaldos(cuentas: readonly CuentaSaldos[], movimientos: re
   const porCuenta = new Map<string, SumasCuenta>();
   const resultadosAnteriores: Record<Seccion, number> = { normal: 0, noDocumentado: 0 };
   const desconocidas = new Set<string>();
+  const usdSinOriginal = new Map<string, number>();
   for (const m of movimientos) {
     if (m.fecha > periodo.hasta) continue;
     const cuenta = porId.get(m.cuenta);
@@ -149,6 +189,7 @@ export function acumularSaldos(cuentas: readonly CuentaSaldos[], movimientos: re
       continue;
     }
     const s = porCuenta.get(m.cuenta) ?? { ...SUMAS_CERO };
+    if (esUsdSinOriginal(m)) usdSinOriginal.set(m.cuenta, (usdSinOriginal.get(m.cuenta) ?? 0) + 1);
     const usd = usdDeLinea(m);
     if (m.fecha < periodo.desde) {
       s.anteriorDebe += m.debe;
@@ -161,7 +202,7 @@ export function acumularSaldos(cuentas: readonly CuentaSaldos[], movimientos: re
     }
     porCuenta.set(m.cuenta, s);
   }
-  return { porCuenta, resultadosAnteriores, desconocidas, inicioEjercicio: inicio };
+  return { porCuenta, resultadosAnteriores, desconocidas, inicioEjercicio: inicio, usdSinOriginal };
 }
 
 // ── Árbol ───────────────────────────────────────────────────────────────────
@@ -328,6 +369,24 @@ export function control(clave: ClaveControl, seccion: Seccion, izquierda: number
 /** «Diferencia: $ 12,34» (es-AR). */
 export const textoDiferencia = (c: ControlCuadre) => `${c.label}: no cierra. Diferencia $ ${formatNumber(c.diferencia / 100, { decimals: 2 })}.`;
 
+/** Un control en una línea (pantalla y Excel): «✓ … · cierra» o «⚠ …: no cierra. Diferencia $ …». Con varias secciones, la sección adelante. */
+export const textoControl = (c: ControlCuadre, conSeccion: boolean) =>
+  `${c.ok ? "✓" : "⚠"} ${conSeccion ? `${ETIQUETAS_SECCION[c.seccion]} · ` : ""}${c.ok ? `${c.label} · cierra` : textoDiferencia(c)}`;
+
+export const PIE_MESSAGES = { avisos: "Avisos", controles: "Controles de cuadre", sinAvisos: "Sin avisos." } as const;
+
+/**
+ * El pie de un Excel (Balance y Mayor): todos los avisos de la pantalla y todos los controles (los que
+ * cierran y los que no, con la diferencia en $), DESPUÉS de las filas de la tabla. Sin controles (Mayor),
+ * solo los avisos.
+ */
+export function piePorBloques(avisos: readonly string[], controles: readonly ControlCuadre[]): { titulo: string; lineas: string[] }[] {
+  const bloques: { titulo: string; lineas: string[] }[] = [{ titulo: PIE_MESSAGES.avisos, lineas: avisos.length > 0 ? [...avisos] : [PIE_MESSAGES.sinAvisos] }];
+  const conSeccion = new Set(controles.map((c) => c.seccion)).size > 1;
+  if (controles.length > 0) bloques.push({ titulo: PIE_MESSAGES.controles, lineas: controles.map((c) => textoControl(c, conSeccion)) });
+  return bloques;
+}
+
 // ── (a) Balance de sumas y saldos ───────────────────────────────────────────
 
 export const COLUMNAS_SUMAS_Y_SALDOS: readonly ColumnaReporte[] = [
@@ -382,7 +441,7 @@ export function sumasYSaldos(cuentas: readonly CuentaSaldos[], acumulado: Acumul
         calculadaPuesta = true;
       }
       const s = n.sumas;
-      const c = celdas(saldoAnterior(s), s.debe, s.haber, saldoFinal(s), n.usd ? usdFinal(s) : null);
+      const c = celdas(saldoAnterior(s), s.debe, s.haber, saldoFinal(s), n.usd ? usdConNaturaleza(usdFinal(s), n.cuenta.codigo) : null);
       c[0] = etiqueta(n.cuenta);
       filas.push(filaDeNodo(n, c));
       if (n.hijos.length === 0) {
@@ -455,7 +514,7 @@ export function situacionPatrimonial(cuentas: readonly CuentaSaldos[], acumulado
       const naturaleza: Naturaleza = b.grupo === "activo" ? "deudora" : "acreedora";
       const nodos = arbolSaldos(cuentas, acumulado.porCuenta, (c) => deSeccion(c) && grupoDe(c.codigo) === b.grupo).filter((n) => grupoDe(n.cuenta.codigo) === b.grupo);
       const importeDe = (n: NodoSaldos) => (naturaleza === "deudora" ? saldoFinal(n.sumas) : -saldoFinal(n.sumas));
-      const usdDe = (n: NodoSaldos) => (n.usd ? (naturaleza === "deudora" ? usdFinal(n.sumas) : -usdFinal(n.sumas)) : null);
+      const usdDe = (n: NodoSaldos) => (n.usd ? usdConNaturaleza(usdFinal(n.sumas), n.cuenta.codigo) : null);
       // Se muestran las cuentas imputables con saldo (en ARS o en USD) y los títulos que tienen alguna debajo.
       const porCodigo = new Map(nodos.map((n) => [n.cuenta.codigo, n]));
       const visibles = new Set<string>();
@@ -568,7 +627,17 @@ export const BALANCE_MESSAGES = {
   lineasInvalidas: (n: number) => `${n === 1 ? "1 línea" : `${n} líneas`} de asientos Vigentes con importes inválidos no se sumaron. Revisalas con npm run setup:asientos -- --verify.`,
   sinRubroEr: (codigos: readonly string[]) => `Cuentas de resultado sin «Rubro Estado de Resultados»: ${codigos.join(", ")}. Completalo en Maestros › Plan de cuentas.`,
   situacionAFecha: "La situación patrimonial es a la fecha «hasta»: «desde» no se usa en esta vista.",
+  usdSinOriginal: (items: readonly { etiqueta: string; lineas: number }[]) =>
+    `Líneas en USD sin importe original: ${items.map((i) => `${i.etiqueta} (${i.lineas === 1 ? "1 línea" : `${i.lineas} líneas`})`).join("; ")}. Suman en pesos, pero no en el saldo USD. Revisalas en Airtable.`,
+  codigosDuplicados: (codigos: readonly string[]) =>
+    `El Plan de cuentas tiene códigos repetidos: ${codigos.join(", ")}. Corregilos en Maestros › Plan de cuentas: hasta entonces Mayores y Balance no muestran importes.`,
 } as const;
+
+/** El aviso de líneas en USD sin importe original (cuenta con código y nombre, y cantidad), o null. */
+export function avisoUsdSinOriginal(cuentas: readonly CuentaSaldos[], conteo: ReadonlyMap<string, number>): string | null {
+  const items = cuentas.filter((c) => (conteo.get(c.id) ?? 0) > 0).map((c) => ({ etiqueta: etiquetaCuenta(c.codigo, c.nombre), lineas: conteo.get(c.id)! }));
+  return items.length > 0 ? BALANCE_MESSAGES.usdSinOriginal(items) : null;
+}
 
 export interface QueryBalance {
   desde: string | null;

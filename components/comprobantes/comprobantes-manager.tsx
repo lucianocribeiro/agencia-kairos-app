@@ -217,7 +217,13 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
                   <>
                     <FormField
                       label="Categoría (cuenta)"
-                      hint={editing.contable?.cuenta ? "Si cambiás la cuenta, el Proyecto, la UN o el Cliente, al guardar se regenera el asiento." : "Venta vieja sin asiento: si elegís una cuenta, al guardar se registra su asiento."}
+                      hint={
+                        editing.contable?.cuenta
+                          ? "Si cambiás la cuenta, el Proyecto, la UN o el Cliente, al guardar se regenera el asiento."
+                          : editing.contable?.facturaA
+                            ? "Factura A sin asiento: elegí la cuenta y al guardar se registra su asiento."
+                            : "Venta vieja sin asiento: si elegís una cuenta, al guardar se registra su asiento."
+                      }
                     >
                       <Select
                         value={form.cuenta}
@@ -388,6 +394,11 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
                   <TableCell className="min-w-40">
                     {kind === "ventas" && r.contable?.cuenta ? (
                       cuentaLabel(r.contable.cuenta)
+                    ) : kind === "ventas" && r.contable?.facturaA ? (
+                      <>
+                        <span className="italic">Sin cuenta</span>
+                        <span className="block text-xs text-muted">Factura A</span>
+                      </>
                     ) : (
                       <>
                         {r.categoria?.nombre ?? "—"}
@@ -402,7 +413,7 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
                         <Link href={`/contabilidad/diario/${r.contable.asiento}`} className="text-accent-text hover:underline" aria-label={`Ver asiento de ${r.clave}`}>
                           Ver asiento
                         </Link>
-                      ) : r.contable?.cuenta ? (
+                      ) : r.contable?.cuenta || r.contable?.facturaA ? (
                         <span className="italic">Falta asiento</span>
                       ) : (
                         "—"

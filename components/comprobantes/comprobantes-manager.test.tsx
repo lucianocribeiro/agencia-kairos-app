@@ -200,6 +200,17 @@ describe("CC-F6-04c · Ventas: cuenta contable en la edición y columnas de la l
     expect(JSON.parse(String((patch[1] as RequestInit).body))).not.toHaveProperty("categoria");
   });
 
+  it("CC-F6-04d: una Venta de Factura A sin cuenta ni asiento se ve «Sin cuenta · Factura A» y «Falta asiento» (no como vieja); al editar, el aviso de Factura A", async () => {
+    montar({ ...CONTABLE, filas: [fila({ contable: contable({ cuenta: null, asiento: null, facturaA: true }) })] });
+    const [r] = [...container.querySelectorAll("tbody tr")];
+    expect(r.textContent).toContain("Sin cuenta");
+    expect(r.textContent).toContain("Factura A");
+    expect(r.textContent).toContain("Falta asiento");
+    expect(r.textContent).not.toContain("legado");
+    await editar("11|2|7|30711111118");
+    expect(container.textContent).toContain("Factura A sin asiento: elegí la cuenta y al guardar se registra su asiento.");
+  });
+
   it("con Otros Tributos: aparece el selector de su cuenta", async () => {
     montar({ ...CONTABLE, filas: [fila({ contable: contable({ importes: { total: 131000, iva: 21000, otros: 10000, neto: 100000 } }) })] });
     await editar("11|2|7|30711111118");

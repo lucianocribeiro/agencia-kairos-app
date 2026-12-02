@@ -11,6 +11,7 @@ import { isClienteActivo } from "@/lib/abm/cliente-estado";
 import type { ServiceResult } from "@/lib/abm/types";
 import { AfipSdkError } from "@/lib/arca/server/afipsdk";
 import type { SessionUser } from "@/lib/auth/session";
+import type { Actor } from "@/lib/contabilidad/server/asientos";
 import { normalizeCuit } from "@/lib/cuit";
 import { todayInBuenosAires } from "@/lib/horas/dates";
 import { estadoEfectivo } from "@/lib/horas/estado";
@@ -49,6 +50,7 @@ import {
   type FacturaEstado,
   autorizacionDelSnapshot,
 } from "../factura";
+import { asegurarAsientoDeVentaFactura, ventasSinAsiento } from "./asiento";
 import { getFacturaConfig, type FacturaConfig } from "./config";
 import { WsfeClient, type WsfeAuth } from "./wsfe";
 
@@ -297,7 +299,8 @@ const configLike = (): FacturaConfigLike => {
 
 const colgado = (r: ComprobanteRow, now: number) => r.estado === "En proceso" && Date.parse(r.iniciado ?? r.createdTime) < now - EN_PROCESO_COLGADO_MS;
 
-export function vistaComprobante(r: ComprobanteRow, now = Date.now()): ComprobanteVista {
+export function vistaComprobante(r: ComprobanteRow, now = Date.now(), sinAsiento: ReadonlySet<string> = new Set()): ComprobanteVista {
+  const asientoPendiente = r.estado === "Autorizada" && r.ambiente === "Producción" && r.venta !== null && sinAsiento.has(r.venta);
   return {
     id: r.id,
     label: r.label,
@@ -311,8 +314,9 @@ export function vistaComprobante(r: ComprobanteRow, now = Date.now()): Comproban
     mensaje: r.mensaje,
     pdf: r.estado === "Autorizada" && autorizacionDelSnapshot(r.datos) !== null,
     verificable: r.estado === "Incierta" || colgado(r, now),
-    completable: pendienteDeRegistro(r),
+    completable: pendienteDeRegistro(r) || asientoPendiente,
     pendienteRegistro: pendienteDeRegistro(r),
+    asientoPendiente,
     datosIncompletos: datosIncompletos(r),
   };
 }
@@ -344,6 +348,17 @@ export async function cargarEstadoFactura(clienteId: string, mes: string, tc: nu
   const ctx = await cargarContexto(clienteId, mes, config, tc);
   if (!ctx.ok) return ctx;
   const d = ctx.data;
+  // CC-F6-04d: las Ventas registradas (Producción + Autorizada) sin asiento Vigente → «falta su asiento».
+  // Si la lectura falla no se marca nada (la pantalla de emisión no depende de Contabilidad; --verify lo ve).
+  let sinAsiento: ReadonlySet<string> = new Set();
+  const registradas = d.comprobantes.filter((r) => r.estado === "Autorizada" && r.ambiente === "Producción" && r.venta !== null).map((r) => r.venta!);
+  if (registradas.length > 0) {
+    try {
+      sinAsiento = await ventasSinAsiento(registradas);
+    } catch {
+      console.error("[factura] No se pudo leer el asiento de las ventas registradas");
+    }
+  }
   const arsProforma = d.proformaTotales.find((t) => t.moneda === "ARS");
   const proformaPesos = d.tipoCambio !== null ? convertirAPesos(d.proformaTotales, d.tipoCambio, d.alicuota) : null;
   const difiere = proformaPesos
@@ -364,7 +379,7 @@ export async function cargarEstadoFactura(clienteId: string, mes: string, tc: nu
       difiere,
       alicuota: d.alicuota,
       detalleSugerido: detalleDe(d),
-      comprobantes: d.comprobantes.map((r) => vistaComprobante(r, now.getTime())),
+      comprobantes: d.comprobantes.map((r) => vistaComprobante(r, now.getTime(), sinAsiento)),
     },
   };
 }
@@ -659,7 +674,7 @@ export async function emitirFactura(user: SessionUser, body: Record<string, unkn
     await updateRowQuiet(id, { [F.estado]: "Rechazada", [F.mensaje]: mensaje, [F.finalizado]: nowIso(new Date()) });
     return { ok: true, data: { id, estado: "Rechazada", mensaje } };
   }
-  return autorizar(id, { ...datos, numero }, resultado.cae, resultado.caeFchVto, label(numero), resultado.observaciones);
+  return autorizar(id, { ...datos, numero }, resultado.cae, resultado.caeFchVto, label(numero), { email: user.email }, resultado.observaciones);
 }
 
 /** Pasa a Autorizada con el CAE y (Producción) registra Ventas y Horas. Nunca deshace la factura. */
@@ -668,7 +683,7 @@ export async function emitirFactura(user: SessionUser, body: Record<string, unkn
  * los campos de la fila (CC-F5-11): el PDF sale solo de Datos. Las Observaciones de ARCA quedan
  * siempre en Mensaje (los dos ambientes). Nunca deshace la factura.
  */
-async function autorizar(id: string, datos: FacturaDatos & { numero: number }, cae: string, vencimientoCae: string, label: string, observaciones: string[] = []): Promise<ServiceResult<EmisionResultado>> {
+async function autorizar(id: string, datos: FacturaDatos & { numero: number }, cae: string, vencimientoCae: string, label: string, actor: Actor, observaciones: string[] = []): Promise<ServiceResult<EmisionResultado>> {
   const conCae: FacturaDatos = { ...datos, numero: datos.numero, cae, vencimientoCae };
   const mensajeObs = observaciones.length > 0 ? observaciones.join("\n") : null;
   try {
@@ -690,8 +705,11 @@ async function autorizar(id: string, datos: FacturaDatos & { numero: number }, c
     return fail(500, "ARCA autorizó la factura pero no pudimos guardarla. En unos minutos usá «Verificar en ARCA».");
   }
   if (datos.ambiente !== "Producción") return { ok: true, data: { id, estado: "Autorizada", mensaje: mensajeObs } };
-  const reg = await registrar(id, conCae, mensajeObs);
-  return { ok: true, data: { id, estado: "Autorizada", mensaje: reg ? mensajeObs : [FACTURA_MESSAGES.faltaRegistro, mensajeObs].filter(Boolean).join("\n") } };
+  const ventaId = await registrar(id, conCae, mensajeObs);
+  if (!ventaId) return { ok: true, data: { id, estado: "Autorizada", mensaje: [FACTURA_MESSAGES.faltaRegistro, mensajeObs].filter(Boolean).join("\n") } };
+  // CC-F6-04d: el asiento de la Venta. Si no se puede, la factura sigue Autorizada y queda «falta su asiento».
+  const asiento = await asegurarAsientoDeVentaFactura(ventaId, actor);
+  return { ok: true, data: { id, estado: "Autorizada", mensaje: asiento.ok ? mensajeObs : [FACTURA_MESSAGES.faltaAsiento(asiento.motivo), mensajeObs].filter(Boolean).join("\n") } };
 }
 
 // ── Registro en Ventas y Horas (solo Producción, idempotente) ────────────────
@@ -767,7 +785,7 @@ async function leerHoras(ids: readonly string[], fields: string[]): Promise<Map<
  * existe (CC-F5-13), el registro sigue (la factura es válida: el snapshot tiene IDs e importes), se
  * marcan Facturada solo las que existen y los IDs faltantes se agregan a Mensaje.
  */
-async function registrar(id: string, d: FacturaDatos, mensaje: string | null = null): Promise<boolean> {
+async function registrar(id: string, d: FacturaDatos, mensaje: string | null = null): Promise<string | null> {
   const client = getAirtableClient();
   const clave = claveArca(CBTE_TIPO_FACTURA_A, d.puntoVenta, d.numero!, d.receptor.cuit);
   try {
@@ -820,27 +838,38 @@ async function registrar(id: string, d: FacturaDatos, mensaje: string | null = n
     injectFault("factura:links");
     await updateRow(id, { [F.venta]: [ventaId], [F.horas]: d.horas.filter((h) => existentes.has(h)) });
     if (faltantes.length > 0) console.error("[factura] Horas del snapshot que ya no existen", { id, horas: faltantes });
-    return true;
+    return ventaId;
   } catch {
     console.error("[factura] Falta registrar en Ventas/Horas", { id });
-    return false;
+    return null;
   }
 }
 
-/** «Completar registro»: idempotente, solo Producción + Autorizada. */
-export async function completarRegistro(id: string): Promise<ServiceResult<EmisionResultado>> {
+/**
+ * «Completar registro»: idempotente, solo Producción + Autorizada. Hace lo que falte: el registro (Venta,
+ * horas y links) y, desde CC-F6-04d, el asiento de la Venta. Una factura registrada y con su asiento → 409
+ * «no tiene registros pendientes». Si el asiento no se puede, la factura sigue Autorizada y registrada:
+ * 409 con el motivo (hace falta que un Admin elija la cuenta) o 503 (falla: reintentar).
+ */
+export async function completarRegistro(id: string, actor: Actor): Promise<ServiceResult<EmisionResultado>> {
   const row = await leerComprobante(id);
   if (!row) return fail(404, FACTURA_MESSAGES.noEncontrado);
   const snap = autorizacionDelSnapshot(row.datos);
-  if (!pendienteDeRegistro(row) || !snap) return fail(409, FACTURA_MESSAGES.noPendiente);
-  const ok = await registrar(id, snap, row.mensaje);
-  if (!ok) return fail(503, FACTURA_MESSAGES.faltaRegistro);
+  if (row.estado !== "Autorizada" || row.ambiente !== "Producción" || !snap) return fail(409, FACTURA_MESSAGES.noPendiente);
+  let ventaId = row.venta;
+  if (pendienteDeRegistro(row)) {
+    ventaId = await registrar(id, snap, row.mensaje);
+    if (!ventaId) return fail(503, FACTURA_MESSAGES.faltaRegistro);
+  }
+  const asiento = await asegurarAsientoDeVentaFactura(ventaId!, actor);
+  if (!asiento.ok) return fail(asiento.accion ? 409 : 503, FACTURA_MESSAGES.faltaAsiento(asiento.motivo));
+  if (!pendienteDeRegistro(row) && asiento.estado === "yaTenia") return fail(409, FACTURA_MESSAGES.noPendiente);
   return { ok: true, data: { id, estado: "Autorizada", mensaje: (await leerComprobante(id))?.mensaje ?? row.mensaje } };
 }
 
 // ── Verificar en ARCA (Incierta) ─────────────────────────────────────────────
 
-export async function verificarComprobante(id: string, now = new Date(), deps: WsfeDeps = {}): Promise<ServiceResult<EmisionResultado>> {
+export async function verificarComprobante(id: string, actor: Actor, now = new Date(), deps: WsfeDeps = {}): Promise<ServiceResult<EmisionResultado>> {
   const row = await leerComprobante(id);
   if (!row) return fail(404, FACTURA_MESSAGES.noEncontrado);
   // CC-F5-14 · F-13: un «En proceso» colgado SIN Número nunca llegó a ARCA (el número se guarda siempre
@@ -897,7 +926,7 @@ export async function verificarComprobante(id: string, now = new Date(), deps: W
     await updateRowQuiet(id, { [F.estado]: "Incierta", [F.mensaje]: FACTURA_MESSAGES.revisarManual });
     return { ok: true, data: { id, estado: "Incierta", mensaje: FACTURA_MESSAGES.revisarManual } };
   }
-  return autorizar(id, { ...datos, numero: row.numero }, consulta!.cae!, vencimiento!, row.label);
+  return autorizar(id, { ...datos, numero: row.numero }, consulta!.cae!, vencimiento!, row.label, actor);
 }
 
 // ── PDF ──────────────────────────────────────────────────────────────────────

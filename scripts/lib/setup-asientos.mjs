@@ -391,6 +391,7 @@ export async function revisarDatos(request, baseId, schemaSource, ahora) {
     VF.proyecto,
     VF.unidadNegocio,
     VF.cliente,
+    VF.comprobantesEmitidos,
     ...DATOS.map((k) => VF[k]),
   ]);
   const ventas = registrosVentas.map((r) => ({
@@ -399,8 +400,14 @@ export async function revisarDatos(request, baseId, schemaSource, ahora) {
     conCuenta: idsOf(r.fields?.[VF.categoriaCuenta]).length > 0,
   }));
   const ventasSinAsiento = ventasSinAsientoVigente(ventas, asientos).map((v) => ({ id: v.id, clave: v.clave }));
+  // CC-F6-04d: Ventas de una Factura A emitida desde la app (link «Comprobantes emitidos», que solo escribe el
+  // registro de Producción) SIN «Categoría cuenta» y sin asiento Vigente (las que tienen cuenta ya están arriba).
+  const deFactura = registrosVentas
+    .filter((r) => idsOf(r.fields?.[VF.comprobantesEmitidos]).length > 0 && idsOf(r.fields?.[VF.categoriaCuenta]).length === 0)
+    .map((r) => ({ id: r.id, clave: typeof r.fields?.[VF.claveArca] === "string" ? r.fields[VF.claveArca] : "", conCuenta: true, facturas: idsOf(r.fields?.[VF.comprobantesEmitidos]) }));
+  const facturasSinAsiento = ventasSinAsientoVigente(deFactura, asientos).map((v) => ({ id: v.id, clave: v.clave, facturas: v.facturas }));
   const ventasDescuadradas = await ventasQueNoCoinciden(request, baseId, schemaSource, registrosVentas, asientos, lineas, DATOS);
-  return { ...detectarInconsistencias(asientos, lineas, ahora), ventasSinAsiento, ventasDescuadradas, asientos: asientos.length, lineas: lineas.length };
+  return { ...detectarInconsistencias(asientos, lineas, ahora), ventasSinAsiento, facturasSinAsiento, ventasDescuadradas, asientos: asientos.length, lineas: lineas.length };
 }
 
 /**
@@ -575,7 +582,11 @@ export async function setupAsientos({
   for (const id of datos.borradores) log(`⚠ Borrador huérfano (no Vigente, sin vincular, de más de 10 minutos): ${id}`);
   for (const id of datos.lineasSueltas) log(`⚠ Línea de asiento sin asiento: ${id}`);
   for (const id of datos.lineasColgadas) log(`⚠ Línea de asiento que apunta a un asiento que no existe: ${id}`);
-  if (hayErrores(datos) || datos.ventasSinAsiento.length > 0 || datos.ventasDescuadradas.length > 0) {
+  if (hayErrores(datos) || datos.ventasSinAsiento.length > 0 || datos.facturasSinAsiento.length > 0 || datos.ventasDescuadradas.length > 0) {
+    if (datos.facturasSinAsiento.length > 0) {
+      error(`✖ Ventas de una Factura A emitida sin asiento Vigente (falta la cuenta; un Admin la elige en Ventas › editar, o «Completar registro» con la «Cuenta de ingresos por defecto»):`);
+      for (const v of datos.facturasSinAsiento) error(`  - ${v.id} · Clave ARCA ${v.clave || "(vacía)"} · factura ${v.facturas.join(", ")}`);
+    }
     if (datos.ventasDescuadradas.length > 0) {
       error(`✖ Ventas cuyo asiento Vigente no coincide con la venta (una edición que quedó a medias o un cambio a mano; guardar de nuevo la venta en Comprobantes regenera el asiento):`);
       for (const v of datos.ventasDescuadradas) error(`  - venta ${v.id} · Clave ARCA ${v.clave || "(vacía)"} · asiento ${v.asiento}: ${v.diferencias.join("; ")}`);
@@ -597,6 +608,6 @@ export async function setupAsientos({
     return 1;
   }
   const avisos = datos.borradores.length + datos.lineasSueltas.length + datos.lineasColgadas.length;
-  log(`✔ Datos: ${datos.asientos} asientos y ${datos.lineas} líneas; ningún origen con más de un asiento Vigente, todos los Vigentes con origen, 2 o más líneas y Debe = Haber, ninguna Venta con «Categoría cuenta» sin asiento Vigente y todas las que lo tienen coinciden con su asiento${avisos > 0 ? " (hay avisos arriba)" : ""}.`);
+  log(`✔ Datos: ${datos.asientos} asientos y ${datos.lineas} líneas; ningún origen con más de un asiento Vigente, todos los Vigentes con origen, 2 o más líneas y Debe = Haber, ninguna Venta con «Categoría cuenta» o de una Factura A sin asiento Vigente y todas las que lo tienen coinciden con su asiento${avisos > 0 ? " (hay avisos arriba)" : ""}.`);
   return 0;
 }

@@ -304,7 +304,7 @@ describe("setup-asientos · --verify", () => {
         const ventas = [ok.venta, venta("recVVIEJA00000004", "11|2|4|30111111118", false)];
         const r = await run(fakeAirtable(fullBase(), fullParams(), { ventas, asientos: [ok.asiento], lineas: ok.lineas, ...contexto }), true);
         expect(r.code).toBe(0);
-        expect(r.out).toContain("ninguna Venta con «Categoría cuenta» sin asiento Vigente y todas las que lo tienen coinciden con su asiento");
+        expect(r.out).toContain("ninguna Venta con «Categoría cuenta» o de una Factura A sin asiento Vigente y todas las que lo tienen coinciden con su asiento");
       });
 
       it.each<[string, Parameters<typeof consistente>[0], string]>([
@@ -325,6 +325,23 @@ describe("setup-asientos · --verify", () => {
         expect(r.writes).toEqual([]);
         expect(r.err).toContain("Ventas cuyo asiento Vigente no coincide con la venta");
         expect(r.err).toContain(`  - venta recVOK00000000003 · Clave ARCA 11|2|3|30111111118 · asiento recAOK: ${detalle}`);
+      });
+
+      it("CC-F6-04d: una Venta de una Factura A emitida (link «Comprobantes emitidos») sin cuenta y sin Vigente → 1 con el ID, la Clave y la factura; solo GET", async () => {
+        const deFactura = { id: "recVFACTURA000001", createdTime: "2026-07-01T10:00:00.000Z", fields: { [VF.claveArca]: "1|7|5|30111111118", [VF.comprobantesEmitidos]: ["recFACTURAEMITID1"] } };
+        const vieja = venta("recVVIEJA00000004", "11|2|4|30111111118", false);
+        const r = await run(fakeAirtable(fullBase(), fullParams(), { ventas: [deFactura, vieja], asientos: [deVenta("recAANU", "Anulado", "recVFACTURA000001")] }), true);
+        expect(r.code).toBe(1);
+        expect(r.writes).toEqual([]);
+        expect(r.err).toContain("Ventas de una Factura A emitida sin asiento Vigente");
+        expect(r.err).toContain("  - recVFACTURA000001 · Clave ARCA 1|7|5|30111111118 · factura recFACTURAEMITID1");
+        expect(r.err).not.toContain("recVVIEJA00000004");
+      });
+
+      it("CC-F6-04d: la Venta de una Factura A CON su asiento Vigente (y coherente) no se marca → 0", async () => {
+        const ok = consistente({ venta: { [VF.comprobantesEmitidos]: ["recFACTURAEMITID1"] } });
+        const r = await run(fakeAirtable(fullBase(), fullParams(), { ventas: [ok.venta], asientos: [ok.asiento], lineas: ok.lineas, ...contexto }), true);
+        expect(r.code).toBe(0);
       });
 
       it("CC-F6-04c: una línea de menos → 1; una cuenta que después pasó a Inactiva o a pedir UN NO es diferencia → 0", async () => {

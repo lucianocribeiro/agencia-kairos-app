@@ -105,6 +105,13 @@ export const FACTURA_MESSAGES = {
   // Resultado
   incierta: "No sabemos si ARCA emitió la factura. Usá \"Verificar en ARCA\".",
   faltaRegistro: "Autorizada en ARCA; falta registrar en Ventas.",
+  // CC-F6-04d: el asiento contable de la Venta (registrada) de una factura autorizada.
+  asientoPendiente: "Registrada en Ventas; falta su asiento contable. Un Admin lo completa eligiendo la cuenta en Ventas › editar, o con «Completar registro».",
+  faltaAsiento: (motivo: string) =>
+    `La factura está autorizada y registrada en Ventas, pero falta su asiento contable. ${motivo.trim().replace(/([^.])$/, "$1.")} Un Admin lo completa eligiendo la cuenta de la venta en Ventas › editar (o con «Completar registro» cuando la «Cuenta de ingresos por defecto» sirva para esta venta).`,
+  sinCuentaPorDefecto: "La «Cuenta de ingresos por defecto» está vacía en Maestros › Parámetros.",
+  asientoNoVerificado: "No pudimos revisar el asiento de la venta; probá de nuevo.",
+  cuentaGuardadaNoSirve: "La «Categoría cuenta» guardada en la venta no pasa los Controles del asiento (revisala).",
   noEmitida: "ARCA no emitió la factura; podés volver a intentar.",
   revisarManual: "Revisar manualmente en ARCA.",
   datosIncompletos: "Revisar manualmente: datos del comprobante incompletos.",
@@ -339,6 +346,11 @@ export interface ComprobanteVista {
   completable: boolean;
   /** Producción: Autorizada sin registrar en Ventas/Horas (derivado de los datos, no de Mensaje). */
   pendienteRegistro: boolean;
+  /**
+   * CC-F6-04d · Producción: registrada en Ventas pero su Venta no tiene asiento Vigente (derivado al leer:
+   * se limpia solo cuando el asiento existe, sea por «Completar registro» o por la edición de la Venta).
+   */
+  asientoPendiente: boolean;
   /** Producción + Autorizada con el snapshot incompleto (CC-F5-12): revisar a mano, sin «Completar registro». */
   datosIncompletos: boolean;
 }

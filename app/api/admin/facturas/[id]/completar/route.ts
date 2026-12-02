@@ -12,14 +12,14 @@ type Context = { params: Promise<{ id: string }> };
  * Autorizada en Producción: crea lo que falte en Ventas y Horas (idempotente). No-store.
  */
 export const POST = adminRoute<Context>(
-  async (request, _user, { params }) => {
+  async (request, user, { params }) => {
     const { id } = await params;
     const cross = rejectCrossOrigin(request);
     if (cross) return cross;
     const body = await readJsonBody(request);
     if (body instanceof Response) return body;
     if (Object.keys(body).length > 0) return NextResponse.json({ error: REQUEST_MESSAGES.formato }, { status: 400 });
-    return toResponse(await completarRegistro(id));
+    return toResponse(await completarRegistro(id, { email: user.email }));
   },
   { noStore: true },
 );

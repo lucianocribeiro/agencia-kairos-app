@@ -81,6 +81,22 @@ export async function asientosVigentesDeVentas(ventas: readonly { id: string; vi
   return out;
 }
 
+/**
+ * CC-F6-04d: lo contable de Ventas por ID — su «Categoría cuenta» y su asiento Vigente (o null). Una
+ * Venta que no existe no está en el mapa. La usa la Factura A (Completar registro y la pantalla de
+ * facturas, que no puede nombrar campos contables). LANZA si no se puede leer.
+ */
+export async function contableDeVentasPorId(ventaIds: readonly string[]): Promise<Map<string, { cuenta: string | null; vigente: string | null }>> {
+  const out = new Map<string, { cuenta: string | null; vigente: string | null }>();
+  const unicos = [...new Set(ventaIds)];
+  if (unicos.length === 0) return out;
+  const leidas = (await leerPorIds(V.id, unicos, CAMPOS_CONTABLES_VENTA)).filter((r) => unicos.includes(r.id));
+  const contables = leidas.map((r) => ({ id: r.id, ...contableDeVenta(r.fields) }));
+  const vigentes = await asientosVigentesDeVentas(contables);
+  for (const c of contables) out.set(c.id, { cuenta: c.cuenta, vigente: vigentes.get(c.id) ?? null });
+  return out;
+}
+
 // ── Escritura verificada de la Venta ─────────────────────────────────────────
 
 /** Link → IDs ordenados; vacío / null / ausente → null; el resto, como texto. */

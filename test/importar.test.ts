@@ -764,7 +764,7 @@ describe("CC-F6-04b-FIX · claves elegibles, «Falta asiento» y rollback verifi
     });
 
     it("una Venta vieja (sin «Categoría cuenta» ni asiento) sigue «ya importada»: pedirla se saltea (yaImportadas) y no recibe asiento", async () => {
-      fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1, ...GUARDADO_POR_IMPORTACION });
+      fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1 }); // forma vieja: solo la Clave (lo demás, desconocido)
       expect(((await prev("ventas", muchas(1))).json.filas as Fila[])[0].estado).toBe("ya_importada");
       expect((await conf("ventas", muchas(1), { claves: [clave(1)] })).json).toMatchObject({ importadas: 0, reparadas: 0, yaImportadas: 1 });
       expect(fake.rows(A.id)).toHaveLength(0);
@@ -1159,6 +1159,122 @@ describe("CC-F6-04b-FIX3 · borrado bajo candado, reversión por ID, reintento q
     it("la vista previa no cambia: una ya importada con datos distintos sigue «Ya importada»", async () => {
       fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1, ...GUARDADO_POR_IMPORTACION, [V.impTotal]: 999 });
       expect(((await prev("ventas", muchas(1))).json.filas as Fila[])[0].estado).toBe("ya_importada");
+    });
+  });
+});
+
+describe("CC-F6-04b-FIX4 · borrado por ID fail-closed, campos desconocidos, alias de dólar", () => {
+  beforeEach(() => loginAs(ids.admin));
+  const archivo = (filas: FilaArca[]) => arcaXlsx("ventas", filas);
+  const muchas = (n: number) => archivo(Array.from({ length: n }, (_, i) => factura({ numeroDesde: i + 1, nroDocReceptor: CUIT_CLIENTE })));
+  const clave = (n: number) => `11|2|${n}|${CUIT_CLIENTE}`;
+  const A = T.asientos;
+  const L = T.lineasAsiento;
+  const escrituras = () => fake.calls.filter((c) => c.method !== "list").length;
+  const porNumero = (n: number) => fake.rows(T.ventas.id).find((v) => v.fields[V.numeroDesde] === n)?.id;
+  const existe = (id: string) => fake.rows(A.id).some((a) => a.id === id);
+  const distinta = (c: string) => `La clave ${c} ya está importada con datos distintos a los del archivo. No se modificó nada.`;
+
+  describe("1 · borrarAsientoPorId nunca borra un asiento que no está vinculado al origen", () => {
+    it("(a) un asiento Anulado y sin vínculos de OTRO origen (Compra) NO se borra: 500 noVinculado, sus líneas quedan, se loguea el ID", async () => {
+      const { borrarAsientoPorId } = await import("@/lib/contabilidad/server/asientos");
+      const venta = fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1, ...GUARDADO_POR_IMPORTACION });
+      const huerfano = fake.seed(A.id, { [A.fields.estado]: "Anulado", [A.fields.origen]: "Compra", [A.fields.fecha]: "2026-10-15" });
+      const l1 = fake.seed(L.id, { [L.fields.asiento]: [huerfano], [L.fields.cuenta]: [cuentas["4.2.1.03"]], [L.fields.debe]: 10, [L.fields.haber]: 0, [L.fields.orden]: 1 });
+      const r = await borrarAsientoPorId({ tabla: "ventas", id: venta }, huerfano, { sleep: async () => {} });
+      expect(r).toMatchObject({ ok: false, status: 500, codigo: "noVinculado" });
+      expect(existe(huerfano)).toBe(true);
+      expect(fake.rows(L.id).some((l) => l.id === l1)).toBe(true);
+      expect(fake.calls.some((c) => (c.method === "delete" || c.method === "update") && (c.tableId === A.id || c.tableId === L.id))).toBe(false);
+      expect(vi.mocked(console.error).mock.calls.some((c) => String(c[0]).includes("no está vinculado al origen") && JSON.stringify(c[1]).includes(huerfano))).toBe(true);
+    });
+
+    it("(b) un ID que no existe → OK sin borrar nada", async () => {
+      const { borrarAsientoPorId } = await import("@/lib/contabilidad/server/asientos");
+      const venta = fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1 });
+      expect(await borrarAsientoPorId({ tabla: "ventas", id: venta }, "recNOEXISTE000001", { sleep: async () => {} })).toEqual({ ok: true, data: { ids: [] } });
+      expect(fake.calls.some((c) => c.method === "delete")).toBe(false);
+    });
+
+    it("(c) un asiento propio vinculado se borra por ID con el protocolo completo (Anulado + desvincular, después borrar asiento y líneas)", async () => {
+      const { borrarAsientoPorId } = await import("@/lib/contabilidad/server/asientos");
+      expect((await conf("ventas", muchas(1), { claves: [clave(1)] })).status).toBe(200);
+      const venta = porNumero(1)!;
+      const propio = vigentesDeVenta(fake, venta)[0].id;
+      const lineas = lineasDe(fake, propio).map((l) => l.id);
+      const desde = fake.calls.length;
+      expect(await borrarAsientoPorId({ tabla: "ventas", id: venta }, propio, { sleep: async () => {} })).toEqual({ ok: true, data: { ids: [propio] } });
+      expect(existe(propio)).toBe(false);
+      expect(fake.rows(L.id).some((l) => lineas.includes(l.id))).toBe(false);
+      const orden = fake.calls.slice(desde).filter((c) => c.method !== "list").map((c) => `${c.method}:${c.tableId === A.id ? "asientos" : "lineas"}`);
+      expect(orden).toEqual(["update:asientos", "delete:asientos", "delete:lineas"]);
+    });
+
+    it("(d) el reintento dentro de la misma llamada sigue andando: el DELETE del asiento falla una vez y el reintento lo borra", async () => {
+      const { borrarAsientoPorId } = await import("@/lib/contabilidad/server/asientos");
+      expect((await conf("ventas", muchas(1), { claves: [clave(1)] })).status).toBe(200);
+      const venta = porNumero(1)!;
+      const propio = vigentesDeVenta(fake, venta)[0].id;
+      let deletes = 0;
+      fake.failWhen((call) => call.method === "delete" && call.tableId === A.id && ++deletes === 1, new Error("caída"));
+      expect(await borrarAsientoPorId({ tabla: "ventas", id: venta }, propio, { sleep: async () => {} })).toEqual({ ok: true, data: { ids: [propio] } });
+      expect(deletes).toBe(2);
+      expect(existe(propio)).toBe(false);
+    });
+
+    it("revertirAsientosPropios: un propio que existe pero ya no está vinculado → la Venta va a `fallidas` y se loguea (no se borra)", async () => {
+      const { revertirAsientosPropios } = await import("@/lib/contabilidad/server/ventas-importacion");
+      const venta = fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1 });
+      const suelto = fake.seed(A.id, { [A.fields.estado]: "Anulado", [A.fields.origen]: "Venta", [A.fields.fecha]: "2026-10-15" });
+      expect(await revertirAsientosPropios([{ ventaId: venta, asientoId: suelto }], { sleep: async () => {} })).toEqual({ fallidas: [venta], revertidos: [] });
+      expect(existe(suelto)).toBe(true);
+      expect(vi.mocked(console.error).mock.calls.some((c) => String(c[0]).includes("no se pudo revertir el asiento propio") && JSON.stringify(c[1]).includes("noVinculado"))).toBe(true);
+    });
+  });
+
+  describe("2 · los campos vacíos de la Venta guardada son desconocidos (no se comparan)", () => {
+    it("Venta vieja con SOLO la Clave ARCA + reintento con la fila completa → 200 yaImportadas, sin escribir", async () => {
+      fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1 });
+      const antes = escrituras();
+      expect(await conf("ventas", muchas(1), { claves: [clave(1)] })).toMatchObject({ status: 200, json: { importadas: 0, yaImportadas: 1 } });
+      expect(escrituras()).toBe(antes);
+    });
+
+    it("Venta con los cinco campos completos (fecha, CUIT, moneda, TC 1 y total) que coinciden → 200", async () => {
+      fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1, ...GUARDADO_POR_IMPORTACION, [V.tipoCambio]: 1 });
+      expect(await conf("ventas", muchas(1), { claves: [clave(1)] })).toMatchObject({ status: 200, json: { yaImportadas: 1 } });
+    });
+
+    it("Venta con solo fecha y CUIT: se comparan solo esos (coinciden → 200; fecha distinta → 400 sin escribir)", async () => {
+      const F = T.ventas.fields;
+      const v = fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1, [F.fecha]: "2026-10-15", [F.nroDocReceptor]: CUIT_CLIENTE });
+      expect(await conf("ventas", muchas(1), { claves: [clave(1)] })).toMatchObject({ status: 200, json: { yaImportadas: 1 } });
+      fake.rows(T.ventas.id).find((x) => x.id === v)!.fields[F.fecha] = "2026-10-16";
+      const antes = escrituras();
+      expect(await conf("ventas", muchas(1), { claves: [clave(1)] })).toEqual({ status: 400, json: { error: distinta(clave(1)) } });
+      expect(escrituras()).toBe(antes);
+    });
+  });
+
+  describe("3 · alias de dólar normalizados (monedaDeVenta)", () => {
+    it.each([
+      ["DOL", "USD"],
+      ["USD", "DOL"],
+      ["U$S", "US$"],
+      ["US$", "DOL"],
+      ["dol", "U$S"],
+    ])("guardada «%s», archivo «%s» (TC 1050,25, total 12,34) → 200", async (guardada, enArchivo) => {
+      fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1, ...GUARDADO_POR_IMPORTACION, [V.moneda]: guardada, [V.tipoCambio]: 1050.25, [V.impTotal]: 12.34 });
+      const fila = factura({ numeroDesde: 1, nroDocReceptor: CUIT_CLIENTE, moneda: enArchivo, tipoCambio: 1050.25, impTotal: 12.34 });
+      expect(await conf("ventas", archivo([fila]), { claves: [clave(1)] })).toMatchObject({ status: 200, json: { yaImportadas: 1 } });
+    });
+
+    it("dólar contra pesos de verdad → 400 sin escribir", async () => {
+      fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1, ...GUARDADO_POR_IMPORTACION, [V.moneda]: "$" });
+      const antes = escrituras();
+      const fila = factura({ numeroDesde: 1, nroDocReceptor: CUIT_CLIENTE, moneda: "USD", tipoCambio: 1, impTotal: 1000 });
+      expect(await conf("ventas", archivo([fila]), { claves: [clave(1)] })).toEqual({ status: 400, json: { error: distinta(clave(1)) } });
+      expect(escrituras()).toBe(antes);
     });
   });
 });

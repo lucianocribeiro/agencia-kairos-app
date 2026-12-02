@@ -19,11 +19,11 @@ import {
   leerVentasImportadas,
   revertirAsientosPropios,
 } from "@/lib/contabilidad/server/ventas-importacion";
-import { cuentasCategoriaVentas, cuentasOtrosTributosVentas, type AsientoVenta } from "@/lib/contabilidad/ventas";
+import { cuentasCategoriaVentas, cuentasOtrosTributosVentas, monedaDeVenta, type AsientoVenta } from "@/lib/contabilidad/ventas";
 import { controlVenta, edicionesEfectivas } from "@/lib/contabilidad/ventas-importacion";
 import { readFirstSheet, XlsxError } from "@/lib/xlsx/read";
 import { COLUMNS, type Kind } from "../columns";
-import { calcularImportes, esPesos, evaluar, soloDigitos, tcAplicado, type Evaluacion } from "../rules";
+import { calcularImportes, evaluar, soloDigitos, tcAplicado, type Evaluacion } from "../rules";
 import { buildRows, findHeader, proveedoresNuevos, resumir, type Cell, type Source } from "../rows";
 import { TANDA_MAX } from "../tandas";
 import { EDICION_KEYS, OBSERVACIONES_MAX, type Contexto, type Ediciones, type FilaBase, type Preview, type ResultadoImportacion } from "../types";
@@ -476,24 +476,47 @@ async function confirmParsed(
   return { ok: true, data: kind === "ventas" ? await conPendientes(resultado, filas) : resultado };
 }
 
-/**
- * Lo que identifica una Venta importada además de su Clave, normalizado con las MISMAS funciones de la
- * importación (sin reglas nuevas): fecha (AAAA-MM-DD), CUIT del receptor (solo dígitos), moneda (pesos =
- * «$», «PES» o vacío, `esPesos`), TC aplicado (`tcAplicado`: sin TC o ≤ 0 → 1) y total en pesos en
- * centavos (`calcularImportes`: total × TC). El Cliente vinculado no se compara: se puede corregir después
- * desde Comprobantes; el CUIT del receptor es el dato del comprobante.
- */
-function huellaVenta(d: Readonly<Record<"fecha" | "nroDocReceptor" | "moneda" | "tipoCambio" | "impTotal", unknown>>): string {
-  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
-  const tc = tcAplicado(num(d.tipoCambio));
-  return JSON.stringify({
-    fecha: String(d.fecha ?? "").slice(0, 10),
-    cuit: soloDigitos(String(d.nroDocReceptor ?? "")),
-    moneda: esPesos(d.moneda) ? "ARS" : String(d.moneda).trim().toUpperCase(),
+type DatosHuella = Readonly<Record<"fecha" | "nroDocReceptor" | "moneda" | "tipoCambio" | "impTotal", unknown>>;
+type Huella = Partial<Record<"fecha" | "cuit" | "moneda" | "tc" | "totalPesos", string | number>>;
+
+const numero = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+const texto = (v: unknown) => (typeof v === "string" || typeof v === "number" ? String(v).trim() : "");
+/** Moneda canónica: pesos («$», «PES», vacío) → ARS; los alias de dólar → USD (`monedaDeVenta`, sin lista nueva); otra → su texto. */
+const monedaCanonica = (v: unknown) => monedaDeVenta(v) ?? texto(v).toUpperCase();
+
+/** La fila del archivo, completa, normalizada con las MISMAS funciones de la importación. */
+function huellaDeFila(d: DatosHuella): Required<Huella> {
+  const tc = tcAplicado(numero(d.tipoCambio));
+  return {
+    fecha: texto(d.fecha).slice(0, 10),
+    cuit: soloDigitos(texto(d.nroDocReceptor)),
+    moneda: monedaCanonica(d.moneda),
     tc,
-    totalPesos: calcularImportes(num(d.impTotal), null, null, tc, 1).total,
-  });
+    totalPesos: calcularImportes(numero(d.impTotal), null, null, tc, 1).total,
+  };
 }
+
+/**
+ * Lo que una Venta guardada SABE (CC-F6-04b-FIX4): un campo vacío o ausente es DESCONOCIDO y no se
+ * compara (una Venta vieja con solo la Clave no tiene nada que comparar). Fecha (AAAA-MM-DD), CUIT del
+ * receptor (`soloDigitos`), moneda canónica, TC aplicado (`tcAplicado`) y total en pesos en centavos
+ * (`calcularImportes`, con el TC guardado; si no hay TC guardado, con el de la fila). El Cliente
+ * vinculado no se compara (se corrige desde Comprobantes).
+ */
+function huellaGuardada(d: DatosHuella, fila: Required<Huella>): Huella {
+  const h: Huella = {};
+  if (texto(d.fecha)) h.fecha = texto(d.fecha).slice(0, 10);
+  if (soloDigitos(texto(d.nroDocReceptor))) h.cuit = soloDigitos(texto(d.nroDocReceptor));
+  if (texto(d.moneda)) h.moneda = monedaCanonica(d.moneda);
+  const tc = numero(d.tipoCambio);
+  if (tc !== null) h.tc = tcAplicado(tc);
+  const total = numero(d.impTotal);
+  if (total !== null) h.totalPesos = calcularImportes(total, null, null, tc !== null ? tcAplicado(tc) : (fila.tc as number), 1).total;
+  return h;
+}
+
+/** Los campos que la Venta guardada conoce y que difieren de la fila. */
+const camposDistintos = (guardada: Huella, fila: Required<Huella>) => (Object.keys(guardada) as (keyof Huella)[]).filter((k) => guardada[k] !== fila[k]);
 
 /**
  * Reintento idempotente (CC-F6-04b-FIX3): la Clave de la primera fila «ya importada» cuya Venta guardada
@@ -501,7 +524,7 @@ function huellaVenta(d: Readonly<Record<"fecha" | "nroDocReceptor" | "moneda" | 
  */
 async function primeraYaImportadaDistinta(filas: readonly FilaBase[]): Promise<string | null | undefined> {
   const V = TABLES.ventas.fields;
-  let guardadas: Map<string, string>;
+  let guardadas: Map<string, DatosHuella>;
   try {
     const claves = new Set(filas.map((f) => f.clave!));
     const rows = await getAirtableClient().list(TABLES.ventas.id, { fields: [V.claveArca, V.fecha, V.nroDocReceptor, V.moneda, V.tipoCambio, V.impTotal] });
@@ -509,7 +532,7 @@ async function primeraYaImportadaDistinta(filas: readonly FilaBase[]): Promise<s
     for (const r of rows) {
       const clave = r.fields[V.claveArca];
       if (typeof clave === "string" && claves.has(clave))
-        guardadas.set(clave, huellaVenta({ fecha: r.fields[V.fecha], nroDocReceptor: r.fields[V.nroDocReceptor], moneda: r.fields[V.moneda], tipoCambio: r.fields[V.tipoCambio], impTotal: r.fields[V.impTotal] }));
+        guardadas.set(clave, { fecha: r.fields[V.fecha], nroDocReceptor: r.fields[V.nroDocReceptor], moneda: r.fields[V.moneda], tipoCambio: r.fields[V.tipoCambio], impTotal: r.fields[V.impTotal] });
     }
   } catch {
     console.error("[importar] ventas: no se pudieron leer las Ventas ya importadas para comparar");
@@ -517,8 +540,14 @@ async function primeraYaImportadaDistinta(filas: readonly FilaBase[]): Promise<s
   }
   for (const f of filas) {
     const guardada = guardadas.get(f.clave!);
-    if (guardada === huellaVenta({ fecha: f.datos.fecha, nroDocReceptor: f.datos.nroDocReceptor, moneda: f.datos.moneda, tipoCambio: f.datos.tipoCambio, impTotal: f.datos.impTotal })) continue;
-    console.error("[importar] ventas: clave ya importada con datos distintos (no se escribe nada)", { clave: f.clave, existe: guardada !== undefined });
+    if (!guardada) {
+      console.error("[importar] ventas: clave «ya importada» que ya no está en la base (no se escribe nada)", { clave: f.clave });
+      return f.clave!;
+    }
+    const fila = huellaDeFila({ fecha: f.datos.fecha, nroDocReceptor: f.datos.nroDocReceptor, moneda: f.datos.moneda, tipoCambio: f.datos.tipoCambio, impTotal: f.datos.impTotal });
+    const distintos = camposDistintos(huellaGuardada(guardada, fila), fila);
+    if (distintos.length === 0) continue;
+    console.error("[importar] ventas: clave ya importada con datos distintos (no se escribe nada)", { clave: f.clave, campos: distintos });
     return f.clave!;
   }
   return null;

@@ -340,6 +340,14 @@ export const TABLES = {
       asientos: "fldjfZxntTSkj4emy",
       /** Link inverso «Aplicaciones» (Aplicaciones.Venta, CC-F6-02a). Contable: solo Admin; nunca se lee, muestra ni escribe fuera de lib/contabilidad. */
       aplicaciones: "fld9q0rcp0G6its7d",
+      /**
+       * «Categoría cuenta» (CC-F6-04a, `setup:ventas-contabilidad`): link → Plan de cuentas (rubro 4). En la UI
+       * se llamará «Categoría» (04b). Multi-link en Airtable: una o ninguna cuenta por regla de la app.
+       * Contable (CONTABLE_LINK_FIELDS): solo Admin; hoy nadie lo lee ni lo escribe fuera de lib/contabilidad.
+       */
+      categoriaCuenta: "fldGfrujDX9bAKuxF",
+      /** «Cuenta Otros Tributos» (CC-F6-04a): link → Plan de cuentas (2.1.3.xx). Igual que «Categoría cuenta». */
+      cuentaOtrosTributos: "fldAGuFW4VyTYr951",
     },
   },
 
@@ -690,6 +698,10 @@ export const TABLES = {
       estado: "fldAYeghknlLQw4lh",
       /** Link inverso «Líneas de asiento» (Líneas de asiento.Cuenta, CC-F6-02a). Contable: solo Admin; nunca se lee, muestra ni escribe fuera de lib/contabilidad. */
       lineasDeAsiento: "fldxxZjC7k8bMJXVE",
+      /** Link inverso de Ventas › «Categoría cuenta» (CC-F6-04a; lo creó Airtable, se llama «Ventas»). Contable, solo lectura; nunca se lee, muestra ni escribe fuera de lib/contabilidad. */
+      ventasCategoria: "fldmR2WSVa16Ehcey",
+      /** Link inverso de Ventas › «Cuenta Otros Tributos» (CC-F6-04a; lo creó Airtable). Contable, solo lectura; nunca se lee, muestra ni escribe fuera de lib/contabilidad. */
+      ventasOtrosTributos: "fldiuf1Ro4RKMSape",
     },
     choices: {
       tipo: ["Activo", "Pasivo", "PN", "Ingreso", "Egreso"],
@@ -914,7 +926,7 @@ export const INVERSE_ONLY_FIELDS = [TABLES.clientes.fields.leads] as const satis
 /**
  * Links inversos que crearon las tablas contables (CC-F6-02a): 11 en tablas existentes (Plan de
  * cuentas, Ventas, Compras, Tesorería, Unidades de negocio, Proyectos, Clientes, Proveedores) y 2
- * dentro de Asientos. Airtable los crea solo; no se borran ni se renombran. Son contables (solo
+ * dentro de Asientos; y (CC-F6-04a) 2 en Plan de cuentas, de los links contables de Ventas. Airtable los crea solo; no se borran ni se renombran. Son contables (solo
  * Admin), de solo lectura, y ninguna pantalla, ABM, lista, exportación ni reporte existente los lee
  * ni los muestra (test/tablas-contables.test.ts). Los de Clientes, Proveedores, Proyectos y Unidades de
  * negocio bloquean el borrado (REFERENCE_FIELDS, CC-F6-02b).
@@ -933,7 +945,18 @@ export const CONTABLE_INVERSE_FIELDS = [
   TABLES.proveedores.fields.lineasDeAsiento,
   TABLES.asientos.fields.lineas,
   TABLES.asientos.fields.cierresMensuales,
+  // CC-F6-04a: los inversos en Plan de cuentas de los links contables de Ventas.
+  TABLES.planDeCuentas.fields.ventasCategoria,
+  TABLES.planDeCuentas.fields.ventasOtrosTributos,
 ] as const satisfies readonly FieldId[];
+
+/**
+ * Links contables PROPIOS en tablas existentes (CC-F6-04a): se escriben (los escribirá F6-04b desde
+ * lib/contabilidad), así que no son de solo lectura; pero son contables: solo Admin (CONTABLE_FIELDS y
+ * RESTRICTED_FIELDS) y, como los inversos, ninguna pantalla, lista, exportación ni reporte existente los
+ * lee ni los muestra (test/tablas-contables.test.ts).
+ */
+export const CONTABLE_LINK_FIELDS = [TABLES.ventas.fields.categoriaCuenta, TABLES.ventas.fields.cuentaOtrosTributos] as const satisfies readonly FieldId[];
 
 /** Tablas contables de Fase 6: todos sus campos son solo Admin (CONTABLE_FIELDS). */
 export const CONTABLE_TABLES = ["planDeCuentas", "asientos", "lineasAsiento", "aplicaciones", "cierresMensuales"] as const satisfies readonly TableKey[];
@@ -967,9 +990,10 @@ export const RESTRICTED_FIELDS: ReadonlySet<string> = new Set<FieldId>([
   F.usuarios.comprobantesEmitidos,
   F.horas.comprobantesEmitidos,
   ...(Object.values(TABLES.comprobantesEmitidos.fields) as FieldId[]),
-  /** Tablas contables (CC-F6-01, CC-F6-02a) y sus inversos: solo Admin (además de CONTABLE_FIELDS). */
+  /** Tablas contables (CC-F6-01, CC-F6-02a), sus inversos y los links contables de Ventas (CC-F6-04a): solo Admin (además de CONTABLE_FIELDS). */
   ...CONTABLE_TABLES.flatMap((t) => Object.values(TABLES[t].fields) as FieldId[]),
   ...CONTABLE_INVERSE_FIELDS,
+  ...CONTABLE_LINK_FIELDS,
 ]);
 
 /**
@@ -979,6 +1003,7 @@ export const RESTRICTED_FIELDS: ReadonlySet<string> = new Set<FieldId>([
 export const CONTABLE_FIELDS: ReadonlySet<string> = new Set<FieldId>([
   ...CONTABLE_TABLES.flatMap((t) => Object.values(TABLES[t].fields) as FieldId[]),
   ...CONTABLE_INVERSE_FIELDS,
+  ...CONTABLE_LINK_FIELDS,
 ]);
 
 /** fieldId → tableId, para validar que un campo pertenece a la tabla que se escribe. */

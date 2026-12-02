@@ -271,9 +271,9 @@ describe("Plan de cuentas · ABM", () => {
   it("config: tabla, todos los campos por ID, Código único, borrado bloqueado con líneas de asiento (CC-F6-02b)", async () => {
     const c = MAESTRO_CONFIGS[SLUG];
     expect(c.table).toBe("planDeCuentas");
-    // Todos los campos propios; el inverso «Líneas de asiento» (CC-F6-02a) nunca entra al ABM.
-    const { lineasDeAsiento, ...propios } = F;
-    expect(Object.values(c.fieldIds)).not.toContain(lineasDeAsiento);
+    // Todos los campos propios; los inversos «Líneas de asiento» (CC-F6-02a) y los de Ventas (CC-F6-04a) nunca entran al ABM.
+    const { lineasDeAsiento, ventasCategoria, ventasOtrosTributos, ...propios } = F;
+    for (const inverso of [lineasDeAsiento, ventasCategoria, ventasOtrosTributos]) expect(Object.values(c.fieldIds)).not.toContain(inverso);
     expect(Object.values(c.fieldIds).sort()).toEqual(Object.values(propios).sort());
     expect(c.unique).toEqual(["codigo"]);
     expect(c.bloqueoDeBorrado).toBe(bloqueoBorradoCuenta);
@@ -296,6 +296,12 @@ describe("Plan de cuentas · ABM", () => {
     expect(await deleteCheckMaestro(SLUG, id)).toEqual({ ok: true, data: { blocked: false, message: null, counts: {} } });
     expect(await deleteMaestro(SLUG, id)).toEqual({ ok: true, data: { id } });
     expect(row(id)).toBeUndefined();
+    // CC-F6-04a: ni el alta ni la edición escriben los inversos de Ventas (ni el de Líneas de asiento).
+    const escritos = fake.calls
+      .filter((c) => (c.method === "create" || c.method === "update") && c.tableId === TABLES.planDeCuentas.id)
+      .flatMap((c) => (c.payload as ({ fields?: Record<string, unknown> } & Record<string, unknown>)[]).flatMap((r) => Object.keys(r.fields ?? r)));
+    expect(escritos.length).toBeGreaterThan(0);
+    for (const inverso of [F.lineasDeAsiento, F.ventasCategoria, F.ventasOtrosTributos]) expect(escritos).not.toContain(inverso);
   });
 
   it("código duplicado → 409 sin escribir (también con espacios)", async () => {

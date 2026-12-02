@@ -94,8 +94,9 @@ describe("setup-plan-de-cuentas · CSV", () => {
   });
 
   it("los campos y opciones del script coinciden con schema.ts (sin campos calculados)", () => {
-    // El inverso «Líneas de asiento» lo crea setup:asientos (CC-F6-02a), no este script.
-    expect(Object.keys(NAMES).sort()).toEqual(Object.keys(F).filter((k) => k !== "lineasDeAsiento").sort());
+    // Los inversos los crean setup:asientos («Líneas de asiento», CC-F6-02a) y setup:ventas-contabilidad (CC-F6-04a), no este script.
+    const inversos = ["lineasDeAsiento", "ventasCategoria", "ventasOtrosTributos"];
+    expect(Object.keys(NAMES).sort()).toEqual(Object.keys(F).filter((k) => !inversos.includes(k)).sort());
     expect(TIPOS).toEqual(T.choices.tipo);
     expect(RUBROS_ER).toEqual(T.choices.rubroEr);
     expect(RUBROS_ER).toHaveLength(8);

@@ -254,7 +254,8 @@ describe("edición", () => {
     const res = await patch("compras", id, { impTotal: 1, claveArca: "x", proveedor: ["recXXXXXXXXXXXXXX"], fldNOEXISTE000000: 5, cliente: "x", socio: ids.socio });
     expect(res.status).toBe(200);
     const fields = (fake.calls.find((c) => c.method === "update")!.payload as { fields: Record<string, unknown> }[])[0].fields;
-    expect(fields).toEqual({ [C.socio]: [ids.socio] }); // solo lo enviado y editable
+    // Solo lo enviado y editable; CC-F6-05b: «Imputar a socio» y «Asignación» se escriben coherentes (socio LR → Asignación LR).
+    expect(fields).toEqual({ [C.socio]: [ids.socio], [C.asignacion]: "LR" });
     // Ventas no acepta socio (se descarta)
     const v = venta();
     await patch("ventas", v, { socio: ids.socio });

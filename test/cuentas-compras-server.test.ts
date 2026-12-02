@@ -27,8 +27,8 @@ const seed = (codigo: string, extra: Record<string, unknown> = {}) =>
 describe("cargarCuentasCompras (único constructor de CuentaCompra)", () => {
   beforeEach(() => fake.reset());
 
-  it("pide la marca Regularizadora además de los campos del motor", async () => {
-    expect(CAMPOS_CUENTA_COMPRA).toEqual([...CAMPOS_CUENTA, F.regularizadora]);
+  it("pide la marca Regularizadora (y el Nombre, CC-F6-05b) además de los campos del motor", async () => {
+    expect(CAMPOS_CUENTA_COMPRA).toEqual([...CAMPOS_CUENTA, F.regularizadora, F.nombre]);
     expect(Object.isFrozen(CAMPOS_CUENTA_COMPRA)).toBe(true);
     seed("5.2.1.06");
     const list = vi.spyOn(fake.client, "list");
@@ -41,11 +41,11 @@ describe("cargarCuentasCompras (único constructor de CuentaCompra)", () => {
   });
 
   it("checkbox desmarcado (omitido por Airtable) → false explícito; marcado → true", async () => {
-    const normal = seed("5.2.1.06");
+    const normal = seed("5.2.1.06", { [F.nombre]: "Software" });
     const amort = seed("1.2.1.99", { [F.regularizadora]: true });
     const cuentas = await cargarCuentasCompras();
     const de = (id: string) => cuentas.find((c) => c.id === id)!;
-    expect(de(normal)).toEqual({ id: normal, codigo: "5.2.1.06", imputable: true, estado: "Activa", moneda: "ARS", requiereUN: false, requiereProyecto: false, regularizadora: false });
+    expect(de(normal)).toEqual({ id: normal, codigo: "5.2.1.06", imputable: true, estado: "Activa", moneda: "ARS", requiereUN: false, requiereProyecto: false, regularizadora: false, nombre: "Software" });
     expect(de(amort).regularizadora).toBe(true);
     expect(cuentasCategoriaCompras(cuentas).map((c) => c.codigo)).toEqual(["5.2.1.06"]);
     expect(motivoCategoriaCompra(de(amort))).toBe(M.categoriaRegularizadora("1.2.1.99"));

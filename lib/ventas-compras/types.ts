@@ -1,4 +1,5 @@
 /** Tipos de la importación ARCA que viajan entre servidor y cliente. Client-safe. */
+import type { ContextoContableCompras } from "@/lib/contabilidad/compras-importacion";
 import type { ContextoContableVentas } from "@/lib/contabilidad/ventas-importacion";
 import type { Kind } from "./columns";
 
@@ -8,9 +9,9 @@ export interface Ref {
 }
 
 /**
- * «falta_asiento» (solo Ventas, CC-F6-04b-FIX): la Venta ya existe, la creó la importación con asiento
- * («Categoría cuenta» cargada) y no tiene asiento Vigente. Se puede confirmar: no se crea otra Venta,
- * solo su asiento.
+ * «falta_asiento» (Ventas CC-F6-04b-FIX, Compras CC-F6-05b): el comprobante ya existe, lo creó la
+ * importación con asiento («Categoría cuenta» cargada) y no tiene asiento Vigente. Se puede confirmar: no
+ * se crea otro comprobante, solo su asiento.
  */
 export type Estado = "nueva" | "ya_importada" | "falta_asiento" | "duplicada" | "error";
 
@@ -65,6 +66,8 @@ export interface FilaBase {
   proveedor: ProveedorFila | null;
   /** Solo estado «falta_asiento»: la Venta existente, con lo que tiene guardado (el asiento sale de esto). */
   ventaExistente?: VentaReparable;
+  /** Solo estado «falta_asiento» en Compras (CC-F6-05b): la Compra existente, con lo que tiene guardado. */
+  compraExistente?: CompraReparable;
 }
 
 /** Una Venta ya creada sin asiento Vigente (IDs de lo guardado en la Venta). */
@@ -77,6 +80,19 @@ export interface VentaReparable {
   cliente: string | null;
 }
 
+/** Una Compra ya creada sin asiento Vigente (IDs de lo guardado en la Compra, CC-F6-05b). */
+export interface CompraReparable {
+  id: string;
+  cuenta: string | null;
+  cuentaOt: string | null;
+  formaDePago: string | null;
+  proyecto: string | null;
+  unidadNegocio: string | null;
+  proveedor: string | null;
+  /** «Asignación» guardada (solo para mostrar; nunca cambia el asiento). */
+  asignacion: string | null;
+}
+
 /** Lo que el usuario puede cambiar antes de confirmar. Vacío / ausente = valor por defecto. */
 export interface Ediciones {
   /** "YYYY-MM" */
@@ -87,13 +103,17 @@ export interface Ediciones {
   /** Solo Compras. */
   socio?: string;
   observaciones?: string;
-  /** Solo la importación de Ventas (CC-F6-04b): ID de la cuenta del Plan para la Categoría. */
+  /** Importación con asiento (Ventas CC-F6-04b, Compras CC-F6-05b): ID de la cuenta del Plan para la Categoría. */
   cuenta?: string;
-  /** Solo la importación de Ventas (CC-F6-04b): ID de la cuenta de Otros Tributos. */
+  /** Importación con asiento: ID de la cuenta de Otros Tributos. */
   cuentaOt?: string;
+  /** Solo Compras (CC-F6-05b): ID de la cuenta de la Forma de pago. */
+  formaDePago?: string;
+  /** Solo Compras (CC-F6-05b): «Corporativo», «SK» o «LR» (nunca cambia el asiento). */
+  asignacion?: string;
 }
 
-export const EDICION_KEYS = ["mesDevengado", "proyecto", "unidadNegocio", "categoria", "socio", "observaciones", "cuenta", "cuentaOt"] as const;
+export const EDICION_KEYS = ["mesDevengado", "proyecto", "unidadNegocio", "categoria", "socio", "observaciones", "cuenta", "cuentaOt", "formaDePago", "asignacion"] as const;
 export const OBSERVACIONES_MAX = 2000;
 
 export interface ProyectoCtx {
@@ -120,13 +140,15 @@ export interface Contexto {
   categoriaVentasPorDefecto: { nombre: string | null; id: string | null };
   /** Solo la vista previa / confirmación de la importación de Ventas (CC-F6-04b, Admin). */
   contable?: ContextoContableVentas;
+  /** Solo la vista previa / confirmación de la importación de Compras (CC-F6-05b, Admin). */
+  contableCompras?: ContextoContableCompras;
 }
 
 export interface Resumen {
   total: number;
   nuevas: number;
   yaImportadas: number;
-  /** Ventas: ya creadas sin asiento Vigente (se reparan al confirmar). */
+  /** Ventas y Compras: ya creadas sin asiento Vigente (se reparan al confirmar). */
   faltaAsiento: number;
   duplicadas: number;
   conError: number;

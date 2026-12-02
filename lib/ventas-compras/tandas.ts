@@ -34,6 +34,8 @@ export interface ResultadoTanda {
   pendientes?: number;
   /** El log de la sincronización no se pudo actualizar (aviso, no error). */
   avisoRegistro?: string;
+  /** Compras (CC-F6-05b): proveedores creados por esta tanda. */
+  proveedoresCreados?: { nombre: string; cuit: string }[];
 }
 
 export type RespuestaTanda = { ok: true; data: ResultadoTanda } | { ok: false; error: string };
@@ -67,6 +69,8 @@ export interface ResumenTandas {
   pendientesArchivo: number | null;
   /** Avisos no bloqueantes de las tandas (sin repetir). */
   avisos: string[];
+  /** Compras (CC-F6-05b): proveedores creados por las tandas que salieron bien. */
+  proveedoresCreados: { nombre: string; cuit: string }[];
 }
 
 /** Texto de progreso en es-AR. */
@@ -95,6 +99,7 @@ export async function confirmarEnTandas<T>(
     yaEstaban: 0,
     pendientesArchivo: null,
     avisos: [],
+    proveedoresCreados: [],
     restantes: [],
   };
   let desde = 1;
@@ -121,6 +126,7 @@ export async function confirmarEnTandas<T>(
     resumen.yaEstaban += (r.data.yaImportadas ?? 0) + (r.data.yaTeniaAsiento ?? 0);
     resumen.pendientesArchivo = typeof r.data.pendientes === "number" ? r.data.pendientes : null;
     if (r.data.avisoRegistro && !resumen.avisos.includes(r.data.avisoRegistro)) resumen.avisos.push(r.data.avisoRegistro);
+    resumen.proveedoresCreados.push(...(r.data.proveedoresCreados ?? []));
     desde += tanda.length;
   }
   return resumen;

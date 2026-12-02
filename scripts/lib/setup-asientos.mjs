@@ -407,7 +407,20 @@ export async function revisarDatos(request, baseId, schemaSource, ahora) {
     .map((r) => ({ id: r.id, clave: typeof r.fields?.[VF.claveArca] === "string" ? r.fields[VF.claveArca] : "", conCuenta: true, facturas: idsOf(r.fields?.[VF.comprobantesEmitidos]) }));
   const facturasSinAsiento = ventasSinAsientoVigente(deFactura, asientos).map((v) => ({ id: v.id, clave: v.clave, facturas: v.facturas }));
   const ventasDescuadradas = await ventasQueNoCoinciden(request, baseId, schemaSource, registrosVentas, asientos, lineas, DATOS);
-  return { ...detectarInconsistencias(asientos, lineas, ahora), ventasSinAsiento, facturasSinAsiento, ventasDescuadradas, asientos: asientos.length, lineas: lineas.length };
+  // CC-F6-05b: Compras de la importación con asiento («Categoría cuenta») sin asiento Vigente. Las viejas
+  // (sin «Categoría cuenta») nunca cuentan. Misma regla que Ventas, con el link «Compra» del asiento.
+  const CT = schemaTable("compras", schemaSource);
+  const CF = CT.fields;
+  const compras = (await readRecords(request, baseId, CT.id, [CF.claveArca, CF.categoriaCuenta])).map((r) => ({
+    id: r.id,
+    clave: typeof r.fields?.[CF.claveArca] === "string" ? r.fields[CF.claveArca] : "",
+    conCuenta: idsOf(r.fields?.[CF.categoriaCuenta]).length > 0,
+  }));
+  const comprasSinAsiento = ventasSinAsientoVigente(
+    compras,
+    asientos.map((a) => ({ estado: a.estado, venta: a.compra })),
+  ).map((c) => ({ id: c.id, clave: c.clave }));
+  return { ...detectarInconsistencias(asientos, lineas, ahora), ventasSinAsiento, facturasSinAsiento, ventasDescuadradas, comprasSinAsiento, asientos: asientos.length, lineas: lineas.length };
 }
 
 /**
@@ -582,7 +595,8 @@ export async function setupAsientos({
   for (const id of datos.borradores) log(`⚠ Borrador huérfano (no Vigente, sin vincular, de más de 10 minutos): ${id}`);
   for (const id of datos.lineasSueltas) log(`⚠ Línea de asiento sin asiento: ${id}`);
   for (const id of datos.lineasColgadas) log(`⚠ Línea de asiento que apunta a un asiento que no existe: ${id}`);
-  if (hayErrores(datos) || datos.ventasSinAsiento.length > 0 || datos.facturasSinAsiento.length > 0 || datos.ventasDescuadradas.length > 0) {
+  const comprasSinAsiento = datos.comprasSinAsiento ?? [];
+  if (hayErrores(datos) || datos.ventasSinAsiento.length > 0 || datos.facturasSinAsiento.length > 0 || datos.ventasDescuadradas.length > 0 || comprasSinAsiento.length > 0) {
     if (datos.facturasSinAsiento.length > 0) {
       error(`✖ Ventas de una Factura A emitida sin asiento Vigente (falta la cuenta; un Admin la elige en Ventas › editar, o «Completar registro» con la «Cuenta de ingresos por defecto»):`);
       for (const v of datos.facturasSinAsiento) error(`  - ${v.id} · Clave ARCA ${v.clave || "(vacía)"} · factura ${v.facturas.join(", ")}`);
@@ -594,6 +608,10 @@ export async function setupAsientos({
     if (datos.ventasSinAsiento.length > 0) {
       error(`✖ Ventas con «Categoría cuenta» y sin asiento Vigente (una importación que no terminó; reimportar el archivo las muestra «Falta asiento» y las repara):`);
       for (const v of datos.ventasSinAsiento) error(`  - ${v.id} · Clave ARCA ${v.clave || "(vacía)"}`);
+    }
+    if (comprasSinAsiento.length > 0) {
+      error(`✖ Compras con «Categoría cuenta» y sin asiento Vigente (una importación que no terminó; reimportar el archivo las muestra «Falta asiento» y las repara):`);
+      for (const c of comprasSinAsiento) error(`  - ${c.id} · Clave ARCA ${c.clave || "(vacía)"}`);
     }
     if (datos.duplicados.length > 0) {
       error(`✖ Orígenes con más de un asiento Vigente (del más viejo al más nuevo; reconciliarOrigen deja el más nuevo sano y, si ninguno es sano, no toca nada):`);
@@ -608,6 +626,6 @@ export async function setupAsientos({
     return 1;
   }
   const avisos = datos.borradores.length + datos.lineasSueltas.length + datos.lineasColgadas.length;
-  log(`✔ Datos: ${datos.asientos} asientos y ${datos.lineas} líneas; ningún origen con más de un asiento Vigente, todos los Vigentes con origen, 2 o más líneas y Debe = Haber, ninguna Venta con «Categoría cuenta» o de una Factura A sin asiento Vigente y todas las que lo tienen coinciden con su asiento${avisos > 0 ? " (hay avisos arriba)" : ""}.`);
+  log(`✔ Datos: ${datos.asientos} asientos y ${datos.lineas} líneas; ningún origen con más de un asiento Vigente, todos los Vigentes con origen, 2 o más líneas y Debe = Haber, ninguna Venta con «Categoría cuenta» o de una Factura A sin asiento Vigente y todas las que lo tienen coinciden con su asiento; ninguna Compra con «Categoría cuenta» sin asiento Vigente${avisos > 0 ? " (hay avisos arriba)" : ""}.`);
   return 0;
 }

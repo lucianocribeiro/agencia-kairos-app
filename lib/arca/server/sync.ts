@@ -10,7 +10,7 @@ import { parseCuit } from "@/lib/cuit";
 import { getEnv } from "@/lib/env";
 import { daysBetween, displayDate, isIsoDate, todayInBuenosAires } from "@/lib/horas/dates";
 import type { Kind } from "@/lib/ventas-compras/columns";
-import { confirmSheet, estadoDeClavesVentas, previewSheet } from "@/lib/ventas-compras/server/service";
+import { confirmSheet, estadoDeClaves, previewSheet } from "@/lib/ventas-compras/server/service";
 import type { Preview, ResultadoImportacion } from "@/lib/ventas-compras/types";
 import { AFIP_SDK_MESSAGES, AfipSdkClient, AfipSdkError, afipSdkErrorResponse } from "./afipsdk";
 import type { ArcaConfig } from "./config";
@@ -269,11 +269,10 @@ export async function confirmSync(kind: Kind, user: SessionUser, body: Record<st
   if (owner) return owner;
   const sync = rec!;
   if (sync.tipo !== kind) return fail(400, PAYLOAD_MESSAGES.otraSincronizacion);
-  // Ventas (CC-F6-04b-FIX2): un reintento después de perder la respuesta de la última tanda llega con el
-  // log ya «Importada»: se acepta si TODAS sus claves ya están en la base (200 con `yaImportadas`, sin
-  // escribir nada, ni el log); si alguna se importaría, 409 como siempre.
-  const reintentoCerrada = kind === "ventas" && sync.estado === "Importada";
-  if (sync.estado === "Importada" && !reintentoCerrada) return fail(409, SYNC_MESSAGES.importada);
+  // Ventas (CC-F6-04b-FIX2) y Compras (CC-F6-05b): un reintento después de perder la respuesta de la
+  // última tanda llega con el log ya «Importada»: se acepta si TODAS sus claves ya están en la base (200
+  // con `yaImportadas`, sin escribir nada, ni el log); si alguna se importaría, 409 como siempre.
+  const reintentoCerrada = sync.estado === "Importada";
   if (sync.estado !== "Lista para revisar" && !reintentoCerrada) return fail(409, SYNC_MESSAGES.noLista);
 
   const verified = verifyPayload(getEnv().SESSION_SECRET, payload, { syncId, tabla: kind, userId: user.id }, now.getTime());
@@ -290,35 +289,30 @@ export async function confirmSync(kind: Kind, user: SessionUser, body: Record<st
 
   const { clavesArchivo, ...r } = result.data;
   if (reintentoCerrada) return { ok: true, data: r };
-  if (kind === "ventas") return { ok: true, data: await registrarTandaVentas(syncId, r, clavesArchivo) };
-  await updateSyncQuiet(syncId, {
-    estado: "Importada",
-    finalizada: new Date(),
-    counts: { importadas: r.importadas, yaImportadas: r.omitidas.yaImportadas, duplicadas: r.omitidas.duplicadasEnArchivo, conError: r.conError.length },
-  });
-  return { ok: true, data: r };
+  return { ok: true, data: await registrarTanda(kind, syncId, r, clavesArchivo) };
 }
 
 export const SYNC_REGISTRO_MESSAGES = {
   noActualizado: "No se pudo actualizar el registro de la sincronización; las ventas se importaron.",
+  noActualizadoCompras: "No se pudo actualizar el registro de la sincronización; las compras se importaron.",
 } as const;
 
 /**
- * Ventas, después de una tanda que salió bien (CC-F6-04b-FIX, B1 y M1). «Importadas» del log = Claves del
+ * Ventas (y Compras desde CC-F6-05b), después de una tanda que salió bien (CC-F6-04b-FIX, B1 y M1). «Importadas» del log = Claves del
  * payload firmado que están en la base con asiento Vigente (se RECALCULA, nunca se suma: dos
  * confirmaciones a la vez convergen). El log pasa a «Importada» solo si no queda ninguna Clave del payload
  * sin importar ni «Falta asiento»; si no, sigue «Lista para revisar» y la respuesta lleva `pendientes`.
  * Después de escribir se vuelve a contar: si otra confirmación cambió la base en el medio, se reescribe
  * (hasta 3 pasadas). Si el log no se puede actualizar, la importación NO se vuelve error: aviso.
  */
-async function registrarTandaVentas(syncId: string, r: ResultadoImportacion, claves: ReadonlySet<string> | undefined): Promise<ResultadoImportacion> {
-  const aviso = (): ResultadoImportacion => ({ ...r, avisoRegistro: SYNC_REGISTRO_MESSAGES.noActualizado });
+async function registrarTanda(kind: Kind, syncId: string, r: ResultadoImportacion, claves: ReadonlySet<string> | undefined): Promise<ResultadoImportacion> {
+  const aviso = (): ResultadoImportacion => ({ ...r, avisoRegistro: kind === "ventas" ? SYNC_REGISTRO_MESSAGES.noActualizado : SYNC_REGISTRO_MESSAGES.noActualizadoCompras });
   if (!claves) return aviso();
   let anterior: { conAsiento: number; pendientes: number } | null = null;
   for (let pasada = 0; pasada < 3; pasada++) {
     let estado: { conAsiento: number; pendientes: number };
     try {
-      estado = await estadoDeClavesVentas(claves);
+      estado = await estadoDeClaves(kind, claves);
     } catch {
       console.error("[arca] No se pudo contar lo importado de la sincronización", { id: syncId });
       return anterior ? { ...r, pendientes: anterior.pendientes } : aviso();

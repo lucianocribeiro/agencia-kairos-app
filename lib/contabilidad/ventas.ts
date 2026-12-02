@@ -27,11 +27,12 @@
  * nunca se toma 1 por defecto en USD). Si no, error y ninguna línea.
  */
 import { toCents } from "@/lib/ventas-compras/money";
-import { esPesos, type Evaluacion } from "@/lib/ventas-compras/rules";
+import type { Evaluacion } from "@/lib/ventas-compras/rules";
 import type { FilaBase } from "@/lib/ventas-compras/types";
 
 import { validarAsiento, type CuentaContable, type Linea, type MonedaLinea, type Origen, type ReglaAsiento } from "./asientos";
 import { CUENTAS_SISTEMA } from "./cuentas-sistema";
+import { monedaDeComprobante, monedaYTcDeComprobante } from "./moneda-comprobante";
 import { rubroDe } from "./plan-de-cuentas";
 
 export const VENTAS_CONTABLE_MESSAGES = {
@@ -89,11 +90,7 @@ export const cuentasOtrosTributosVentas = <C extends CuentaContable>(cuentas: re
 const formatearTc = (tc: number) => String(tc).replace(".", ",");
 
 /** Moneda de la venta para el asiento: pesos («$», «PES» o vacío) → ARS; «DOL», «USD», «U$S», «US$» → USD; otra → null. */
-export function monedaDeVenta(moneda: unknown): MonedaLinea | null {
-  if (esPesos(moneda)) return "ARS";
-  const m = String(moneda ?? "").trim().toUpperCase();
-  return ["DOL", "USD", "U$S", "US$"].includes(m) ? "USD" : null;
-}
+export const monedaDeVenta = (moneda: unknown): MonedaLinea | null => monedaDeComprobante(moneda);
 
 /**
  * Moneda y TC de la venta, coherentes entre sí (CC-F6-04a-FIX, hallazgo F6-04a-01). La importación
@@ -107,17 +104,8 @@ export function monedaDeVenta(moneda: unknown): MonedaLinea | null {
  * Un TC que no es un número finito cuenta como ausente.
  */
 export function monedaYTcDeVenta(moneda: unknown, tipoCambio: unknown): { moneda: MonedaLinea; tc: number } | { error: string } {
-  const M = VENTAS_CONTABLE_MESSAGES;
-  const texto = String(moneda ?? "").trim();
-  const tc = typeof tipoCambio === "number" && Number.isFinite(tipoCambio) ? tipoCambio : null;
-  const m = monedaDeVenta(moneda);
-  if (m === null) return { error: M.monedaNoSoportada(texto) };
-  if (m === "ARS") {
-    if (tc === null || tc === 1) return { moneda: "ARS", tc: 1 };
-    return { error: texto === "" ? M.sinMonedaConTc(tc) : M.pesosConTc(texto, tc) };
-  }
-  if (tc === null || tc <= 0) return { error: M.usdSinTc };
-  return { moneda: "USD", tc };
+  // La lógica es la de `monedaYTcDeComprobante` (compartida con Compras, CC-F6-05a); acá solo los mensajes.
+  return monedaYTcDeComprobante(moneda, tipoCambio, VENTAS_CONTABLE_MESSAGES);
 }
 
 // ── Armado del asiento ───────────────────────────────────────────────────────

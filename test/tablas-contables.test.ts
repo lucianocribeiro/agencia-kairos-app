@@ -30,7 +30,7 @@ const camposDe = (key: (typeof CONTABLE_TABLES)[number]) => Object.values(TABLES
 const TODOS = [...new Set([...CONTABLE_TABLES.flatMap(camposDe), ...CONTABLE_INVERSE_FIELDS, ...CONTABLE_LINK_FIELDS])];
 /** Las tablas existentes que recibieron un inverso → sus claves en schema.ts. */
 const INVERSOS_EN_EXISTENTES = {
-  planDeCuentas: ["lineasDeAsiento", "ventasCategoria", "ventasOtrosTributos"],
+  planDeCuentas: ["lineasDeAsiento", "ventasCategoria", "ventasOtrosTributos", "comprasCategoria", "comprasFormaDePago", "comprasOtrosTributos"],
   ventas: ["asientos", "aplicaciones"],
   compras: ["asientos", "aplicaciones"],
   tesoreria: ["asientos", "aplicaciones"],
@@ -63,8 +63,8 @@ describe("tablas contables · schema.ts", () => {
     expect(Object.keys(TABLES.aplicaciones.fields).sort()).toEqual(["compra", "importeAplicado", "movimientoTesoreria", "venta"]);
   });
 
-  it("15 inversos registrados (13 de F6-02a y 2 de F6-04a en Plan de cuentas), cada uno en su tabla; de solo lectura; bloquean el borrado solo los de Clientes, Proveedores, Proyectos y UN", () => {
-    expect(CONTABLE_INVERSE_FIELDS).toHaveLength(15);
+  it("18 inversos registrados (13 de F6-02a, 2 de F6-04a y 3 de F6-05a en Plan de cuentas), cada uno en su tabla; de solo lectura; bloquean el borrado solo los de Clientes, Proveedores, Proyectos y UN", () => {
+    expect(CONTABLE_INVERSE_FIELDS).toHaveLength(18);
     for (const [table, keys] of Object.entries(INVERSOS_EN_EXISTENTES)) {
       for (const key of keys) {
         const id = (TABLES[table as keyof typeof INVERSOS_EN_EXISTENTES].fields as Record<string, string>)[key];
@@ -83,16 +83,24 @@ describe("tablas contables · schema.ts", () => {
     }
   });
 
-  it("CC-F6-04a: los 2 links contables de Ventas (a Plan de cuentas) son contables y escribibles (no de solo lectura ni referencias); sin campo «Asiento» nuevo", () => {
-    expect(CONTABLE_LINK_FIELDS).toEqual([TABLES.ventas.fields.categoriaCuenta, TABLES.ventas.fields.cuentaOtrosTributos]);
+  it("CC-F6-04a / CC-F6-05a: los 2 links contables de Ventas y los 3 de Compras (a Plan de cuentas) son contables y escribibles (no de solo lectura ni referencias); sin campo «Asiento» nuevo", () => {
+    const deVentas = [TABLES.ventas.fields.categoriaCuenta, TABLES.ventas.fields.cuentaOtrosTributos];
+    const deCompras = [TABLES.compras.fields.categoriaCuenta, TABLES.compras.fields.formaDePago, TABLES.compras.fields.cuentaOtrosTributos];
+    expect(CONTABLE_LINK_FIELDS).toEqual([...deVentas, ...deCompras]);
     const referencias = new Set<string>(Object.values(REFERENCE_FIELDS).flat());
     for (const id of CONTABLE_LINK_FIELDS) {
-      expect(FIELD_TABLE.get(id)).toBe(TABLES.ventas.id);
+      expect(FIELD_TABLE.get(id)).toBe((deVentas as string[]).includes(id) ? TABLES.ventas.id : TABLES.compras.id);
       expect(READ_ONLY_FIELDS.has(id)).toBe(false);
       expect(referencias.has(id)).toBe(false);
       expect(CONTABLE_INVERSE_FIELDS).not.toContain(id);
     }
     expect(Object.keys(TABLES.ventas.fields)).not.toContain("asiento");
+    expect(Object.keys(TABLES.compras.fields)).not.toContain("asiento");
+    // «Asignación» (CC-F6-05a) no es un link contable: es solo Admin (RESTRICTED_FIELDS) y se escribe.
+    expect(RESTRICTED_FIELDS.has(TABLES.compras.fields.asignacion)).toBe(true);
+    expect(CONTABLE_FIELDS.has(TABLES.compras.fields.asignacion)).toBe(false);
+    expect(READ_ONLY_FIELDS.has(TABLES.compras.fields.asignacion)).toBe(false);
+    expect(TABLES.compras.choices.asignacion).toEqual(["Corporativo", "SK", "LR"]);
     // Los inversos en Plan de cuentas no bloquean el borrado de una cuenta (lo hace bloqueoBorradoCuenta).
     expect(REFERENCE_FIELDS.planDeCuentas).toEqual([]);
   });

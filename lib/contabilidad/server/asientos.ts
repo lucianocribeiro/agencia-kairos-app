@@ -242,9 +242,9 @@ async function porOrigen<T>(ref: OrigenRef | null, fn: () => Promise<T>): Promis
 
 // ── Lecturas ────────────────────────────────────────────────────────────────
 
-const CAMPOS_CUENTA = [P.fields.codigo, P.fields.imputable, P.fields.estado, P.fields.moneda, P.fields.requiereUn, P.fields.requiereProyecto];
+export const CAMPOS_CUENTA = [P.fields.codigo, P.fields.imputable, P.fields.estado, P.fields.moneda, P.fields.requiereUn, P.fields.requiereProyecto];
 
-function toCuenta(r: AirtableRecord): CuentaContable {
+export function toCuenta(r: AirtableRecord): CuentaContable {
   const F = P.fields;
   return {
     id: r.id,

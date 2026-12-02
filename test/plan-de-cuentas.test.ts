@@ -213,7 +213,10 @@ describe("CUENTAS_SISTEMA", () => {
     expect(cuentasSistemaFaltantes(sin)).toEqual([CUENTAS_SISTEMA.proveedores, CUENTAS_SISTEMA.cajaB]);
     const sinCaja = cuentas.filter((c) => !c.codigo.startsWith(CUENTAS_SISTEMA.cajaYBancosPrefijo));
     expect(cuentasSistemaFaltantes(sinCaja)).toEqual([CUENTAS_SISTEMA.cajaYBancosPrefijo]);
-    expect(cuentasSistemaFaltantes([])).toEqual([...CODIGOS_SISTEMA, CUENTAS_SISTEMA.cajaYBancosPrefijo]);
+    // CC-F6-05a: también el prefijo del Activo No Corriente (Categoría posible de una Compra).
+    expect(cuentasSistemaFaltantes([])).toEqual([...CODIGOS_SISTEMA, CUENTAS_SISTEMA.cajaYBancosPrefijo, CUENTAS_SISTEMA.activoNoCorrientePrefijo]);
+    const sinNoCorriente = cuentas.filter((c) => !c.codigo.startsWith(CUENTAS_SISTEMA.activoNoCorrientePrefijo));
+    expect(cuentasSistemaFaltantes(sinNoCorriente)).toEqual([CUENTAS_SISTEMA.activoNoCorrientePrefijo]);
     expect(cuentasSistemaFaltantes([{ codigo: ` ${CUENTAS_SISTEMA.cajaB} ` }])).not.toContain(CUENTAS_SISTEMA.cajaB);
   });
 });
@@ -271,9 +274,9 @@ describe("Plan de cuentas · ABM", () => {
   it("config: tabla, todos los campos por ID, Código único, borrado bloqueado con líneas de asiento (CC-F6-02b)", async () => {
     const c = MAESTRO_CONFIGS[SLUG];
     expect(c.table).toBe("planDeCuentas");
-    // Todos los campos propios; los inversos «Líneas de asiento» (CC-F6-02a) y los de Ventas (CC-F6-04a) nunca entran al ABM.
-    const { lineasDeAsiento, ventasCategoria, ventasOtrosTributos, ...propios } = F;
-    for (const inverso of [lineasDeAsiento, ventasCategoria, ventasOtrosTributos]) expect(Object.values(c.fieldIds)).not.toContain(inverso);
+    // Todos los campos propios; los inversos «Líneas de asiento» (CC-F6-02a), los de Ventas (CC-F6-04a) y los de Compras (CC-F6-05a) nunca entran al ABM.
+    const { lineasDeAsiento, ventasCategoria, ventasOtrosTributos, comprasCategoria, comprasFormaDePago, comprasOtrosTributos, ...propios } = F;
+    for (const inverso of [lineasDeAsiento, ventasCategoria, ventasOtrosTributos, comprasCategoria, comprasFormaDePago, comprasOtrosTributos]) expect(Object.values(c.fieldIds)).not.toContain(inverso);
     expect(Object.values(c.fieldIds).sort()).toEqual(Object.values(propios).sort());
     expect(c.unique).toEqual(["codigo"]);
     expect(c.bloqueoDeBorrado).toBe(bloqueoBorradoCuenta);

@@ -86,13 +86,13 @@ export interface DiarioData {
   opciones: OpcionesDiario;
 }
 
-interface Maestros {
+export interface Maestros {
   refs: RefsDiario;
   opciones: OpcionesDiario;
 }
 
 /** Los Maestros que nombran las líneas y arman las opciones de los filtros (en paralelo). */
-async function cargarMaestros(): Promise<Maestros> {
+export async function cargarMaestros(): Promise<Maestros> {
   const client = getAirtableClient();
   const [cuentas, unidades, proyectos, clientes, proveedores] = await Promise.all([
     client.list(P.id, { fields: [P.fields.codigo, P.fields.nombre, P.fields.imputable] }),
@@ -130,7 +130,7 @@ async function cargarMaestros(): Promise<Maestros> {
 }
 
 /** Las líneas de un Maestro, por su link inverso «Líneas de asiento». Maestro inexistente → ninguna. */
-async function lineasDeMaestro(tableId: string, inverso: string, id: string | null): Promise<Set<string> | null> {
+export async function lineasDeMaestro(tableId: string, inverso: string, id: string | null): Promise<Set<string> | null> {
   if (!id) return null;
   const r = await getAirtableClient().get(tableId, id, { fields: [inverso] });
   return new Set(ids(r?.fields[inverso]));

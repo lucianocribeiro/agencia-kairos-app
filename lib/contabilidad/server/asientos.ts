@@ -20,7 +20,7 @@ import {
   type VinculosAsiento,
 } from "../asientos";
 import { elegirVigenteSano, esVigenteSano, type Candidato, type LineaEstado } from "../integridad";
-import { esFechaIso, inicioEjercicio, numerarAsientos, PARAM_CIERRE_EJERCICIO, parseCierreEjercicio } from "../numeracion";
+import { esFechaIso, inicioEjercicio, numerarAsientos, PARAM_CIERRE_EJERCICIO, parseCierreEjercicio, type CierreEjercicio } from "../numeracion";
 import { verificarMesAbierto } from "./cierre";
 
 /**
@@ -367,7 +367,7 @@ export interface RangoAsientos {
  * sin fecha siga siendo un error). La numeración es la misma que con la tabla entera: el número de un
  * asiento depende solo de los Vigentes anteriores de su ejercicio. Sin `rango`, igual que siempre.
  */
-export async function leerAsientosNumerados(rango?: RangoAsientos): Promise<{ ok: true; data: AsientoNumerado[] } | { ok: false; error: string }> {
+export async function leerAsientosNumerados(rango?: RangoAsientos): Promise<{ ok: true; data: AsientoNumerado[]; cierre: CierreEjercicio } | { ok: false; error: string }> {
   const client = getAirtableClient();
   const leerParametros = () => client.list(PARAM.id, { fields: [PARAM.fields.concepto, PARAM.fields.valor] });
   const cierreDe = (parametros: AirtableRecord[]) =>
@@ -395,9 +395,12 @@ export async function leerAsientosNumerados(rango?: RangoAsientos): Promise<{ ok
   const leidos = asientos.map(toAsiento);
   const numeros = numerarAsientos(leidos, cierre ?? "");
   if (!numeros.ok) return numeros;
+  // numerarAsientos ya validó el Parámetro: acá no puede fallar (CC-F6-03b lo devuelve para los saldos).
+  const cierreOk = parseCierreEjercicio(cierre ?? "");
+  if (!cierreOk.ok) return cierreOk;
   const data = leidos.map((a) => ({ ...a, numero: numeros.data.get(a.id)?.numero ?? null, ejercicio: numeros.data.get(a.id)?.ejercicio ?? null }));
   data.sort((a, b) => ((a.fecha ?? "") !== (b.fecha ?? "") ? ((a.fecha ?? "") < (b.fecha ?? "") ? -1 : 1) : Date.parse(a.createdTime) - Date.parse(b.createdTime) || (a.id < b.id ? -1 : 1)));
-  return { ok: true, data };
+  return { ok: true, data, cierre: cierreOk.data };
 }
 
 // ── Convergencia ────────────────────────────────────────────────────────────

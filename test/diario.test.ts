@@ -599,8 +599,9 @@ function textoDe(node: unknown): string {
 describe("Contabilidad · solo Admin", () => {
   const endpoints = Object.entries(ROUTES).flatMap(([file, mod]) => HTTP.filter((m) => typeof mod[m] === "function").map((m) => ({ file, method: m })));
 
-  it("las rutas son exactamente GET diario, GET diario/excel y GET asientos/[id]", () => {
-    expect(endpoints.map((e) => `${e.method} ${e.file}`).sort()).toEqual([`GET ${EXCEL}`, `GET ${LISTA}`, `GET ${UNO}`].sort());
+  it("las rutas son exactamente GET diario, diario/excel, asientos/[id], mayores, mayores/excel, balance y balance/excel (todas GET)", () => {
+    const extra = ["mayores", "mayores/excel", "balance", "balance/excel"].map((r) => `GET /app/api/admin/contabilidad/${r}/route.ts`);
+    expect(endpoints.map((e) => `${e.method} ${e.file}`).sort()).toEqual([`GET ${EXCEL}`, `GET ${LISTA}`, `GET ${UNO}`, ...extra].sort());
   });
 
   it.each(endpoints)("$method $file: Empleado y Cliente → 403 (no-store) sin leer asientos; sin sesión → 401", async ({ file, method }) => {
@@ -638,14 +639,12 @@ describe("Contabilidad · solo Admin", () => {
     expect(writes()).toEqual([]);
   });
 
-  it("menú: «Contabilidad» solo en Admin, con Diario como único hijo (sin links muertos) y una página por link", () => {
+  it("menú: «Contabilidad» solo en Admin, con Diario, Mayores y Balance (sin links muertos) y una página por link", () => {
     const grupo = NAV_BY_ROLE.Admin.find((i) => i.label === "Contabilidad");
     expect(grupo).toMatchObject({ href: "/contabilidad" });
-    expect(grupo && "children" in grupo && grupo.children.map((c) => c.href)).toEqual(["/contabilidad/diario"]);
-    expect(CONTABILIDAD_NAV.map((c) => c.label)).toEqual(["Diario"]);
+    expect(grupo && "children" in grupo && grupo.children.map((c) => c.href)).toEqual(["/contabilidad/diario", "/contabilidad/mayores", "/contabilidad/balance"]);
+    expect(CONTABILIDAD_NAV.map((c) => c.label)).toEqual(["Diario", "Mayores", "Balance"]);
     for (const role of ["Empleado", "Cliente"] as const) expect(JSON.stringify(NAV_BY_ROLE[role])).not.toContain("/contabilidad");
     for (const href of ["/contabilidad", ...CONTABILIDAD_NAV.map((c) => c.href)]) expect(existsSync(join(ROOT, "app/(admin)", href, "page.tsx")), href).toBe(true);
-    expect(existsSync(join(ROOT, "app/(admin)/contabilidad/mayores"))).toBe(false);
-    expect(existsSync(join(ROOT, "app/(admin)/contabilidad/balance"))).toBe(false);
   });
 });

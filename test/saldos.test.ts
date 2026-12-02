@@ -869,3 +869,98 @@ describe("FIX · códigos repetidos en el Plan de cuentas (falla cerrado)", () =
     expect(res.ok).toBe(true);
   });
 });
+
+// ── CC-F6-03b-FIX2 ──────────────────────────────────────────────────────────
+
+describe("FIX2 · USD sin importe original válido (nulo, ausente, no finito o ≤ 0)", () => {
+  const linea = (moneda: string | null, original: number | null | undefined) => ({ cuenta: "c", fecha: "2026-07-02", debe: C(10), haber: 0, moneda, original: original as number | null });
+  const cuentasUsd = [{ id: "c", codigo: "1.1.1.02", nombre: "Caja USD", imputable: true, moneda: "USD", regularizadora: false, rubroEr: null }];
+  const acumular = (m: ReturnType<typeof linea>) => saldos.acumularSaldos(cuentasUsd, [m], { desde: "2026-07-01", hasta: "2026-07-31" }, { mes: 6, dia: 30 });
+
+  it.each([
+    ["USD 0", "USD", 0, true],
+    ["USD negativo", "USD", C(-1), true],
+    ["USD NaN", "USD", Number.NaN, true],
+    ["USD Infinity", "USD", Number.POSITIVE_INFINITY, true],
+    ["USD null", "USD", null, true],
+    ["USD undefined", "USD", undefined, true],
+    ["USD positivo válido", "USD", C(1), false],
+    ["ARS con original", "ARS", C(10), false],
+    ["sin moneda original", null, C(10), false],
+  ] as const)("%s: esUsdSinOriginal = %s, ARS suma siempre", (_n, moneda, original, sin) => {
+    const m = linea(moneda, original);
+    expect(saldos.esUsdSinOriginal(m)).toBe(sin);
+    const ac = acumular(m);
+    expect(ac.porCuenta.get("c")!.debe).toBe(C(10));
+    expect(ac.porCuenta.get("c")!.usdPeriodo).toBe(moneda === "USD" && !sin ? C(1) : 0);
+    expect(ac.usdSinOriginal.get("c") ?? 0).toBe(sin ? 1 : 0);
+    expect(saldos.usdDeLinea(m)).toBe(moneda === "USD" && !sin ? C(1) : 0);
+  });
+
+  it("comportamiento que se mantiene: sin moneda original o ARS con original → suman en ARS, nada en USD, sin aviso", () => {
+    for (const m of [linea(null, C(10)), linea("ARS", C(10))]) {
+      const ac = acumular(m);
+      expect([ac.porCuenta.get("c")!.debe, ac.porCuenta.get("c")!.usdPeriodo, ac.usdSinOriginal.size]).toEqual([C(10), 0, 0]);
+    }
+  });
+
+  const aviso = () => saldos.BALANCE_MESSAGES.usdSinOriginal([{ etiqueta: "1.1.1.02 QA Banco USD", lineas: 1 }]);
+  it.each([["0", 0], ["negativo", -1]] as const)("original USD %s: ARS y los 3 controles la incluyen, USD la excluye, aviso en pantalla y en el pie (Balance y Mayor)", async (_n, original) => {
+    base();
+    asiento("2026-08-15", [{ cuenta: ids.bancoUsd, debe: 500, moneda: "USD", original, tc: 1050 }, { cuenta: ids.caja, haber: 500 }]);
+    const d = await balance();
+    expect(celda(d.sumasYSaldos, "1.1.1.02", "debe")).toBe(C(1550));
+    expect(celda(d.sumasYSaldos, "1.1.1.02", "saldoUsd")).toBe(C(1));
+    expect(celda(d.situacion, "1.1.1.02", "importe")).toBe(C(1550));
+    expect(celda(d.situacion, "1.1.1.02", "saldoUsd")).toBe(C(1));
+    expect(d.controles.map((c) => [c.clave, c.ok])).toEqual([["debeHaber", true], ["saldos", true], ["patrimonio", true]]);
+    expect(d.avisos).toContain(aviso());
+    const m = await mayor(ids.bancoUsd);
+    expect(m.total!.celdas[col(m.columnas, "debe")]).toBe(C(1550));
+    expect(m.movimientos.map((f) => f.celdas[col(m.columnas, "saldoUsd")])).toEqual([C(1), C(1)]);
+    expect(m.avisos).toEqual([aviso()]);
+    await loginAs(ids.admin);
+    const b = await filasExcel(await call(R("balance/excel"), "/api/admin/contabilidad/balance/excel?desde=2026-07-01&hasta=2026-08-31"));
+    expect(b.indexOf(aviso())).toBeGreaterThan(b.lastIndexOf("Total"));
+    const mx = await filasExcel(await call(R("mayores/excel"), `/api/admin/contabilidad/mayores/excel?cuenta=${ids.bancoUsd}&desde=2026-07-01&hasta=2026-08-31`));
+    expect(mx.slice(-2)).toEqual([saldos.PIE_MESSAGES.avisos, aviso()]);
+  });
+});
+
+describe("FIX2 · orden: plan antes de «Elegí una cuenta»", () => {
+  it("Excel del Mayor sin cuenta y con códigos repetidos → 409 (no 400), como las otras tres entradas", async () => {
+    base();
+    seedCuenta("1.1.1.01", "QA Caja repetida");
+    const msg = saldos.BALANCE_MESSAGES.codigosDuplicados(["1.1.1.01"]);
+    await loginAs(ids.admin);
+    for (const r of ["mayores/excel", "mayores", "balance", "balance/excel"]) {
+      const res = await call(R(r), `/api/admin/contabilidad/${r}`);
+      expect([r, res.status, (await res.json()).error]).toEqual([r, 409, msg]);
+    }
+    expect(await cargarMayor(mayores.queryMayor(() => null), "todo", NOW)).toEqual({ ok: false, status: 409, error: msg });
+  });
+
+  it("sin repetidos y sin cuenta → sigue el 400 «Elegí una cuenta», con una sola lectura (el plan)", async () => {
+    base();
+    const antes = fake.calls.length;
+    expect(await cargarMayor(mayores.queryMayor(() => null), "todo", NOW)).toEqual({ ok: false, status: 400, error: mayores.MAYORES_MESSAGES.sinCuenta });
+    expect(fake.calls.slice(antes).map((c) => c.tableId)).toEqual([P.id]);
+    await loginAs(ids.admin);
+    const res = await call(R("mayores/excel"), "/api/admin/contabilidad/mayores/excel");
+    expect([res.status, (await res.json()).error]).toEqual([400, mayores.MAYORES_MESSAGES.sinCuenta]);
+  });
+});
+
+describe("FIX2 · título sin imputables debajo", () => {
+  it("tieneMayor false, no se ofrece y la API responde 400", async () => {
+    base();
+    const cta = (id: string, codigo: string, imputable = true) => ({ id, codigo, nombre: codigo, imputable, moneda: "ARS", regularizadora: false, rubroEr: null });
+    const cuentas = [cta("t", "1.3", false), cta("t2", "1.3.1", false), cta("a", "1.1.1.01")];
+    expect(mayores.tieneMayor(cuentas[0], cuentas)).toBe(false);
+    expect(mayores.validarCuentaMayor("t", cuentas)).toEqual({ ok: false, error: mayores.MAYORES_MESSAGES.noImputable });
+    const sin = await mayor("", {});
+    expect(sin.opciones.cuentas.map((o) => o.value)).not.toContain(ids.hoja);
+    const res = await cargarMayor(mayores.queryMayor((k) => ({ cuenta: ids.hoja })[k as "cuenta"] ?? null), "pagina", NOW);
+    expect(res).toEqual({ ok: false, status: 400, error: mayores.MAYORES_MESSAGES.noImputable });
+  });
+});

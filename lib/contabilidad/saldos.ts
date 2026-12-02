@@ -112,11 +112,17 @@ export interface Periodo {
 
 export const esCuentaUsd = (c: Pick<CuentaSaldos, "moneda">) => c.moneda === "USD";
 
-/** ¿Línea en USD sin un importe original finito? (suma en ARS, no en USD, y se avisa) */
-export const esUsdSinOriginal = (m: Pick<MovimientoSaldos, "moneda" | "original">) => m.moneda === "USD" && (m.original === null || !Number.isFinite(m.original));
+/**
+ * ¿Línea en USD sin un importe original válido? Nulo, ausente, no finito o ≤ 0: suma en ARS (en todos los
+ * totales y controles), queda afuera de todo saldo USD y se avisa. EL ÚNICO predicado de esto: lo usan
+ * `usdDeLinea` (Sumas y saldos, Situación patrimonial y Mayor) y los conteos del aviso. Las líneas que no
+ * son USD (sin moneda o ARS) no cambian: suman en ARS, nada en USD, sin aviso.
+ */
+export const esUsdSinOriginal = (m: { moneda: string | null; original?: number | null }) =>
+  m.moneda === "USD" && !(typeof m.original === "number" && Number.isFinite(m.original) && m.original > 0);
 
-/** Saldo en USD de una línea en USD (Debe → +, Haber → −); 0 si no es USD o no tiene importe original. */
-export function usdDeLinea(m: Pick<MovimientoSaldos, "debe" | "haber" | "moneda" | "original">): number {
+/** Saldo en USD de una línea en USD (Debe → +, Haber → −); 0 si no es USD o no tiene un importe original válido. */
+export function usdDeLinea(m: { debe: number; haber: number; moneda: string | null; original?: number | null }): number {
   if (m.moneda !== "USD" || esUsdSinOriginal(m)) return 0;
   return m.debe > 0 ? m.original! : -m.original!;
 }

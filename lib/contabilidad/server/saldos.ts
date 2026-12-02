@@ -346,7 +346,13 @@ export async function cargarMayor(q: QueryMayor, alcance: "pagina" | "todo" = "p
   if (!parsed.ok) return { ok: false, status: 400, error: parsed.error };
   const { range } = resolved;
   const { filtros } = parsed;
-  if (!filtros.cuenta && alcance === "todo") return { ok: false, status: 400, error: MAYORES_MESSAGES.sinCuenta };
+  if (!filtros.cuenta && alcance === "todo") {
+    // El plan se valida ANTES de «Elegí una cuenta»: con códigos repetidos, 409 primero (como Balance y Mayores).
+    // Es la única lectura de este camino.
+    const plan = await leerPlanSaldos(false);
+    if (!plan.ok) return plan;
+    return { ok: false, status: 400, error: MAYORES_MESSAGES.sinCuenta };
+  }
 
   const T = TABLES;
   const [numerados, plan, maestros, un, proyecto, cliente, proveedor] = await Promise.all([

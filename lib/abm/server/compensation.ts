@@ -113,6 +113,56 @@ export class Compensation {
     for (const id of ids) this.#ids.delete(id);
   }
 
+  /**
+   * Saca registros creados del rollback SIN borrarlos (p. ej. una Venta cuyo asiento no se pudo sacar:
+   * borrarla dejaría un asiento colgando). Quedan a cargo de quien llama (log, verificación).
+   */
+  forgetCreated(tableId: string, ids: readonly string[]): void {
+    const keep = new Set(ids);
+    for (const step of this.#undo) {
+      if (step.kind === "delete" && step.tableId === tableId) step.ids = step.ids.filter((id) => !keep.has(id));
+    }
+  }
+
+  /**
+   * Borra registros creados por esta transacción y VERIFICA cada uno releyéndolo por ID; los que siguen
+   * (o no se pudieron releer) se reintentan una vez y se vuelven a verificar. Nunca traga el resultado:
+   * devuelve los IDs que no se pudo confirmar que se borraron. Al volver, ninguno sigue en el rollback.
+   * `campo`: un ID de campo de esa tabla para la relectura (el cliente rechaza `fields: []`).
+   */
+  async discardVerified(tableId: string, ids: readonly string[], campo: string): Promise<string[]> {
+    if (ids.length === 0) return [];
+    const client = getAirtableClient();
+    const presentes = async (candidatos: readonly string[]) => {
+      const out: string[] = [];
+      for (const id of candidatos) {
+        try {
+          if (await client.get(tableId, id, { fields: [campo] })) out.push(id);
+        } catch {
+          out.push(id); // no se pudo verificar: cuenta como presente
+        }
+      }
+      return out;
+    };
+    try {
+      await client.delete(tableId, ids);
+    } catch {
+      // se verifica abajo
+    }
+    let quedan = await presentes(ids);
+    if (quedan.length > 0) {
+      try {
+        await client.delete(tableId, quedan);
+      } catch {
+        // se verifica abajo
+      }
+      quedan = await presentes(quedan);
+    }
+    this.forgetCreated(tableId, ids);
+    for (const id of ids) if (!quedan.includes(id)) this.#ids.delete(id);
+    return quedan;
+  }
+
   /** Anota un registro creado por otro módulo (p. ej. credentials.ts). */
   created(tableId: string, id: string): void {
     this.#undo.push({ kind: "delete", tableId, ids: [id] });

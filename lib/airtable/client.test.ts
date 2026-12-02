@@ -70,7 +70,9 @@ describe("AirtableClient.list", () => {
 
   it("exige `fields` con IDs de la tabla", async () => {
     const { client, fetchMock } = setup([]);
-    await expect(client.list(U.id, { fields: [] })).rejects.toMatchObject({ code: "invalid_input" });
+    await expect(client.list(U.id, { fields: [] })).rejects.toMatchObject({ code: "invalid_input", message: "Indicá al menos un campo en `fields`" });
+    // get pasa por list: tampoco acepta una lista vacía (CC-F6-04b-FIX2: discardVerified la usaba).
+    await expect(client.get(U.id, "recAAAAAAAAAAAAAA", { fields: [] })).rejects.toMatchObject({ code: "invalid_input", message: "Indicá al menos un campo en `fields`" });
     await expect(client.list(U.id, { fields: ["Nombre"] })).rejects.toMatchObject({ code: "invalid_input" });
     await expect(client.list(U.id, { fields: [H.fields.tarea] })).rejects.toMatchObject({ code: "invalid_input" });
     await expect(client.list("Usuarios", { fields: [U.fields.nombre] })).rejects.toMatchObject({ code: "invalid_input" });

@@ -118,6 +118,7 @@ export interface Deps {
 }
 
 export type CodigoError =
+  | "noVinculado"
   | "validacion"
   | "vinculos"
   | "mesCerrado"
@@ -148,6 +149,7 @@ export const ASIENTO_SERVER_MESSAGES = {
   sinAsiento: "Este registro no tiene un asiento vigente para regenerar.",
   origenDistinto: "El asiento nuevo tiene que estar vinculado con el mismo registro de origen.",
   concurrente: "Otra operación cambió este registro al mismo tiempo. Recargá y probá de nuevo.",
+  noVinculado: "El asiento ya no está vinculado a este registro y no se puede probar que le pertenece: no se borró. Avisá a un administrador (queda para la verificación de asientos).",
   cuentaCambio: (codigo: string, detalle: string) =>
     `La cuenta ${codigo} cambió mientras se guardaba el asiento (${detalle}). Revisala y probá de nuevo.`,
   ...WRITE_MESSAGES,
@@ -1032,13 +1034,40 @@ async function regenerar(ref: OrigenRef, input: AsientoInput, actor: Actor, deps
  * mientras tanto otra operación dejó un asiento Vigente nuevo en el origen → 409 (ese no se toca).
  */
 export async function borrarAsientoDeOrigen(ref: OrigenRef, deps: Deps = {}): Promise<ResultadoAsiento<{ ids: string[] }>> {
-  return porOrigen(ref, () => borrar(ref, deps));
+  return porOrigen(ref, () => borrar(ref, deps, null));
 }
 
-async function borrar(ref: OrigenRef, deps: Deps): Promise<ResultadoAsiento<{ ids: string[] }>> {
-  const label = "borrarAsientoDeOrigen";
-  const existentes = await leerAsientosDeOrigen(ref);
-  if (existentes === null) return fallo(404, "sinOrigen", ASIENTO_SERVER_MESSAGES.sinOrigen);
+/**
+ * Borra UN asiento por ID (CC-F6-04b-FIX3), con el mismo protocolo que `borrarAsientoDeOrigen` y bajo el
+ * mismo candado del origen: Anulado + desvincular, relectura, `borrarAsientosConfirmados` (con su
+ * reintento dentro de la misma llamada). Los demás asientos del origen (Vigentes o no) NUNCA se tocan;
+ * uno que ya estaba vinculado antes no cuenta como «apareció otro Vigente». Sirve para un asiento propio
+ * Vigente o que otra operación dejó Anulado, pero SOLO si al empezar la llamada está vinculado al origen.
+ * Si no lo está (CC-F6-04b-FIX4): no existe → OK; existe → NO se borra, 500 `noVinculado` (fail-closed). Para revertir lo que creó
+ * un pedido: el llamador pasa el ID que le devolvió `guardarAsiento`.
+ */
+export async function borrarAsientoPorId(ref: OrigenRef, asientoId: string, deps: Deps = {}): Promise<ResultadoAsiento<{ ids: string[] }>> {
+  return porOrigen(ref, () => borrar(ref, deps, asientoId));
+}
+
+/**
+ * El candado por origen del motor, para que un llamador relea y escriba EL ORIGEN (p. ej. borrar una
+ * Venta recién creada en un rollback) sin que un `guardarAsiento` de la misma instancia se intercale
+ * (CC-F6-04b-FIX3). Solo dentro de este proceso (ver `porOrigen`). Dentro de `fn` NO se llama a una
+ * escritura del motor del mismo origen (esperaría a sí misma).
+ */
+export function enExclusivaDeOrigen<T>(ref: OrigenRef, fn: () => Promise<T>): Promise<T> {
+  return porOrigen(ref, fn);
+}
+
+async function borrar(ref: OrigenRef, deps: Deps, soloId: string | null): Promise<ResultadoAsiento<{ ids: string[] }>> {
+  const label = soloId ? "borrarAsientoPorId" : "borrarAsientoDeOrigen";
+  const leidos = await leerAsientosDeOrigen(ref);
+  if (leidos === null) return fallo(404, "sinOrigen", ASIENTO_SERVER_MESSAGES.sinOrigen);
+  // Por ID: solo ese; los que ya estaban vinculados (`previos`) no son «nuevos» ni se tocan.
+  const existentes = soloId ? leidos.filter((a) => a.id === soloId) : leidos;
+  const previos = new Set(leidos.map((a) => a.id));
+  if (soloId && existentes.length === 0) return noVinculado(soloId, label, ref.id);
   for (const a of existentes) {
     const mes = await verificarMesAbierto(a.fecha ?? "");
     if (!mes.ok) return fallo(409, "mesCerrado", mes.error);
@@ -1073,7 +1102,7 @@ async function borrar(ref: OrigenRef, deps: Deps): Promise<ResultadoAsiento<{ id
     if (ahora === null) return incompleto(label, { origen: ref.id, asientos: [...nuestros] });
     quedan = ahora.filter((a) => nuestros.has(a.id));
   }
-  const ajenos = ahora.filter((a) => !nuestros.has(a.id) && a.estado === "Vigente");
+  const ajenos = ahora.filter((a) => !nuestros.has(a.id) && !previos.has(a.id) && a.estado === "Vigente");
 
   if (quedan.length > 0) {
     // No se pudo desvincular todo: se vuelve atrás solo si ningún otro Vigente apareció.
@@ -1117,7 +1146,7 @@ async function borrar(ref: OrigenRef, deps: Deps): Promise<ResultadoAsiento<{ id
   // Relectura final: si apareció un Vigente que no es nuestro (antes o durante el borrado), no se toca → 409.
   const final = await conReintento(() => leerAsientosDeOrigen(ref));
   if (final === null) return incompleto(label, { origen: ref.id, motivo: "relectura final", asientos: [...nuestros] });
-  const ajenosFinal = final.filter((a) => !nuestros.has(a.id) && a.estado === "Vigente");
+  const ajenosFinal = final.filter((a) => !nuestros.has(a.id) && !previos.has(a.id) && a.estado === "Vigente");
   if (!resultado.ok && ajenos.length === 0 && ajenosFinal.length === 0) {
     return incompleto(label, { origen: ref.id, noConfirmados: resultado.noConfirmados, quedan: resultado.quedan });
   }
@@ -1126,6 +1155,20 @@ async function borrar(ref: OrigenRef, deps: Deps): Promise<ResultadoAsiento<{ id
     return fallo(409, "concurrente", ASIENTO_SERVER_MESSAGES.concurrente);
   }
   return { ok: true, data: { ids: [...nuestros] } };
+}
+
+/**
+ * `borrarAsientoPorId` con un ID que NO está vinculado al origen (CC-F6-04b-FIX4): fail-closed. Si no
+ * existe → OK (no hay nada que borrar). Si existe, NO se borra: «Anulado y sin vínculos» no prueba que
+ * sea de este origen (puede ser el huérfano de otro). → 500 `noVinculado` + log con el ID; lo marca
+ * `npm run setup:asientos -- --verify`. Si no se puede leer → 500 incompleto (tampoco se borra).
+ */
+async function noVinculado(asientoId: string, label: string, origenId: string): Promise<ResultadoAsiento<{ ids: string[] }>> {
+  const leido = await conReintento(async () => (await leerPorIds(A.id, [asientoId], [A.fields.estado])).length);
+  if (leido === null) return incompleto(label, { origen: origenId, asiento: asientoId, motivo: "no se pudo leer" });
+  if (leido === 0) return { ok: true, data: { ids: [] } };
+  log(`${label}: el asiento existe pero no está vinculado al origen; no se borra`, { origen: origenId, asiento: asientoId });
+  return fallo(500, "noVinculado", ASIENTO_SERVER_MESSAGES.noVinculado);
 }
 
 /**

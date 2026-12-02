@@ -257,7 +257,7 @@ export function buildRows(
 
 export function resumir(filas: readonly FilaBase[]): Resumen {
   const count = (e: FilaBase["estado"]) => filas.filter((f) => f.estado === e).length;
-  return { total: filas.length, nuevas: count("nueva"), yaImportadas: count("ya_importada"), duplicadas: count("duplicada"), conError: count("error") };
+  return { total: filas.length, nuevas: count("nueva"), yaImportadas: count("ya_importada"), faltaAsiento: count("falta_asiento"), duplicadas: count("duplicada"), conError: count("error") };
 }
 
 /** Proveedores que la importación crearía (uno por CUIT, solo de filas nuevas). */

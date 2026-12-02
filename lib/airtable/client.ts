@@ -3,7 +3,7 @@ import "server-only";
 import { getEnv } from "@/lib/env";
 import { AirtableError, codeForStatus, sanitizeMessage } from "./errors";
 import { Formula, recordIdIs } from "./formula";
-import { assertFieldIds, assertRecordId, assertTableId, assertWritableFields } from "./payload";
+import { assertFieldIds, assertReadFields, assertRecordId, assertTableId, assertWritableFields } from "./payload";
 
 export { AirtableError } from "./errors";
 export { assertFieldIds, assertRecordId, assertTableId, assertWritableFields } from "./payload";
@@ -132,8 +132,7 @@ export class AirtableClient {
     options: ListOptions,
   ): Promise<AirtableRecord<F>[]> {
     assertTableId(tableId);
-    if (options.fields.length === 0) throw invalid("Indicá al menos un campo en `fields`");
-    assertFieldIds(tableId, options.fields);
+    assertReadFields(tableId, options.fields);
     if (options.sort) assertFieldIds(tableId, options.sort.map((s) => s.field));
 
     const records: AirtableRecord<F>[] = [];

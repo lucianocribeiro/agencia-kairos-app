@@ -23,7 +23,13 @@ describe("token de sesión", () => {
   it("rechaza otro secreto, token alterado, vacío o iat futuro", async () => {
     const token = await signSessionToken(data, SECRET);
     expect(await verifySessionToken(token, "z".repeat(44))).toBeNull();
-    expect(await verifySessionToken(`${token.slice(0, -2)}xx`, SECRET)).toBeNull();
+    // Se cambia el PRIMER carácter de la firma por otro: sus 6 bits son todos datos, así que los bytes de
+    // la firma siempre cambian. (Antes «…xx» no alteraba un token que ya terminaba en «xx», y el último
+    // carácter tiene bits de relleno: cambiarlo puede no cambiar la firma decodificada.)
+    const [cabecera, cuerpo, firma] = token.split(".");
+    const alterado = `${cabecera}.${cuerpo}.${firma[0] === "A" ? "B" : "A"}${firma.slice(1)}`;
+    expect(alterado).not.toBe(token);
+    expect(await verifySessionToken(alterado, SECRET)).toBeNull();
     expect(await verifySessionToken(undefined, SECRET)).toBeNull();
     expect(await verifySessionToken(token, undefined)).toBeNull();
     const future = await signSessionToken(data, SECRET, Math.floor(Date.now() / 1000) + 3600);

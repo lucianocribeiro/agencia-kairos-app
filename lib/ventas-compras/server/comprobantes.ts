@@ -25,6 +25,7 @@ import {
 } from "../listado";
 import { evaluar } from "../rules";
 import { GUARD_MESSAGES, ventaDeFacturaEmitida } from "@/lib/factura/server/guards";
+import { ventaConAsientoVigente } from "@/lib/contabilidad/server/ventas-importacion";
 import { EDICION_KEYS, type Contexto, type Dato, type Ediciones, type Ref } from "../types";
 import { loadImportContext } from "./context";
 import { validarEdicion } from "./service";
@@ -48,12 +49,22 @@ export const COMPROBANTE_MESSAGES = {
   validacion: (motivo: string) => `Revisá los datos: ${motivo}`,
   formato: "Los datos no tienen el formato esperado.",
   error: "Ocurrió un error. Probá de nuevo.",
+  asientoEdicion:
+    "Esta venta ya tiene su asiento contable: por ahora no se puede cambiar la Categoría, el Proyecto, la Unidad de negocio ni el Cliente. El asiento se va a poder regenerar en un paso posterior. El Mes devengado y las Observaciones sí se pueden cambiar.",
+  asientoBorrado: "Esta venta tiene un asiento contable vigente: por ahora no se puede borrar.",
 } as const;
 
-/** Claves que acepta la edición (allowlist de toRawValues). Ventas no tiene socio. */
+/**
+ * GUARDAS TEMPORALES (CC-F6-04b) — remove in CC-F6-04c (que regenera y borra el asiento con la Venta).
+ * Una Venta con asiento Vigente no cambia Categoría, Proyecto, UN ni Cliente (409) y no se borra (409).
+ * Mes devengado y Observaciones se siguen editando. Una Venta sin asiento, igual que siempre.
+ */
+export const GUARDA_ASIENTO_VENTAS_04B = true;
+
+/** Claves que acepta la edición (allowlist de toRawValues). Ventas no tiene socio. Las cuentas son solo de la importación. */
 export const COMPROBANTE_INPUT_KEYS: Record<Kind, readonly string[]> = {
-  ventas: EDICION_KEYS.filter((k) => k !== "socio"),
-  compras: EDICION_KEYS,
+  ventas: EDICION_KEYS.filter((k) => k !== "socio" && k !== "cuenta" && k !== "cuentaOt"),
+  compras: EDICION_KEYS.filter((k) => k !== "cuenta" && k !== "cuentaOt"),
 };
 
 const fail = (status: 400 | 404 | 409 | 500 | 503, error: string): ServiceResult<never> => ({ ok: false, status, error });
@@ -61,7 +72,7 @@ const first = (v: unknown): string | null => (Array.isArray(v) && typeof v[0] ==
 
 function readFieldIds(kind: Kind): string[] {
   const F = TABLES[kind].fields as Record<string, string>;
-  const extra = ["claveArca", "tipoComprobante", "mesDevengado", "proyecto", "unidadNegocio", "categoria", "observaciones", ...(kind === "compras" ? ["socio", "proveedor"] : [])];
+  const extra = ["claveArca", "tipoComprobante", "mesDevengado", "proyecto", "unidadNegocio", "categoria", "observaciones", ...(kind === "compras" ? ["socio", "proveedor"] : ["cliente"])];
   return [...new Set([...COLUMNS[kind].map((c) => F[c.key]), ...extra.map((k) => F[k])])];
 }
 
@@ -236,6 +247,20 @@ export async function updateComprobante(kind: Kind, id: string, raw: RawValues):
     const { fila, ed } = aFila(kind, next, loaded.refs);
     const cliente = evaluar(kind, fila, ed, loaded.ctx).cliente;
     fields[F.cliente] = cliente ? [cliente.id] : [];
+    // Guarda temporal (remove in CC-F6-04c): con asiento Vigente no cambian Categoría, Proyecto, UN ni Cliente.
+    if (GUARDA_ASIENTO_VENTAS_04B) {
+      const distinto = (a: string | null | undefined, b: string | null) => (a || null) !== b;
+      const cambia =
+        (has("categoria") && distinto(submitted.categoria, stored.categoria)) ||
+        (has("proyecto") && distinto(submitted.proyecto, stored.proyecto)) ||
+        (has("unidadNegocio") && distinto(submitted.unidadNegocio, stored.unidadNegocio)) ||
+        (cliente?.id ?? null) !== first(record.fields[F.cliente]);
+      if (cambia) {
+        const conAsiento = await ventaConAsientoVigente(id);
+        if (conAsiento === null) return fail(503, GUARD_MESSAGES.noVerificado);
+        if (conAsiento) return fail(409, COMPROBANTE_MESSAGES.asientoEdicion);
+      }
+    }
   }
   if (Object.keys(fields).length === 0) return { ok: true, data: { id, fila: evaluarComprobante(kind, next, loaded.refs, loaded.ctx) } };
   const bad = invalidFieldIds(TABLES[kind].id, fields);
@@ -267,6 +292,12 @@ export async function deleteComprobante(kind: Kind, id: string): Promise<Service
     } catch {
       console.error("[comprobantes] No se pudo verificar Comprobantes emitidos antes de borrar", { id });
       return fail(503, GUARD_MESSAGES.noVerificado);
+    }
+    // Guarda temporal (remove in CC-F6-04c): una Venta con asiento Vigente no se borra. Fail-closed.
+    if (GUARDA_ASIENTO_VENTAS_04B) {
+      const conAsiento = await ventaConAsientoVigente(id);
+      if (conAsiento === null) return fail(503, GUARD_MESSAGES.noVerificado);
+      if (conAsiento) return fail(409, COMPROBANTE_MESSAGES.asientoBorrado);
     }
   }
   await getAirtableClient().delete(TABLES[kind].id, [id]);

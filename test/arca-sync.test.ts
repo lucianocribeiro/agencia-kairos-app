@@ -5,6 +5,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { TABLES } from "@/lib/airtable/schema";
 import { afipRow, afipRowVentasReal, createFakeAfipSdk, type AfipRow } from "./afipsdk-fixture";
 import { cuitSintetico } from "./arca-fixture";
+import { sembrarContabilidad, ventasSinUnAsiento } from "./contable-fixture";
 import { createFakeAirtable } from "./fake-airtable";
 
 /**
@@ -79,6 +80,9 @@ beforeEach(() => {
   };
   fake.seed(T.parametros.id, { [T.parametros.fields.concepto]: "Categoría por defecto en Ventas", [T.parametros.fields.valor]: "Ingresos por servicios" });
   ids.paramCuit = fake.seed(T.parametros.id, { [T.parametros.fields.concepto]: "CUIT", [T.parametros.fields.valor]: CUIT_EMPRESA });
+  // CC-F6-04b: cada Venta importada lleva asiento.
+  sembrarContabilidad(fake);
+  nuevasPorSync.clear();
 });
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -107,8 +111,22 @@ async function call(handler: (req: NextRequest, ctx: { params: Promise<Record<st
 
 const body = (over: Record<string, unknown> = {}) => ({ desde: "2026-10-01", hasta: "2026-10-31", usuario: CUIT_LOGIN, clave: CLAVE, ...over });
 const start = (tabla: string, b: unknown = body(), headers?: Record<string, string>) => call(sincronizar.POST as never, `/api/admin/arca/${tabla}/sincronizar`, { tabla }, { method: "POST", body: b, headers });
-const poll = (id: string, headers?: Record<string, string>) => call(estadoRoute.GET as never, `/api/admin/arca/sincronizaciones/${id}`, { id }, { method: "GET", headers });
-const conf = (tabla: string, b: unknown, headers?: Record<string, string>) => call(confirmar.POST as never, `/api/admin/arca/${tabla}/confirmar`, { tabla }, { method: "POST", body: b, headers });
+/** Claves de las filas nuevas de la última vista previa de cada sincronización (para la tanda de Ventas). */
+const nuevasPorSync = new Map<string, string[]>();
+const poll = async (id: string, headers?: Record<string, string>) => {
+  const r = await call(estadoRoute.GET as never, `/api/admin/arca/sincronizaciones/${id}`, { id }, { method: "GET", headers });
+  if (r.json?.preview) nuevasPorSync.set(id, (r.json.preview.filas as { estado: string; clave: string | null }[]).filter((f) => f.estado === "nueva" && f.clave).map((f) => f.clave!));
+  return r;
+};
+/** Ventas (CC-F6-04b): sin `claves`, se confirma todo lo nuevo de la vista previa en una sola tanda final. */
+const conf = (tabla: string, b: unknown, headers?: Record<string, string>) => {
+  const o = b as Record<string, unknown> | null;
+  const conTanda =
+    tabla === "ventas" && o && typeof o === "object" && "ediciones" in o && !("claves" in o) && typeof o.syncId === "string" && nuevasPorSync.has(o.syncId)
+      ? { ...o, claves: nuevasPorSync.get(o.syncId), final: true }
+      : b;
+  return call(confirmar.POST as never, `/api/admin/arca/${tabla}/confirmar`, { tabla }, { method: "POST", body: conTanda, headers });
+};
 
 const logs = () => fake.rows(T.sincronizacionesArca.id);
 const log = (id: string) => logs().find((r) => r.id === id)!.fields;
@@ -146,23 +164,29 @@ describe("flujo Ventas: sincronizar → vista previa → importar", () => {
     afip.complete(ventasRows());
     const p = await poll(s.json.syncId);
     expect(p.json.estado).toBe("lista");
-    expect(p.json.preview.resumen).toEqual({ total: 3, nuevas: 2, yaImportadas: 0, duplicadas: 0, conError: 1 });
+    expect(p.json.preview.resumen).toEqual({ total: 3, nuevas: 2, yaImportadas: 0, faltaAsiento: 0, duplicadas: 0, conError: 1 });
     expect(p.json.preview.filas.map((f: { fila: number }) => f.fila)).toEqual([1, 2, 3]);
     expect(p.json.preview.filas[0]).toMatchObject({ clave: `11|2|1|${CUIT_CLIENTE}`, clientePorCuit: { id: ids.cliente } });
     expect(log(s.json.syncId)).toMatchObject({ [S.estado]: "Lista para revisar", [S.leidas]: 3, [S.nuevas]: 2, [S.yaImportadas]: 0, [S.duplicadas]: 0, [S.conError]: 1 });
 
     const c = await conf("ventas", { syncId: s.json.syncId, payload: p.json.payload, ediciones: {} });
     expect(c.status).toBe(200);
-    expect(c.json).toMatchObject({ importadas: 2, omitidas: { yaImportadas: 0, duplicadasEnArchivo: 0, enParalelo: 0 }, conError: [{ fila: 3, motivo: "Tipo de comprobante no reconocido" }] });
+    // La tanda informa solo lo que se mandó; las filas con error las informa la vista previa.
+    expect(c.json).toMatchObject({ importadas: 2, omitidas: { yaImportadas: 0, duplicadasEnArchivo: 0, enParalelo: 0 }, conError: [] });
+    expect(ventasSinUnAsiento(fake)).toEqual([]);
     const ventas = fake.rows(T.ventas.id);
     expect(ventas.map((r) => r.fields[T.ventas.fields.claveArca]).sort()).toEqual([`11|2|1|${CUIT_CLIENTE}`, `13|2|2|${CUIT_CLIENTE}`]);
     expect(ventas.find((r) => r.fields[T.ventas.fields.numeroDesde] === 1)!.fields).toMatchObject({ [T.ventas.fields.impTotal]: 1210, [T.ventas.fields.totalIva]: 210, [T.ventas.fields.cliente]: [ids.cliente] });
     expect(log(s.json.syncId)).toMatchObject({ [S.estado]: "Importada", [S.importadas]: 2 });
 
-    // Replay: la misma confirmación otra vez → 409 sin escribir.
+    // Replay (CC-F6-04b-FIX2: reintento idempotente tras perder la respuesta): la misma confirmación otra
+    // vez → 200 con yaImportadas, sin escribir nada (ni el log, que ya está «Importada»).
+    const escriturasAntes = fake.calls.filter((c) => c.method !== "list").length;
     const again = await conf("ventas", { syncId: s.json.syncId, payload: p.json.payload, ediciones: {} });
-    expect(again).toMatchObject({ status: 409, json: { error: SYNC_MESSAGES.importada } });
+    expect(again).toMatchObject({ status: 200, json: { importadas: 0, reparadas: 0, yaImportadas: 2 } });
+    expect(fake.calls.filter((c) => c.method !== "list").length).toBe(escriturasAntes);
     expect(fake.rows(T.ventas.id)).toHaveLength(2);
+    expect(log(s.json.syncId)).toMatchObject({ [S.estado]: "Importada", [S.importadas]: 2 });
 
     // Re-sincronizar el mismo período → todo «Ya importada».
     afip.reset();
@@ -512,7 +536,7 @@ describe("CC-F5-04 · F-05: datos no primitivos en la respuesta", () => {
       ["nueva", `11|2|3|${CUIT_CLIENTE}`, null],
     ]);
     const c = await conf("ventas", { syncId, payload, ediciones: {} });
-    expect(c.json).toMatchObject({ importadas: 1, conError: [{ fila: 1 }, { fila: 2 }] });
+    expect(c.json).toMatchObject({ importadas: 1, conError: [] });
     expect(fake.rows(T.ventas.id).map((r) => r.fields[T.ventas.fields.claveArca])).toEqual([`11|2|3|${CUIT_CLIENTE}`]);
   });
 });
@@ -561,19 +585,20 @@ describe("CC-F5-04 · F-07: limpieza del inicio que pierde la carrera", () => {
 describe("CC-F5-04: el log no se puede marcar «Importada» después de importar", () => {
   beforeEach(() => loginAs(ids.admin));
 
-  it("la respuesta informa la importación; el log se registra solo por ID; repetir la confirmación no escribe nada nuevo", async () => {
+  it("la respuesta informa la importación (200 con aviso); el log se registra solo por ID; repetir la confirmación → 200 con yaImportadas sin escribir nada", async () => {
     const { syncId, payload } = await syncToPreview("ventas", ventasRows());
     fake.failWhen((call) => call.method === "update" && call.tableId === T.sincronizacionesArca.id && (call.payload as { fields: Record<string, unknown> }[])[0].fields[S.estado] === "Importada", new Error(`falla con ${CLAVE}`));
     consoleLines.length = 0;
     const c = await conf("ventas", { syncId, payload, ediciones: {} });
-    expect(c).toMatchObject({ status: 200, json: { importadas: 2 } });
+    expect(c).toMatchObject({ status: 200, json: { importadas: 2, pendientes: 0, avisoRegistro: "No se pudo actualizar el registro de la sincronización; las ventas se importaron." } });
     expect(log(syncId)[S.estado]).toBe("Lista para revisar");
     const line = consoleLines.find((l) => l.includes("No se pudo actualizar el log"))!;
     expect(line).toBe(`[arca] No se pudo actualizar el log de la sincronización {"id":"${syncId}"}`);
     expect(consoleLines.join("\n")).not.toContain(CLAVE);
     const before = fake.rows(T.ventas.id).length;
-    const again = await conf("ventas", { syncId, payload, ediciones: {} });
-    expect(again).toMatchObject({ status: 200, json: { importadas: 0, omitidas: { yaImportadas: 2 } } });
+    // Las Claves ya están importadas: reintento idempotente (CC-F6-04b-FIX2) → 200, se saltean.
+    const again = await conf("ventas", { syncId, payload, ediciones: {}, claves: [...nuevasPorSync.get(syncId)!] });
+    expect(again).toMatchObject({ status: 200, json: { importadas: 0, yaImportadas: 2 } });
     expect(fake.rows(T.ventas.id)).toHaveLength(before);
   });
 });
@@ -586,6 +611,7 @@ describe("CC-F5-05 · F-08: posiciones de las filas de ARCA", () => {
     for (const bad of [{ cuit: CUIT_CLIENTE }, [CUIT_CLIENTE]]) {
       fake.rows(T.sincronizacionesArca.id).length = 0;
       fake.rows(T.ventas.id).length = 0;
+      for (const t of [T.asientos.id, T.lineasAsiento.id]) fake.rows(t).length = 0;
       afip.reset();
       const rows = [{ ...vacia(), "Nro. Doc. Receptor": bad as unknown as string }, afipRow("ventas", { "Número Desde": "5", "Nro. Doc. Receptor": CUIT_CLIENTE })];
       const { syncId, preview, payload } = await syncToPreview("ventas", rows);
@@ -594,7 +620,7 @@ describe("CC-F5-05 · F-08: posiciones de las filas de ARCA", () => {
         [2, "nueva", `11|2|5|${CUIT_CLIENTE}`, null],
       ]);
       const c = await conf("ventas", { syncId, payload, ediciones: {} });
-      expect(c.json).toMatchObject({ importadas: 1, conError: [{ fila: 1, motivo: "Dato inválido en la respuesta de ARCA (columna «Nro. Doc. Receptor»)." }] });
+      expect(c.json).toMatchObject({ importadas: 1, conError: [] });
       expect(fake.rows(T.ventas.id).map((r) => r.fields[T.ventas.fields.claveArca])).toEqual([`11|2|5|${CUIT_CLIENTE}`]);
     }
   });
@@ -608,7 +634,7 @@ describe("CC-F5-05 · F-08: posiciones de las filas de ARCA", () => {
       [3, "nueva", `11|2|6|${CUIT_CLIENTE}`, null],
     ]);
     const c = await conf("ventas", { syncId, payload, ediciones: { [`11|2|6|${CUIT_CLIENTE}`]: { observaciones: "QA" } } });
-    expect(c.json).toMatchObject({ importadas: 1, conError: [{ fila: 1 }, { fila: 2 }] });
+    expect(c.json).toMatchObject({ importadas: 1, conError: [] });
     expect(fake.rows(T.ventas.id)).toHaveLength(1);
     expect(fake.rows(T.ventas.id)[0].fields[T.ventas.fields.observaciones]).toBe("QA");
   });
@@ -743,5 +769,164 @@ describe("CC-F5-08: mensajes conocidos de ARCA en la sincronización", () => {
     for (let i = 0; i < 5; i++) expect((await start("ventas")).json.error).toBe(CONOCIDO);
     expect((await start("ventas")).status).toBe(429);
     expect(afip.requests.filter((r) => r.method === "POST")).toHaveLength(5);
+  });
+});
+
+describe("CC-F6-04b: Ventas desde ARCA en tandas", () => {
+  beforeEach(() => loginAs(ids.admin));
+  const filas = (n: number) => Array.from({ length: n }, (_, i) => afipRow("ventas", { "Número Desde": String(i + 1), "Nro. Doc. Receptor": CUIT_CLIENTE }));
+  const clave = (n: number) => `11|2|${n}|${CUIT_CLIENTE}`;
+
+  it("tandas intermedias dejan el log «Lista para revisar» y acumulan Importadas; la final lo pasa a «Importada»", async () => {
+    const { syncId, payload } = await syncToPreview("ventas", filas(5));
+    const t1 = await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1), clave(2)], final: false });
+    expect(t1).toMatchObject({ status: 200, json: { importadas: 2 } });
+    expect(log(syncId)).toMatchObject({ [S.estado]: "Lista para revisar", [S.importadas]: 2 });
+    const t2 = await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(3), clave(4)], final: false });
+    expect(t2.json.importadas).toBe(2);
+    expect(log(syncId)).toMatchObject({ [S.estado]: "Lista para revisar", [S.importadas]: 4 });
+    const t3 = await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(5)], final: true });
+    expect(t3.json.importadas).toBe(1);
+    expect(log(syncId)).toMatchObject({ [S.estado]: "Importada", [S.importadas]: 5, [S.finalizada]: expect.any(String) });
+    expect(ventasSinUnAsiento(fake)).toEqual([]);
+    expect(fake.rows(T.ventas.id)).toHaveLength(5);
+  });
+
+  it("una tanda que falla no cambia el log; reintentarla funciona (no 409)", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    const { syncId, payload } = await syncToPreview("ventas", filas(3));
+    expect((await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1)], final: false })).status).toBe(200);
+    vi.stubEnv("KAIROS_FAULT_INJECTION", "import:ventas:asiento:0");
+    const falla = await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(2), clave(3)], final: true });
+    expect(falla.status).toBe(503);
+    expect(falla.json.error).toMatch(/^No se pudo registrar el asiento del comprobante 2: /);
+    expect(log(syncId)).toMatchObject({ [S.estado]: "Lista para revisar", [S.importadas]: 1 });
+    vi.stubEnv("KAIROS_FAULT_INJECTION", "");
+    const again = await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(2), clave(3)], final: true });
+    expect(again).toMatchObject({ status: 200, json: { importadas: 2 } });
+    expect(log(syncId)).toMatchObject({ [S.estado]: "Importada", [S.importadas]: 3 });
+  });
+
+  it("«final» que no es booleano → 400; más de 20 claves → 400; sin claves → 400", async () => {
+    const { syncId, payload } = await syncToPreview("ventas", filas(1));
+    expect(await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1)], final: "si" })).toMatchObject({ status: 400, json: { error: SYNC_MESSAGES.campos } });
+    expect(await conf("ventas", { syncId, payload, ediciones: {}, claves: Array.from({ length: 21 }, (_, i) => clave(i + 1)) })).toMatchObject({ status: 400, json: { error: "Se pueden importar hasta 20 comprobantes por vez (llegaron 21)." } });
+    expect(await conf("ventas", { syncId, payload, ediciones: {}, claves: undefined })).toMatchObject({ status: 400, json: { error: "Indicá qué comprobantes importar." } });
+    expect(fake.rows(T.ventas.id)).toHaveLength(0);
+  });
+
+  it("Creado por del asiento = el Admin que confirma", async () => {
+    const { syncId, payload } = await syncToPreview("ventas", filas(1));
+    await conf("ventas", { syncId, payload, ediciones: {} });
+    expect(fake.rows(T.asientos.id).map((a) => a.fields[T.asientos.fields.creadoPor])).toEqual(["ana@kairos.test"]);
+  });
+});
+
+describe("CC-F6-04b-FIX: el log se cierra según la base, no según `final`", () => {
+  beforeEach(() => loginAs(ids.admin));
+  const filas = (n: number) => Array.from({ length: n }, (_, i) => afipRow("ventas", { "Número Desde": String(i + 1), "Nro. Doc. Receptor": CUIT_CLIENTE }));
+  const clave = (n: number) => `11|2|${n}|${CUIT_CLIENTE}`;
+
+  it("`final: true` con solo parte de las claves NO cierra el log; `pendientes` = lo que falta; se cierra cuando no queda nada", async () => {
+    const { syncId, payload } = await syncToPreview("ventas", filas(3));
+    const t1 = await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1)], final: true });
+    expect(t1).toMatchObject({ status: 200, json: { importadas: 1, pendientes: 2 } });
+    expect(log(syncId)).toMatchObject({ [S.estado]: "Lista para revisar", [S.importadas]: 1 });
+    const t2 = await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(2), clave(3)], final: false });
+    expect(t2).toMatchObject({ status: 200, json: { importadas: 2, pendientes: 0 } });
+    expect(log(syncId)).toMatchObject({ [S.estado]: "Importada", [S.importadas]: 3, [S.finalizada]: expect.any(String) });
+  });
+
+  it("con filas bloqueadas por el Control el log sigue abierto y `pendientes` las cuenta", async () => {
+    const rows = [...filas(2), afipRow("ventas", { "Número Desde": "3", "Nro. Doc. Receptor": cuitSintetico("30", 22222222) })];
+    const { syncId, payload } = await syncToPreview("ventas", rows);
+    const r = await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1), clave(2)], final: true });
+    expect(r).toMatchObject({ status: 200, json: { importadas: 2, pendientes: 1 } });
+    expect(log(syncId)).toMatchObject({ [S.estado]: "Lista para revisar", [S.importadas]: 2 });
+  });
+
+  it("clave desconocida → 400 sin escribir; el log no cambia", async () => {
+    const { syncId, payload } = await syncToPreview("ventas", filas(1));
+    const antes = structuredClone(log(syncId));
+    const r = await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(99)], final: true });
+    expect(r.status).toBe(400);
+    expect(r.json.error).toMatch(/no está entre los que se pueden importar/);
+    expect(fake.rows(T.ventas.id)).toHaveLength(0);
+    expect(log(syncId)).toEqual(antes);
+  });
+
+  it("dos confirmaciones a la vez del mismo sync convergen: Importadas = lo que hay en la base (sin read-modify-write)", async () => {
+    const { syncId, payload } = await syncToPreview("ventas", filas(5));
+    fake.barrier("update", T.sincronizacionesArca.id, 2); // las dos escriben el log a la vez
+    const [a, b] = await Promise.all([
+      conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1), clave(2)], final: false }),
+      conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(3), clave(4), clave(5)], final: false }),
+    ]);
+    expect([a.status, b.status]).toEqual([200, 200]);
+    expect(log(syncId)).toMatchObject({ [S.estado]: "Importada", [S.importadas]: 5 });
+    expect(ventasSinUnAsiento(fake)).toEqual([]);
+  });
+
+  it("el PATCH del log falla después de importar → 200 con el aviso (no bloqueante) y `pendientes`", async () => {
+    const { syncId, payload } = await syncToPreview("ventas", filas(2));
+    fake.failWhen((call) => call.method === "update" && call.tableId === T.sincronizacionesArca.id, new Error("caída"));
+    const r = await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1)], final: true });
+    expect(r).toMatchObject({
+      status: 200,
+      json: expect.objectContaining({ importadas: 1, pendientes: 1, avisoRegistro: "No se pudo actualizar el registro de la sincronización; las ventas se importaron." }),
+    });
+    expect(log(syncId)[S.estado]).toBe("Lista para revisar");
+    expect(fake.rows(T.ventas.id)).toHaveLength(1);
+  });
+});
+
+describe("CC-F6-04b-FIX2: reintento idempotente en la sincronización", () => {
+  beforeEach(() => loginAs(ids.admin));
+  const filas = (n: number) => Array.from({ length: n }, (_, i) => afipRow("ventas", { "Número Desde": String(i + 1), "Nro. Doc. Receptor": CUIT_CLIENTE }));
+  const clave = (n: number) => `11|2|${n}|${CUIT_CLIENTE}`;
+
+  it("se pierde la respuesta de la última tanda (log ya «Importada») → reenviarla da 200 con yaImportadas; si alguna clave todavía se importaría → 409", async () => {
+    const { syncId, payload } = await syncToPreview("ventas", filas(2));
+    expect((await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1), clave(2)] })).json).toMatchObject({ importadas: 2, pendientes: 0 });
+    expect(log(syncId)[S.estado]).toBe("Importada");
+    const antes = fake.calls.filter((c) => c.method !== "list").length;
+    expect(await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1), clave(2)] })).toMatchObject({ status: 200, json: { importadas: 0, yaImportadas: 2 } });
+    expect(fake.calls.filter((c) => c.method !== "list").length).toBe(antes);
+    // Una Venta se borró por fuera: ya no está «ya importada» → el log cerrado no acepta importarla.
+    fake.rows(T.ventas.id).splice(fake.rows(T.ventas.id).findIndex((v) => v.fields[T.ventas.fields.numeroDesde] === 2), 1);
+    expect(await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1), clave(2)] })).toMatchObject({ status: 409, json: { error: SYNC_MESSAGES.importada } });
+    expect(fake.calls.filter((c) => c.method !== "list").length).toBe(antes);
+  });
+
+  it("claves mezcladas (ya importada + inventada) → 400 sin escribir nada", async () => {
+    const { syncId, payload } = await syncToPreview("ventas", filas(2));
+    expect((await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1)] })).status).toBe(200);
+    const antes = fake.calls.filter((c) => c.method !== "list").length;
+    const r = await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1), clave(99)] });
+    expect(r.status).toBe(400);
+    expect(fake.calls.filter((c) => c.method !== "list").length).toBe(antes);
+  });
+});
+
+describe("CC-F6-04b-FIX3: el reintento de la sincronización compara el contenido", () => {
+  beforeEach(() => loginAs(ids.admin));
+  const filas = (n: number) => Array.from({ length: n }, (_, i) => afipRow("ventas", { "Número Desde": String(i + 1), "Nro. Doc. Receptor": CUIT_CLIENTE }));
+  const clave = (n: number) => `11|2|${n}|${CUIT_CLIENTE}`;
+  const escrituras = () => fake.calls.filter((c) => c.method !== "list").length;
+
+  it("log «Importada» + reenvío con las Ventas iguales → 200; si una Venta guardada difiere (Total) → 400 (no 200 ni 409) sin escribir", async () => {
+    const { syncId, payload } = await syncToPreview("ventas", filas(2));
+    expect((await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1), clave(2)] })).json).toMatchObject({ importadas: 2, pendientes: 0 });
+    expect(await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1), clave(2)] })).toMatchObject({ status: 200, json: { yaImportadas: 2 } });
+    const V = T.ventas.fields;
+    const v2 = fake.rows(T.ventas.id).find((v) => v.fields[V.numeroDesde] === 2)!;
+    v2.fields[V.impTotal] = (v2.fields[V.impTotal] as number) + 1;
+    const antes = escrituras();
+    expect(await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1), clave(2)] })).toMatchObject({
+      status: 400,
+      json: { error: `La clave ${clave(2)} ya está importada con datos distintos a los del archivo. No se modificó nada.` },
+    });
+    expect(escrituras()).toBe(antes);
+    expect(log(syncId)).toMatchObject({ [S.estado]: "Importada", [S.importadas]: 2 });
   });
 });

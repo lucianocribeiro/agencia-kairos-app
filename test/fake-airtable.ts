@@ -1,4 +1,4 @@
-import { assertFieldIds, assertWritableFields } from "@/lib/airtable/payload";
+import { assertReadFields, assertWritableFields } from "@/lib/airtable/payload";
 
 /**
  * Cliente de Airtable en memoria para tests. Implementa list/create/update
@@ -98,7 +98,7 @@ export function createFakeAirtable() {
   const client = {
     async list(tableId: string, options: { fields: readonly string[]; filterByFormula?: { toString(): string }; maxRecords?: number }) {
       calls.push({ method: "list", tableId, options });
-      assertFieldIds(tableId, options.fields);
+      assertReadFields(tableId, options.fields); // como el cliente real: `fields: []` → invalid_input
       maybeFail("list", tableId);
       let out = rows(tableId);
       // Soporte mínimo de RECORD_ID() = "rec…" para get por ID.
@@ -109,7 +109,7 @@ export function createFakeAirtable() {
     },
     async get(tableId: string, recordId: string, options: { fields: readonly string[] }) {
       calls.push({ method: "list", tableId, options: { ...options, filterByFormula: `RECORD_ID() = "${recordId}"` } });
-      assertFieldIds(tableId, options.fields);
+      assertReadFields(tableId, options.fields);
       maybeFail("list", tableId);
       const rec = rows(tableId).find((r) => r.id === recordId);
       return rec ? { ...rec, fields: pick(rec.fields, options.fields) } : null;

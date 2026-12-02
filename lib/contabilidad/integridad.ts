@@ -267,3 +267,27 @@ export function detectarInconsistencias(asientos: readonly AsientoEstado[], line
     lineasColgadas: lineasColgadas.sort(),
   };
 }
+
+/**
+ * Ventas de la importación con asiento (CC-F6-04b-FIX) que quedaron SIN asiento Vigente. Discriminador:
+ * la Venta tiene «Categoría cuenta» (los flujos viejos nunca la escriben) y ningún asiento Vigente la
+ * vincula. Solo pueden venir de una importación (o de una edición de CC-F6-04c) que no terminó: están
+ * incompletas y se reparan reimportando el archivo («Falta asiento» en la vista previa). Las Ventas
+ * viejas (sin «Categoría cuenta» y sin asiento) no cuentan. `asientos`: los que vinculan a esas Ventas
+ * (o todos); solo se mira el Estado y el link a la Venta.
+ */
+export function ventasSinAsientoVigente<V extends { id: string; conCuenta: boolean }>(
+  ventas: readonly V[],
+  asientos: readonly { estado: string | null; venta: readonly string[] }[],
+): V[] {
+  const conVigente = new Set<string>();
+  for (const a of asientos) if (a.estado === "Vigente") for (const v of a.venta) conVigente.add(v);
+  return ventas.filter((v) => v.conCuenta && !conVigente.has(v.id));
+}
+
+/** Ventas con al menos un asiento Vigente que las vincula. */
+export function ventasConAsientoVigente(asientos: readonly { estado: string | null; venta: readonly string[] }[]): Set<string> {
+  const out = new Set<string>();
+  for (const a of asientos) if (a.estado === "Vigente") for (const v of a.venta) out.add(v);
+  return out;
+}

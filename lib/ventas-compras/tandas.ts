@@ -24,6 +24,12 @@ export function dividirEnTandas<T>(items: readonly T[], tamano: number = TANDA_M
 export interface ResultadoTanda {
   importadas: number;
   omitidas: { yaImportadas: number; enParalelo: number };
+  /** Ventas «Falta asiento» a las que se les registró el asiento (CC-F6-04b-FIX). */
+  reparadas?: number;
+  /** Lo que sigue sin importar del archivo después de la tanda (calculado en el servidor). */
+  pendientes?: number;
+  /** El log de la sincronización no se pudo actualizar (aviso, no error). */
+  avisoRegistro?: string;
 }
 
 export type RespuestaTanda = { ok: true; data: ResultadoTanda } | { ok: false; error: string };
@@ -50,6 +56,11 @@ export interface ResumenTandas {
   fallo: (ProgresoTanda & { error: string }) | null;
   /** Lo que falta mandar (desde la tanda que falló, inclusive): para reintentar. */
   pendientes: number;
+  reparadas: number;
+  /** `pendientes` del servidor en la ÚLTIMA tanda que salió bien (lo que sigue sin importar del archivo); null si no vino. */
+  pendientesArchivo: number | null;
+  /** Avisos no bloqueantes de las tandas (sin repetir). */
+  avisos: string[];
 }
 
 /** Texto de progreso en es-AR. */
@@ -66,7 +77,19 @@ export async function confirmarEnTandas<T>(
   opciones: { tamano?: number; onProgreso?: (p: ProgresoTanda) => void } = {},
 ): Promise<ResumenTandas & { restantes: T[] }> {
   const tandas = dividirEnTandas(items, opciones.tamano);
-  const resumen: ResumenTandas & { restantes: T[] } = { total: items.length, tandasOk: 0, importadas: 0, yaImportadas: 0, enParalelo: 0, fallo: null, pendientes: 0, restantes: [] };
+  const resumen: ResumenTandas & { restantes: T[] } = {
+    total: items.length,
+    tandasOk: 0,
+    importadas: 0,
+    yaImportadas: 0,
+    enParalelo: 0,
+    fallo: null,
+    pendientes: 0,
+    reparadas: 0,
+    pendientesArchivo: null,
+    avisos: [],
+    restantes: [],
+  };
   let desde = 1;
   for (const [i, tanda] of tandas.entries()) {
     const progreso: ProgresoTanda = { tanda: i, tandas: tandas.length, desde, hasta: desde + tanda.length - 1, total: items.length, ultima: i === tandas.length - 1 };
@@ -87,6 +110,9 @@ export async function confirmarEnTandas<T>(
     resumen.importadas += r.data.importadas;
     resumen.yaImportadas += r.data.omitidas.yaImportadas;
     resumen.enParalelo += r.data.omitidas.enParalelo;
+    resumen.reparadas += r.data.reparadas ?? 0;
+    resumen.pendientesArchivo = typeof r.data.pendientes === "number" ? r.data.pendientes : null;
+    if (r.data.avisoRegistro && !resumen.avisos.includes(r.data.avisoRegistro)) resumen.avisos.push(r.data.avisoRegistro);
     desde += tanda.length;
   }
   return resumen;

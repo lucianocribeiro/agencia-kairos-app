@@ -69,6 +69,7 @@ function preview(filas: Preview["filas"], contable: Partial<ContextoContableVent
       total: filas.length,
       nuevas: filas.filter((f) => f.estado === "nueva").length,
       yaImportadas: filas.filter((f) => f.estado === "ya_importada").length,
+      faltaAsiento: filas.filter((f) => f.estado === "falta_asiento").length,
       duplicadas: 0,
       conError: filas.filter((f) => f.estado === "error").length,
     },
@@ -225,5 +226,52 @@ describe("Ventas · confirmación en tandas (CC-F6-04b)", () => {
     expect([3, 4].map(claves)).toEqual([["11|2|3|30111111118", "11|2|4|30111111118"], ["11|2|5|30111111118"]]);
     expect(container.textContent).toContain("Importación terminada");
     expect(container.textContent).toMatch(/Importadas: 5/);
+  });
+});
+
+describe("Ventas · «Falta asiento» y lo que queda pendiente (CC-F6-04b-FIX)", () => {
+  const conPendientes = (importadas: number, extra: Record<string, unknown>) =>
+    json(200, { ok: true, importadas, omitidas: { yaImportadas: 0, duplicadasEnArchivo: 0, enParalelo: 0 }, conError: [], proveedoresCreados: [], ...extra });
+
+  it("una fila «Falta asiento» se muestra con lo guardado, precarga la cuenta de la Venta, se confirma y se informa como reparada", async () => {
+    const ventaExistente = { id: "recVENTA00000001", cuenta: id("4.2.1.01"), cuentaOt: null, proyecto: null, unidadNegocio: null, cliente: CLIENTE.id };
+    const p = preview([fila(1, { estado: "falta_asiento", ventaExistente } as Partial<FilaBase>), fila(2)]);
+    await abrir(p);
+    expect(container.textContent).toContain("Falta asiento");
+    expect(container.textContent).toContain(TANDAS_UI_MESSAGES.faltaAsientoInfo);
+    expect(container.textContent).toContain("1 falta asiento");
+    expect(select("Categoría, fila 1")!.value).toBe(id("4.2.1.01")); // la de la Venta, no la por defecto
+    expect(select("Proyecto, fila 1")).toBeNull(); // Proyecto y UN no se editan
+    expect(select("Categoría, fila 2")!.value).toBe(id("4.2.1.03"));
+    fetchMock.mockReturnValueOnce(conPendientes(1, { reparadas: 1, pendientes: 0 }));
+    await act(async () => button(/Importar 2 comprobantes/)!.click());
+    await flush();
+    expect(claves(1)).toEqual(["11|2|1|30111111118", "11|2|2|30111111118"]);
+    expect(ediciones(1)["11|2|1|30111111118"]).toEqual({ cuenta: id("4.2.1.01") });
+    expect(container.textContent).toMatch(/Importadas: 1/);
+    expect(container.textContent).toContain(`${TANDAS_UI_MESSAGES.reparadas}: 1`);
+    expect(container.textContent).not.toContain("Quedan");
+  });
+
+  it("la última tanda informa `pendientes` > 0 → aviso de que quedan comprobantes (no se da por terminada la sincronización)", async () => {
+    await abrir(preview([fila(1), fila(2, { clientePorCuit: null })]));
+    fetchMock.mockReturnValueOnce(conPendientes(1, { pendientes: 1 }));
+    await act(async () => button(/Importar 1 comprobante/)!.click());
+    await flush();
+    expect(container.textContent).toContain(TANDAS_UI_MESSAGES.pendientes(1, false));
+    expect(container.textContent).toContain("Queda 1 comprobante de este archivo sin importar");
+    expect(container.textContent).toContain(TANDAS_UI_MESSAGES.tituloConPendientes);
+    expect(container.textContent).not.toContain("Importación terminada");
+    // En la sincronización el texto dice que sigue abierta.
+    expect(TANDAS_UI_MESSAGES.pendientes(3, true)).toBe("Quedan 3 comprobantes de este período sin importar (bloqueados por el Control o sin asiento). La sincronización sigue abierta: podés volver a importarlos.");
+  });
+
+  it("el log de la sincronización no se pudo actualizar → aviso no bloqueante con el resultado", async () => {
+    await abrir(preview([fila(1)]));
+    fetchMock.mockReturnValueOnce(conPendientes(1, { pendientes: 0, avisoRegistro: "No se pudo actualizar el registro de la sincronización; las ventas se importaron." }));
+    await act(async () => button(/Importar 1 comprobante/)!.click());
+    await flush();
+    expect(container.textContent).toContain("Importación terminada");
+    expect(container.textContent).toContain("No se pudo actualizar el registro de la sincronización; las ventas se importaron.");
   });
 });

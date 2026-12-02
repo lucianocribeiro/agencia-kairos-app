@@ -34,7 +34,7 @@ const PREVIEW: Preview = {
     socios: [],
     categoriaVentasPorDefecto: { nombre: "Ingresos por servicios", id: "recCAT00000000000" },
   },
-  resumen: { total: 1, nuevas: 1, yaImportadas: 0, duplicadas: 0, conError: 0 },
+  resumen: { total: 1, nuevas: 1, yaImportadas: 0, faltaAsiento: 0, duplicadas: 0, conError: 0 },
   proveedoresNuevos: [],
 };
 

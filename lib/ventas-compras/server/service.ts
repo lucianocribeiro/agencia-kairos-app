@@ -4,13 +4,23 @@ import type { Fields } from "@/lib/airtable/client";
 import { findUniqueRaceLosers, losesUniqueRace } from "@/lib/airtable/integrity";
 import { invalidFieldIds } from "@/lib/airtable/payload";
 import { TABLES } from "@/lib/airtable/schema";
-import { Compensation, rollbackAndLog, WRITE_MESSAGES } from "@/lib/abm/server/compensation";
+import { Compensation, rollbackAndLog, WRITE_MESSAGES, type PlannedUpdate } from "@/lib/abm/server/compensation";
 import { injectFault } from "@/lib/abm/server/fault-injection";
 import type { ServiceResult } from "@/lib/abm/types";
 import type { Actor, Deps } from "@/lib/contabilidad/server/asientos";
-import { camposContablesVenta, cargarContextoContableVentas, guardarAsientosDeVentas, revertirAsientosDeVentas } from "@/lib/contabilidad/server/ventas-importacion";
+import {
+  actualizacionCuentasVenta,
+  asientosQueQuedan,
+  camposContablesVenta,
+  cargarContextoContableVentas,
+  estadoDeClavesVentas,
+  faltaAsiento,
+  guardarAsientosDeVentas,
+  leerVentasImportadas,
+  revertirAsientosDeVentas,
+} from "@/lib/contabilidad/server/ventas-importacion";
 import { cuentasCategoriaVentas, cuentasOtrosTributosVentas, type AsientoVenta } from "@/lib/contabilidad/ventas";
-import { controlVenta } from "@/lib/contabilidad/ventas-importacion";
+import { controlVenta, edicionesEfectivas } from "@/lib/contabilidad/ventas-importacion";
 import { readFirstSheet, XlsxError } from "@/lib/xlsx/read";
 import { COLUMNS, type Kind } from "../columns";
 import { evaluar, type Evaluacion } from "../rules";
@@ -37,6 +47,11 @@ export const IMPORT_MESSAGES = {
   tandaGrande: (n: number) => `Se pueden importar hasta ${TANDA_MAX} comprobantes por vez (llegaron ${n}).`,
   asientoRevertido: (fila: number, motivo: string, source: Source = "excel") =>
     `No se pudo registrar el asiento ${source === "arca" ? "del comprobante" : "de la fila"} ${fila}: ${motivo} No se importó ningún comprobante de esta tanda; podés reintentar.`,
+  claveNoImportable: (clave: string) =>
+    `El comprobante ${clave} no está entre los que se pueden importar de este archivo (no existe, ya está importado, está repetido o tiene un error). Volvé a cargar la vista previa.`,
+  asientosNoLeidos: "No pudimos verificar los asientos de las ventas ya importadas. Probá de nuevo.",
+  tandaIncompleta: (sinAsiento: readonly string[], asientoTrabado: readonly string[]) =>
+    `El cambio quedó incompleto. Avisá a un administrador.${sinAsiento.length ? ` Ventas sin asiento (aparecen «Falta asiento» al volver a cargar el archivo): ${sinAsiento.join(", ")}.` : ""}${asientoTrabado.length ? ` Ventas cuyo asiento no se pudo sacar (no se borraron): ${asientoTrabado.join(", ")}.` : ""}`,
   ...WRITE_MESSAGES,
 } as const;
 
@@ -64,6 +79,25 @@ async function parseSheet(kind: Kind, sheet: Sheet, source: Source, invalidas?: 
   if (contable) ctx.contable = contable;
   const filas = buildRows(kind, sheet, header, refs, source, invalidas);
   if ("error" in filas) return fail(400, filas.error);
+  if (kind === "ventas") {
+    // CC-F6-04b-FIX: una Venta ya creada por la importación («Categoría cuenta») sin asiento Vigente no
+    // está «ya importada»: queda «Falta asiento» y se repara al confirmar. Lectura fallida → 503 (nunca se
+    // clasifica a ciegas).
+    let existentes;
+    try {
+      existentes = await leerVentasImportadas(new Set(filas.filter((f) => f.estado === "ya_importada" && f.clave).map((f) => f.clave!)));
+    } catch {
+      console.error("[importar] ventas: no se pudieron leer los asientos de las ventas existentes");
+      return fail(503, IMPORT_MESSAGES.asientosNoLeidos);
+    }
+    for (const f of filas) {
+      const v = f.estado === "ya_importada" && f.clave ? existentes.get(f.clave) : undefined;
+      if (v && faltaAsiento(v)) {
+        f.estado = "falta_asiento";
+        f.ventaExistente = { id: v.id, cuenta: v.cuenta, cuentaOt: v.cuentaOt, proyecto: v.proyecto, unidadNegocio: v.unidadNegocio, cliente: v.cliente };
+      }
+    }
+  }
   return { ok: true, data: { filas, ctx } };
 }
 
@@ -119,12 +153,15 @@ export function validarEdicion(kind: Kind, ed: Ediciones, ctx: Contexto, proyect
   return null;
 }
 
-/** Valida las ediciones (por Clave ARCA) contra el contexto. Solo cuentan las filas nuevas. */
+/**
+ * Valida las ediciones (por Clave ARCA) contra el contexto. Solo cuentan las filas nuevas y, en Ventas,
+ * las «Falta asiento» (de esas solo las cuentas: la Venta no se toca).
+ */
 export function validarEdiciones(kind: Kind, raw: unknown, filas: readonly FilaBase[], ctx: Contexto, source: Source = "excel"): { ediciones: Map<string, Ediciones> } | { error: string } {
   const out = new Map<string, Ediciones>();
   if (raw === undefined || raw === null) return { ediciones: out };
   if (typeof raw !== "object" || Array.isArray(raw)) return { error: IMPORT_MESSAGES.edicionesFormato };
-  const nuevas = new Map(filas.filter((f) => f.estado === "nueva" && f.clave).map((f) => [f.clave!, f]));
+  const nuevas = new Map(filas.filter((f) => (f.estado === "nueva" || f.estado === "falta_asiento") && f.clave).map((f) => [f.clave!, f]));
   for (const [clave, value] of Object.entries(raw as Record<string, unknown>)) {
     const fila = nuevas.get(clave);
     if (!fila) continue; // ya importada, duplicada o con error: sus ediciones no se usan
@@ -132,6 +169,7 @@ export function validarEdiciones(kind: Kind, raw: unknown, filas: readonly FilaB
     const ed: Ediciones = {};
     for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
       if (!(EDICION_KEYS as readonly string[]).includes(key) || typeof v !== "string") return { error: IMPORT_MESSAGES.edicionesFormato };
+      if (fila.estado === "falta_asiento" && key !== "cuenta" && key !== "cuentaOt") continue;
       ed[key as keyof Ediciones] = v.trim();
     }
     const motivo = validarEdicion(kind, ed, ctx);
@@ -180,7 +218,9 @@ export interface OpcionesConfirmacion {
 }
 
 export async function confirmImport(kind: Kind, file: Uint8Array, edicionesRaw: unknown, opciones: OpcionesConfirmacion): Promise<ServiceResult<ResultadoImportacion>> {
-  return confirmParsed(kind, await parse(kind, file), edicionesRaw, "excel", opciones);
+  const r = await confirmParsed(kind, await parse(kind, file), edicionesRaw, "excel", opciones);
+  if (r.ok) delete r.data.clavesArchivo;
+  return r;
 }
 
 /**
@@ -194,11 +234,11 @@ export async function confirmSheet(
   source: Source,
   invalidas: ReadonlyMap<number, string> | undefined,
   opciones: OpcionesConfirmacion,
-): Promise<ServiceResult<ResultadoImportacion>> {
+): Promise<ServiceResult<ResultadoImportacion & { clavesArchivo?: ReadonlySet<string> }>> {
   return confirmParsed(kind, await parseSheet(kind, sheet, source, invalidas), edicionesRaw, source, opciones);
 }
 
-/** Las Claves ARCA de la tanda: lista de 1 a TANDA_MAX textos, sin repetir. */
+/** Las Claves de la tanda: lista de 1 a TANDA_MAX textos, sin repetir (el formato; la elegibilidad, después). */
 function leerClaves(raw: unknown): { claves: string[] } | { error: string } {
   if (raw === undefined || raw === null) return { error: IMPORT_MESSAGES.tandaFaltan };
   if (!Array.isArray(raw) || raw.length === 0 || raw.some((c) => typeof c !== "string" || c === "")) return { error: IMPORT_MESSAGES.tandaFormato };
@@ -207,43 +247,66 @@ function leerClaves(raw: unknown): { claves: string[] } | { error: string } {
   return { claves: raw as string[] };
 }
 
-async function confirmParsed(kind: Kind, parsed: ServiceResult<Parsed>, edicionesRaw: unknown, source: Source, opciones: OpcionesConfirmacion): Promise<ServiceResult<ResultadoImportacion>> {
+/** Importable: nueva, o (Ventas) Venta existente sin asiento. */
+const importable = (f: FilaBase) => f.estado === "nueva" || f.estado === "falta_asiento";
+
+/** Claves del archivo que cuentan para «pendientes» y el log: todas las filas con Clave salvo las con error. */
+export { estadoDeClavesVentas };
+export const clavesDelArchivo = (filas: readonly FilaBase[]) => new Set(filas.filter((f) => f.clave && f.estado !== "error").map((f) => f.clave!));
+
+async function confirmParsed(
+  kind: Kind,
+  parsed: ServiceResult<Parsed>,
+  edicionesRaw: unknown,
+  source: Source,
+  opciones: OpcionesConfirmacion,
+): Promise<ServiceResult<ResultadoImportacion & { clavesArchivo?: ReadonlySet<string> }>> {
   if (!parsed.ok) return parsed;
-  // Ventas: la tanda (Claves ARCA, hasta TANDA_MAX) antes de validar ediciones o escribir nada.
-  const tanda = kind === "ventas" ? leerClaves(opciones.claves) : null;
-  if (tanda && "error" in tanda) return fail(400, tanda.error);
   const { filas, ctx } = parsed.data;
+  // Ventas: la tanda (Claves ARCA, hasta TANDA_MAX). Cada Clave tiene que ser EXACTAMENTE una fila
+  // importable de este archivo (CC-F6-04b-FIX, B1): una desconocida, repetida o no importable → 400.
+  let pedidas: Set<string> | null = null;
+  if (kind === "ventas") {
+    const tanda = leerClaves(opciones.claves);
+    if ("error" in tanda) return fail(400, tanda.error);
+    for (const clave of tanda.claves) {
+      if (filas.filter((f) => f.clave === clave && importable(f)).length !== 1) return fail(400, IMPORT_MESSAGES.claveNoImportable(clave));
+    }
+    pedidas = new Set(tanda.claves);
+  }
   const validated = validarEdiciones(kind, edicionesRaw, filas, ctx, source);
   if ("error" in validated) return fail(400, validated.error);
 
   const table = TABLES[kind];
   const P = TABLES.proveedores;
-  let nuevas = filas.filter((f) => f.estado === "nueva");
-  const resultado: ResultadoImportacion = {
+  const resultado: ResultadoImportacion & { clavesArchivo?: ReadonlySet<string> } = {
     importadas: 0,
     omitidas: { yaImportadas: filas.filter((f) => f.estado === "ya_importada").length, duplicadasEnArchivo: filas.filter((f) => f.estado === "duplicada").length, enParalelo: 0 },
     conError: filas.filter((f) => f.estado === "error").map((f) => ({ fila: f.fila, motivo: f.error ?? "" })),
     proveedoresCreados: [],
   };
-  if (tanda) {
-    // Ventas, una tanda: solo las filas nuevas pedidas. Las pedidas que ya están importadas (p. ej. un
-    // reintento) cuentan como «ya importadas» de esta tanda; el resto del archivo lo informa la pantalla.
-    const pedidas = new Set(tanda.claves);
-    resultado.omitidas = { yaImportadas: filas.filter((f) => f.estado === "ya_importada" && f.clave && pedidas.has(f.clave)).length, duplicadasEnArchivo: 0, enParalelo: 0 };
+  // Ventas, una tanda: solo las filas pedidas; lo demás del archivo lo informa la vista previa.
+  const nuevas = filas.filter((f) => f.estado === "nueva" && (!pedidas || pedidas.has(f.clave!)));
+  const reparar = pedidas ? filas.filter((f) => f.estado === "falta_asiento" && pedidas.has(f.clave!)) : [];
+  if (pedidas) {
+    resultado.omitidas = { yaImportadas: 0, duplicadasEnArchivo: 0, enParalelo: 0 };
     resultado.conError = [];
-    nuevas = nuevas.filter((f) => pedidas.has(f.clave!));
+    resultado.reparadas = 0;
   }
-  if (nuevas.length === 0) return { ok: true, data: resultado };
+  if (nuevas.length === 0 && reparar.length === 0) return { ok: true, data: resultado };
 
   const provNuevos = kind === "compras" ? proveedoresNuevos(nuevas) : [];
   const provFields: Fields[] = provNuevos.map((p) => ({ [P.fields.nombre]: p.nombre, [P.fields.cuit]: p.cuit }));
-  const evaluadas = nuevas.map((f) => {
-    const ed = validated.ediciones.get(f.clave!) ?? {};
+  const evaluar1 = (f: FilaBase) => {
+    const ed = kind === "ventas" ? edicionesEfectivas(f, validated.ediciones.get(f.clave!) ?? {}) : (validated.ediciones.get(f.clave!) ?? {});
     return { fila: f, ed, ev: evaluar(kind, f, ed, ctx) };
-  });
+  };
+  const evaluadas = nuevas.map(evaluar1);
   // Ventas (CC-F6-04b): el mismo Control que la vista previa; una fila bloqueada → 400 sin escribir nada.
   const asientos: AsientoVenta[] = [];
   const contables: Fields[] = [];
+  const reparaciones: { ventaId: string; asiento: AsientoVenta; fila: number }[] = [];
+  const cambiosDeCuentas: PlannedUpdate[] = [];
   if (kind === "ventas") {
     for (const { fila, ed, ev } of evaluadas) {
       const c = controlVenta(fila, ed, ev, ctx.contable!);
@@ -251,11 +314,18 @@ async function confirmParsed(kind: Kind, parsed: ServiceResult<Parsed>, edicione
       asientos.push(c.asiento);
       contables.push(camposContablesVenta(c.categoria, c.otrosTributos));
     }
+    for (const { fila, ed, ev } of reparar.map(evaluar1)) {
+      const c = controlVenta(fila, ed, ev, ctx.contable!);
+      if (!c.ok) return fail(400, IMPORT_MESSAGES.edicionInvalida(fila.fila, c.control, source));
+      reparaciones.push({ ventaId: fila.ventaExistente!.id, asiento: c.asiento, fila: fila.fila });
+      const cambio = actualizacionCuentasVenta(fila.ventaExistente!, c.categoria, c.otrosTributos);
+      if (cambio) cambiosDeCuentas.push(cambio);
+    }
   }
   const camposCompletos = (i: number, campos: Fields): Fields => (kind === "ventas" ? { ...campos, ...contables[i] } : campos);
   // Pre-validación de payloads (sin el ID del proveedor nuevo, que se agrega después).
   const sample = evaluadas.map(({ fila, ed, ev }, i) => camposCompletos(i, camposDeFila(kind, fila, ed, ev, fila.proveedor?.id ?? null)));
-  const bad = [...provFields.map((f) => invalidFieldIds(P.id, f)), ...sample.map((f) => invalidFieldIds(table.id, f))].flat();
+  const bad = [...provFields.map((f) => invalidFieldIds(P.id, f)), ...sample.map((f) => invalidFieldIds(table.id, f)), ...cambiosDeCuentas.map((u) => invalidFieldIds(table.id, u.fields))].flat();
   if (bad.length > 0) {
     console.error("[importar] Payload inválido (bug del servidor)", { tabla: kind, campos: [...new Set(bad)] });
     return fail(500, IMPORT_MESSAGES.error);
@@ -271,8 +341,14 @@ async function confirmParsed(kind: Kind, parsed: ServiceResult<Parsed>, edicione
       camposCompletos(i, camposDeFila(kind, fila, ed, ev, fila.proveedor?.id ?? (fila.proveedor ? (provPorCuit.get(fila.proveedor.cuit) ?? null) : null))),
     );
     ids = await tx.createMany(table.id, rows, (i) => injectFault(`import:${kind}:${i}`));
+    if (cambiosDeCuentas.length > 0) await tx.update(table.id, cambiosDeCuentas, (i) => injectFault(`import:ventas:cuentas:${i}`));
   } catch {
-    return (await rollbackAndLog(tx, `importar ${kind}`)) ? fail(503, IMPORT_MESSAGES.revertido) : fail(500, IMPORT_MESSAGES.incompleto);
+    const undone = await rollbackAndLog(tx, `importar ${kind}`);
+    if (kind === "ventas") {
+      const sinRegistrar = await ventasAplicadasSinRegistro(nuevas.map((f) => f.clave!));
+      if (sinRegistrar === null || sinRegistrar.length > 0) return fail(500, IMPORT_MESSAGES.tandaIncompleta(sinRegistrar ?? [], []));
+    }
+    return undone ? fail(503, IMPORT_MESSAGES.revertido) : fail(500, IMPORT_MESSAGES.incompleto);
   }
 
   // Verificación posterior (fail-closed): proveedores (carrera → se deshace todo) y Claves ARCA
@@ -297,35 +373,74 @@ async function confirmParsed(kind: Kind, parsed: ServiceResult<Parsed>, edicione
     return undone ? fail(503, IMPORT_MESSAGES.noVerificado) : fail(500, IMPORT_MESSAGES.incompleto);
   }
 
-  // Ventas (CC-F6-04b): el asiento de cada Venta que quedó, en secuencia. Las perdedoras de la carrera ya
-  // se descartaron y nunca tuvieron asiento (el asiento va después de la verificación). Si un asiento
-  // falla, se deshace TODA la tanda: primero los asientos (por el motor), después las Ventas.
+  // Ventas (CC-F6-04b): el asiento de cada Venta que quedó (y de cada «Falta asiento»), en secuencia. Las
+  // perdedoras de la carrera ya se descartaron y nunca tuvieron asiento. Si un asiento falla, se deshace
+  // la tanda: primero los asientos de ESTE pedido (por el motor), después las Ventas creadas por este
+  // pedido (verificadas por ID). Una Venta que existía antes nunca se borra.
   if (kind === "ventas") {
     const perdidas = new Set(losers);
     const quedan = ids.map((id, i) => ({ ventaId: id, asiento: asientos[i], fila: evaluadas[i].fila.fila })).filter((x) => !perdidas.has(x.ventaId));
-    const r = await guardarAsientosDeVentas(quedan, opciones.actor, { antes: (i) => injectFault(`import:ventas:asiento:${i}`), deps: opciones.deps });
+    const items = [...quedan, ...reparaciones].sort((a, b) => a.fila - b.fila);
+    const r = await guardarAsientosDeVentas(items, opciones.actor, { antes: (i) => injectFault(`import:ventas:asiento:${i}`), deps: opciones.deps });
     if (!r.ok) {
-      const fila = quedan[r.indice].fila;
+      const fila = items[r.indice].fila;
       const { fallidas } = await revertirAsientosDeVentas(r.aRevertir, opciones.deps);
-      if (fallidas.length === 0) {
-        const undone = await rollbackAndLog(tx, `importar ventas (asiento de la fila ${fila})`);
-        const motivo = "codigo" in r.fallo ? r.fallo.error : IMPORT_MESSAGES.error;
-        return undone ? fail(503, IMPORT_MESSAGES.asientoRevertido(fila, motivo, source)) : fail(500, IMPORT_MESSAGES.incompleto);
-      }
-      // No se pudo sacar el asiento de alguna Venta: esas Ventas NO se borran (quedarían asientos colgando).
+      // Nunca se borra una Venta cuyo asiento no se pudo sacar.
+      tx.forgetCreated(table.id, fallidas);
       const borrables = quedan.map((x) => x.ventaId).filter((id) => !fallidas.includes(id));
-      try {
-        await tx.discardCreated(table.id, borrables);
-      } catch {
-        // queda en el log de abajo
+      const sinBorrar = await tx.discardVerified(table.id, borrables);
+      const cuentasOk = await tx.rollback(); // restaura las cuentas cambiadas de las «Falta asiento»
+      if (fallidas.length === 0 && sinBorrar.length === 0 && cuentasOk) {
+        console.error(`[importar] ventas (asiento de la fila ${fila}): tanda revertida`, { ventas: borrables, reparaciones: reparaciones.map((x) => x.ventaId) });
+        const motivo = "codigo" in r.fallo ? r.fallo.error : IMPORT_MESSAGES.error;
+        return fail(503, IMPORT_MESSAGES.asientoRevertido(fila, motivo, source));
       }
-      console.error("[importar] ventas: TANDA INCOMPLETA, asientos que no se pudieron revertir", { ventas: fallidas, otras: borrables });
-      return fail(500, IMPORT_MESSAGES.incompleto);
+      // Toda Venta que sigue sin asiento: las creadas que no se pudieron borrar y las «Falta asiento» del pedido.
+      const sinAsiento = [...sinBorrar, ...reparaciones.map((x) => x.ventaId).filter((id) => !fallidas.includes(id))];
+      console.error("[importar] ventas: TANDA INCOMPLETA", {
+        ventasSinAsiento: sinBorrar,
+        reparacionesSinAsiento: reparaciones.map((x) => x.ventaId).filter((id) => !fallidas.includes(id)),
+        ventasConAsientoSinSacar: fallidas,
+        asientos: await asientosQueQuedan(fallidas),
+        cuentasRestauradas: cuentasOk ? "ok" : "fallido",
+      });
+      return fail(500, IMPORT_MESSAGES.tandaIncompleta(sinAsiento, fallidas));
     }
+    resultado.reparadas = reparaciones.length;
   }
 
   resultado.importadas = ids.length - losers.length;
   resultado.omitidas.enParalelo = losers.length;
   resultado.proveedoresCreados = provNuevos;
+  if (kind === "ventas") {
+    // B1/M1: lo que falta del archivo se calcula desde la base (nunca se acumula ni se confía en el cliente).
+    const claves = clavesDelArchivo(filas);
+    resultado.clavesArchivo = claves;
+    try {
+      resultado.pendientes = (await estadoDeClavesVentas(claves)).pendientes;
+    } catch {
+      console.error("[importar] ventas: no se pudieron contar los pendientes del archivo");
+    }
+  }
   return { ok: true, data: resultado };
+}
+
+/**
+ * createMany falló (CC-F6-04b-FIX, ambigüedad): un lote pudo haberse aplicado igual sin que su ID quedara
+ * anotado, así que el rollback no lo cubre. Se CLASIFICA, no se borra a ciegas: se releen las Claves
+ * pedidas y lo que exista (después del rollback de lo anotado) es una Venta aplicada sin registrar, con
+ * «Categoría cuenta» y sin asiento → se informa (log + 500) y la próxima vista previa la muestra «Falta
+ * asiento» (reimportar la repara, no la duplica). No se borra porque no se puede probar que la creó este
+ * pedido y no otra importación en paralelo. null = no se pudo releer.
+ */
+async function ventasAplicadasSinRegistro(claves: readonly string[]): Promise<string[] | null> {
+  try {
+    const ventas = await leerVentasImportadas(new Set(claves));
+    const ids = [...ventas.values()].filter(faltaAsiento).map((v) => v.id);
+    if (ids.length > 0) console.error("[importar] ventas: lote aplicado sin registrar (quedan «Falta asiento»)", { ventas: ids });
+    return ids;
+  } catch {
+    console.error("[importar] ventas: no se pudo verificar si el lote fallido se aplicó", { claves: claves.length });
+    return null;
+  }
 }

@@ -26,7 +26,7 @@
  *
  * Nunca imprime el token. Pedidos espaciados (≤ 4 por segundo; el límite de Airtable es 5).
  */
-import { detectarInconsistencias, hayErrores } from "../../lib/contabilidad/integridad.ts";
+import { detectarInconsistencias, hayErrores, ventasSinAsientoVigente } from "../../lib/contabilidad/integridad.ts";
 import { schemaTable } from "./schema-ids.mjs";
 
 export const UPDATE_SCHEMA_MESSAGE = "Actualizá schema.ts con estos IDs antes de usar la app.";
@@ -364,7 +364,15 @@ export async function revisarDatos(request, baseId, schemaSource, ahora) {
     debe: num(r.fields?.[L.fields.debe]),
     haber: num(r.fields?.[L.fields.haber]),
   }));
-  return { ...detectarInconsistencias(asientos, lineas, ahora), asientos: asientos.length, lineas: lineas.length };
+  // CC-F6-04b-FIX: Ventas de la importación con asiento («Categoría cuenta») sin asiento Vigente.
+  const VT = schemaTable("ventas", schemaSource);
+  const ventas = (await readRecords(request, baseId, VT.id, [VT.fields.claveArca, VT.fields.categoriaCuenta])).map((r) => ({
+    id: r.id,
+    clave: typeof r.fields?.[VT.fields.claveArca] === "string" ? r.fields[VT.fields.claveArca] : "",
+    conCuenta: idsOf(r.fields?.[VT.fields.categoriaCuenta]).length > 0,
+  }));
+  const ventasSinAsiento = ventasSinAsientoVigente(ventas, asientos).map((v) => ({ id: v.id, clave: v.clave }));
+  return { ...detectarInconsistencias(asientos, lineas, ahora), ventasSinAsiento, asientos: asientos.length, lineas: lineas.length };
 }
 
 /**
@@ -489,7 +497,11 @@ export async function setupAsientos({
   for (const id of datos.borradores) log(`⚠ Borrador huérfano (no Vigente, sin vincular, de más de 10 minutos): ${id}`);
   for (const id of datos.lineasSueltas) log(`⚠ Línea de asiento sin asiento: ${id}`);
   for (const id of datos.lineasColgadas) log(`⚠ Línea de asiento que apunta a un asiento que no existe: ${id}`);
-  if (hayErrores(datos)) {
+  if (hayErrores(datos) || datos.ventasSinAsiento.length > 0) {
+    if (datos.ventasSinAsiento.length > 0) {
+      error(`✖ Ventas con «Categoría cuenta» y sin asiento Vigente (una importación que no terminó; reimportar el archivo las muestra «Falta asiento» y las repara):`);
+      for (const v of datos.ventasSinAsiento) error(`  - ${v.id} · Clave ARCA ${v.clave || "(vacía)"}`);
+    }
     if (datos.duplicados.length > 0) {
       error(`✖ Orígenes con más de un asiento Vigente (del más viejo al más nuevo; reconciliarOrigen deja el más nuevo sano y, si ninguno es sano, no toca nada):`);
       for (const d of datos.duplicados) error(`  - ${d.tabla} ${d.origen}: ${d.asientos.join(", ")}`);
@@ -503,6 +515,6 @@ export async function setupAsientos({
     return 1;
   }
   const avisos = datos.borradores.length + datos.lineasSueltas.length + datos.lineasColgadas.length;
-  log(`✔ Datos: ${datos.asientos} asientos y ${datos.lineas} líneas; ningún origen con más de un asiento Vigente y todos los Vigentes con origen, 2 o más líneas y Debe = Haber${avisos > 0 ? " (hay avisos arriba)" : ""}.`);
+  log(`✔ Datos: ${datos.asientos} asientos y ${datos.lineas} líneas; ningún origen con más de un asiento Vigente, todos los Vigentes con origen, 2 o más líneas y Debe = Haber, y ninguna Venta con «Categoría cuenta» sin asiento Vigente${avisos > 0 ? " (hay avisos arriba)" : ""}.`);
   return 0;
 }

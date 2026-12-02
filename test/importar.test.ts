@@ -229,7 +229,7 @@ describe("vista previa · estados, importes y cliente", () => {
     expect(f[0].clientePorCuit).toEqual({ id: ids.cliente, nombre: "QA Cliente" });
     expect(f[5].clientePorCuit).toBeNull();
     expect(f[5].clave).toBe(`11|2|6|${CUIT_OTRO}`); // documento con guiones → solo dígitos
-    expect(res.json.resumen).toEqual({ total: 6, nuevas: 4, yaImportadas: 0, duplicadas: 0, conError: 2 });
+    expect(res.json.resumen).toEqual({ total: 6, nuevas: 4, yaImportadas: 0, faltaAsiento: 0, duplicadas: 0, conError: 2 });
     expect(res.json.contexto.categoriaVentasPorDefecto).toEqual({ nombre: "Ingresos por servicios", id: ids.ingresoRP });
     expect(fake.calls.some((c) => c.method !== "list")).toBe(false); // la vista previa no escribe
   });
@@ -305,8 +305,13 @@ describe("confirmar · escritura", () => {
     expect(bloqueada.json.error).toBe("Revisá la fila 6: Falta cuenta de Otros Tributos");
     expect(fake.calls.slice(antes).some((c) => c.method !== "list")).toBe(false);
 
+    // Re-importar: las Claves ya importadas no son elegibles (CC-F6-04b-FIX, B1) → 400 sin escribir.
+    const antes2 = fake.calls.length;
     const again = await conf("ventas", ventasFile(), { claves: ok });
-    expect(again.json).toMatchObject({ importadas: 0, omitidas: { yaImportadas: 2 } });
+    expect(again.status).toBe(400);
+    expect(again.json.error).toBe(`El comprobante ${ok[0]} no está entre los que se pueden importar de este archivo (no existe, ya está importado, está repetido o tiene un error). Volvé a cargar la vista previa.`);
+    expect(fake.calls.slice(antes2).some((c) => c.method !== "list")).toBe(false);
+    expect((await prev("ventas", ventasFile())).json.filas.slice(0, 2).map((f: Fila) => f.estado)).toEqual(["ya_importada", "ya_importada"]);
     expect(fake.rows(T.ventas.id)).toHaveLength(2);
   });
 
@@ -378,9 +383,10 @@ describe("confirmar · escritura", () => {
 
   it("ediciones de filas que no son nuevas se ignoran; JSON roto → 400", async () => {
     fake.seed(T.ventas.id, { [V.claveArca]: `11|2|1|${CUIT_CLIENTE}` });
-    const file = arcaXlsx("ventas", [factura({ numeroDesde: 1, nroDocReceptor: CUIT_CLIENTE })]);
-    const claves = [`11|2|1|${CUIT_CLIENTE}`];
-    expect((await conf("ventas", file, { claves, ediciones: { [`11|2|1|${CUIT_CLIENTE}`]: { proyecto: "recNOEXISTE00000X" } } })).json).toMatchObject({ importadas: 0, omitidas: { yaImportadas: 1 } });
+    const file = arcaXlsx("ventas", [factura({ numeroDesde: 1, nroDocReceptor: CUIT_CLIENTE }), factura({ numeroDesde: 2, nroDocReceptor: CUIT_CLIENTE })]);
+    const claves = [`11|2|2|${CUIT_CLIENTE}`];
+    const r = await conf("ventas", file, { claves, ediciones: { [`11|2|1|${CUIT_CLIENTE}`]: { proyecto: "recNOEXISTE00000X" } } });
+    expect(r.json).toMatchObject({ importadas: 1, omitidas: { yaImportadas: 0 } });
     expect((await conf("ventas", file, { claves, rawEdiciones: "{roto" })).status).toBe(400);
   });
 });
@@ -438,11 +444,14 @@ describe("confirmar · rollback y carreras", () => {
     expect(fake.rows(T.compras.id)).toHaveLength(0);
   });
 
-  it("si el rollback también falla → 500 «quedó incompleto»", async () => {
+  it("si el rollback también falla → 500 «quedó incompleto» con las Ventas que quedaron sin asiento", async () => {
     fake.failWhen((call, i) => call.method === "create" && call.tableId === T.ventas.id && i === 1, new Error("caída"));
     fake.failWhen((call) => call.method === "delete" && call.tableId === T.ventas.id, new Error("caída"));
     const res = await conf("ventas", muchas(12));
-    expect(res).toEqual({ status: 500, json: { error: "El cambio quedó incompleto. Avisá a un administrador." } });
+    expect(res.status).toBe(500);
+    const quedan = fake.rows(T.ventas.id).map((v) => v.id);
+    expect(quedan).toHaveLength(10);
+    expect(res.json.error).toBe(`El cambio quedó incompleto. Avisá a un administrador. Ventas sin asiento (aparecen «Falta asiento» al volver a cargar el archivo): ${quedan.join(", ")}.`);
   });
 
   it("la verificación posterior no se puede leer → se deshace todo → 503", async () => {
@@ -541,10 +550,14 @@ describe("CC-F6-04b · Ventas en tandas con asiento", () => {
     expect(new Set(asientos.map((a) => a.fields[A.fields.creadoPor]))).toEqual(new Set(["ana@kairos.test"]));
   });
 
-  it("solo se importan las claves pedidas; una clave pedida que ya está importada cuenta como «ya importada»", async () => {
-    expect((await conf("ventas", muchas(5), { claves: [clave(2)] })).json).toMatchObject({ importadas: 1 });
+  it("solo se importan las claves pedidas; una clave pedida que ya está importada → 400 sin escribir (B1)", async () => {
+    expect((await conf("ventas", muchas(5), { claves: [clave(2)] })).json).toMatchObject({ importadas: 1, pendientes: 4 });
+    const antes = fake.calls.length;
     const r = await conf("ventas", muchas(5), { claves: [clave(2), clave(4)] });
-    expect(r.json).toMatchObject({ importadas: 1, omitidas: { yaImportadas: 1, duplicadasEnArchivo: 0, enParalelo: 0 } });
+    expect(r.status).toBe(400);
+    expect(r.json.error).toMatch(new RegExp(`^El comprobante ${clave(2).replaceAll("|", "\\|")} no está entre los que se pueden importar`));
+    expect(fake.calls.slice(antes).some((c) => c.method !== "list")).toBe(false);
+    expect((await conf("ventas", muchas(5), { claves: [clave(4)] })).json).toMatchObject({ importadas: 1, pendientes: 3 });
     expect(fake.rows(T.ventas.id).map((v) => v.fields[V.numeroDesde]).sort()).toEqual([2, 4]);
   });
 
@@ -611,11 +624,210 @@ describe("CC-F6-04b · Ventas en tandas con asiento", () => {
     vi.stubEnv("KAIROS_FAULT_INJECTION", "import:ventas:asiento:2");
     fake.failWhen((call) => caido && call.method === "update" && call.tableId === A.id, new Error("caída"));
     const res = await conf("ventas", muchas(3), { claves: [clave(1), clave(2), clave(3)] });
-    expect(res).toEqual({ status: 500, json: { error: "El cambio quedó incompleto. Avisá a un administrador." } });
     const quedan = fake.rows(T.ventas.id);
     expect(quedan.map((v) => v.fields[V.numeroDesde]).sort()).toEqual([1, 2]); // la 3.ª (sin asiento) sí se borró
+    expect(res).toEqual({ status: 500, json: { error: `El cambio quedó incompleto. Avisá a un administrador. Ventas cuyo asiento no se pudo sacar (no se borraron): ${quedan.map((v) => v.id).join(", ")}.` } });
     for (const v of quedan) expect(vigentesDeVenta(fake, v.id)).toHaveLength(1);
     const log = vi.mocked(console.error).mock.calls.find((c) => String(c[0]).includes("TANDA INCOMPLETA"));
-    expect(log?.[1]).toMatchObject({ ventas: quedan.map((v) => v.id).sort((a, b) => quedan.findIndex((q) => q.id === a) - quedan.findIndex((q) => q.id === b)) });
+    expect(log?.[1]).toMatchObject({ ventasSinAsiento: [], ventasConAsientoSinSacar: expect.arrayContaining(quedan.map((v) => v.id)) });
+  });
+});
+
+describe("CC-F6-04b-FIX · claves elegibles, «Falta asiento» y rollback verificado", () => {
+  beforeEach(() => loginAs(ids.admin));
+  const muchas = (n: number) => arcaXlsx("ventas", Array.from({ length: n }, (_, i) => factura({ numeroDesde: i + 1, nroDocReceptor: CUIT_CLIENTE })));
+  const clave = (n: number) => `11|2|${n}|${CUIT_CLIENTE}`;
+  const A = T.asientos;
+  const escrituras = () => fake.calls.filter((c) => c.method !== "list");
+  const noElegible = (c: string) => `El comprobante ${c} no está entre los que se pueden importar de este archivo (no existe, ya está importado, está repetido o tiene un error). Volvé a cargar la vista previa.`;
+  /** Una Venta como la deja una importación cortada entre createMany y su asiento: con «Categoría cuenta», sin asiento. */
+  const ventaSinAsiento = (n: number, extra: Record<string, unknown> = {}) =>
+    fake.seed(T.ventas.id, { [V.claveArca]: clave(n), [V.numeroDesde]: n, [V.cliente]: [ids.cliente], [V.categoriaCuenta]: [cuentas["4.2.1.03"]], ...extra });
+  const numeros = () => fake.rows(T.ventas.id).map((v) => v.fields[V.numeroDesde]).sort();
+
+  describe("B1: cada clave tiene que ser exactamente una fila importable", () => {
+    it("clave desconocida, de una fila con error o ya importada → 400 sin escribir nada; nunca 200 con 0 importadas", async () => {
+      const file = ventasFile();
+      const filas = (await prev("ventas", file)).json.filas as Fila[];
+      const conError = filas.filter((f) => f.estado === "error" && f.clave).map((f) => f.clave!);
+      for (const c of [clave(999), "basura", ...conError]) {
+        const r = await conf("ventas", file, { claves: [c] });
+        expect(r, c).toEqual({ status: 400, json: { error: noElegible(c) } });
+      }
+      // Una pedida válida junto a una desconocida → 400 y no se escribe la válida.
+      expect((await conf("ventas", file, { claves: [`11|2|1|${CUIT_CLIENTE}`, clave(999)] })).status).toBe(400);
+      expect(escrituras()).toEqual([]);
+    });
+
+    it("una clave repetida en el archivo (nueva + duplicada) es UNA fila importable → se importa una vez", async () => {
+      const file = arcaXlsx("ventas", [factura({ numeroDesde: 1, nroDocReceptor: CUIT_CLIENTE }), factura({ numeroDesde: 1, nroDocReceptor: CUIT_CLIENTE })]);
+      expect(((await prev("ventas", file)).json.filas as Fila[]).map((f) => f.estado)).toEqual(["nueva", "duplicada"]);
+      expect((await conf("ventas", file, { claves: [clave(1)] })).json).toMatchObject({ importadas: 1, pendientes: 0 });
+    });
+
+    it("`pendientes` desde la base: filas bloqueadas por el Control quedan pendientes", async () => {
+      const file = arcaXlsx("ventas", [factura({ numeroDesde: 1, nroDocReceptor: CUIT_CLIENTE }), factura({ numeroDesde: 2, nroDocReceptor: CUIT_OTRO }), factura({ numeroDesde: 3, nroDocReceptor: CUIT_CLIENTE })]);
+      expect((await conf("ventas", file, { claves: [clave(1)] })).json).toMatchObject({ importadas: 1, pendientes: 2 });
+      expect((await conf("ventas", file, { claves: [clave(3)] })).json).toMatchObject({ importadas: 1, pendientes: 1 }); // la bloqueada
+    });
+  });
+
+  describe("B2: Ventas con «Categoría cuenta» y sin asiento Vigente («Falta asiento»)", () => {
+    it("la vista previa la muestra «Falta asiento» con lo guardado; confirmar crea SOLO su asiento (Venta intacta, sin duplicar)", async () => {
+      const venta = ventaSinAsiento(1, { [V.proyecto]: [ids.proyecto], [V.unidadNegocio]: [ids.un2], [V.observaciones]: "QA" });
+      const antes = structuredClone(fake.rows(T.ventas.id).find((v) => v.id === venta)!.fields);
+      const p = await prev("ventas", muchas(2));
+      expect(p.json.filas.map((f: Fila) => f.estado)).toEqual(["falta_asiento", "nueva"]);
+      expect(p.json.filas[0].ventaExistente).toEqual({ id: venta, cuenta: cuentas["4.2.1.03"], cuentaOt: null, proyecto: ids.proyecto, unidadNegocio: ids.un2, cliente: ids.cliente });
+      expect(p.json.resumen).toMatchObject({ nuevas: 1, faltaAsiento: 1, yaImportadas: 0 });
+      // Las ediciones de Proyecto/UN de una «Falta asiento» se ignoran (la Venta no se toca).
+      const r = await conf("ventas", muchas(2), { claves: [clave(1), clave(2)], ediciones: { [clave(1)]: { proyecto: "recNOEXISTE00000X", observaciones: "otra" } } });
+      expect(r.status).toBe(200);
+      expect(r.json).toMatchObject({ importadas: 1, reparadas: 1, pendientes: 0 });
+      expect(numeros()).toEqual([1, 2]);
+      expect(ventasSinUnAsiento(fake)).toEqual([]);
+      const despues = fake.rows(T.ventas.id).find((v) => v.id === venta)!.fields;
+      expect({ ...despues, [V.asientos]: undefined }).toEqual({ ...antes, [V.asientos]: undefined });
+      // El asiento usa lo guardado: Proyecto y UN de la Venta.
+      const lineas = lineasDe(fake, vigentesDeVenta(fake, venta)[0].id);
+      expect(lineas.some((l) => (l.fields[T.lineasAsiento.fields.unidadNegocio] as string[] | undefined)?.[0] === ids.un2)).toBe(true);
+      expect(((await prev("ventas", muchas(2))).json.filas as Fila[]).map((f) => f.estado)).toEqual(["ya_importada", "ya_importada"]);
+    });
+
+    it("cambiar la cuenta de una «Falta asiento» actualiza la Venta; si la tanda falla, la cuenta vuelve a la anterior", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.stubEnv("NODE_ENV", "development");
+      const venta = ventaSinAsiento(1, { [V.proyecto]: [ids.proyecto] }); // 4.1.1.02 pide Proyecto
+      vi.stubEnv("KAIROS_FAULT_INJECTION", "import:ventas:asiento:1");
+      const falla = await conf("ventas", muchas(2), { claves: [clave(1), clave(2)], ediciones: { [clave(1)]: { cuenta: cuentas["4.1.1.02"] } } });
+      expect(falla.status).toBe(503);
+      expect(fake.rows(T.ventas.id).find((v) => v.id === venta)!.fields[V.categoriaCuenta]).toEqual([cuentas["4.2.1.03"]]);
+      vi.stubEnv("KAIROS_FAULT_INJECTION", "");
+      expect((await conf("ventas", muchas(2), { claves: [clave(1), clave(2)], ediciones: { [clave(1)]: { cuenta: cuentas["4.1.1.02"] } } })).status).toBe(200);
+      expect(fake.rows(T.ventas.id).find((v) => v.id === venta)!.fields[V.categoriaCuenta]).toEqual([cuentas["4.1.1.02"]]);
+      expect(ventasSinUnAsiento(fake)).toEqual([]);
+    });
+
+    it("una tanda de reparación que falla saca SOLO los asientos nuevos y nunca borra una Venta que ya existía", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.stubEnv("NODE_ENV", "development");
+      const v1 = ventaSinAsiento(1);
+      const v3 = ventaSinAsiento(3);
+      // Otra Venta con su asiento de antes: no se toca.
+      expect((await conf("ventas", muchas(4), { claves: [clave(4)] })).status).toBe(200);
+      const previo = fake.rows(A.id).filter((a) => a.fields[A.fields.estado] === "Vigente").map((a) => a.id);
+      vi.stubEnv("KAIROS_FAULT_INJECTION", "import:ventas:asiento:2"); // orden por fila: 1 (repara), 2 (nueva), 3 (repara)
+      const r = await conf("ventas", muchas(4), { claves: [clave(1), clave(2), clave(3)] });
+      expect(r.status).toBe(503);
+      expect(numeros()).toEqual([1, 3, 4]);
+      expect(fake.rows(T.ventas.id).map((v) => v.id)).toEqual(expect.arrayContaining([v1, v3]));
+      expect(vigentesDeVenta(fake, v1)).toHaveLength(0);
+      expect(vigentesDeVenta(fake, v3)).toHaveLength(0);
+      expect(fake.rows(A.id).filter((a) => a.fields[A.fields.estado] === "Vigente").map((a) => a.id)).toEqual(previo);
+      expect(((await prev("ventas", muchas(4))).json.filas as Fila[]).map((f) => f.estado)).toEqual(["falta_asiento", "nueva", "falta_asiento", "ya_importada"]);
+    });
+
+    it("las «Falta asiento» cuentan para el tope de 20 por tanda", async () => {
+      for (let n = 1; n <= 5; n++) ventaSinAsiento(n);
+      const claves = Array.from({ length: 21 }, (_, i) => clave(i + 1));
+      expect(await conf("ventas", muchas(21), { claves })).toEqual({ status: 400, json: { error: "Se pueden importar hasta 20 comprobantes por vez (llegaron 21)." } });
+      const r = await conf("ventas", muchas(21), { claves: claves.slice(0, 20) });
+      expect(r.json).toMatchObject({ importadas: 15, reparadas: 5, pendientes: 1 });
+    });
+
+    it("una Venta vieja (sin «Categoría cuenta» ni asiento) sigue «ya importada» y no se puede pedir", async () => {
+      fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1 });
+      expect(((await prev("ventas", muchas(1))).json.filas as Fila[])[0].estado).toBe("ya_importada");
+      expect((await conf("ventas", muchas(1), { claves: [clave(1)] })).status).toBe(400);
+      expect(fake.rows(A.id)).toHaveLength(0);
+    });
+
+    it("no se pueden leer los asientos de las Ventas existentes → la vista previa y la confirmación responden 503 (nunca clasifican)", async () => {
+      const v = ventaSinAsiento(1);
+      fake.seed(A.id, { [A.fields.estado]: "Anulado", [A.fields.origen]: "Venta", [A.fields.venta]: [v] });
+      fake.failWhen((call) => call.method === "list" && call.tableId === A.id, new Error("caída"));
+      expect(await prev("ventas", muchas(1))).toEqual({ status: 503, json: { error: "No pudimos verificar los asientos de las ventas ya importadas. Probá de nuevo." } });
+      expect((await send(confirmar, "ventas", muchas(1), { claves: [clave(1)] })).status).toBe(503);
+      expect(escrituras().filter((c) => c.tableId !== A.id || c.method !== "create")).toEqual([]);
+    });
+
+    it("createMany aplicado y después fallido (ambiguo) → se clasifica: 500 con las Ventas sin asiento; la próxima vista previa las muestra «Falta asiento» y se reparan", async () => {
+      fake.failAfter((call) => call.method === "create" && call.tableId === T.ventas.id, "todo");
+      const r = await conf("ventas", muchas(3), { claves: [clave(1), clave(2), clave(3)] });
+      expect(r.status).toBe(500);
+      const aplicadas = fake.rows(T.ventas.id).map((v) => v.id);
+      expect(aplicadas).toHaveLength(3); // el rollback no las conocía; no se borran a ciegas
+      expect(r.json.error).toBe(`El cambio quedó incompleto. Avisá a un administrador. Ventas sin asiento (aparecen «Falta asiento» al volver a cargar el archivo): ${aplicadas.join(", ")}.`);
+      expect(vi.mocked(console.error).mock.calls.some((c) => String(c[0]).includes("lote aplicado sin registrar") && JSON.stringify(c[1]).includes(aplicadas[0]))).toBe(true);
+      const p = await prev("ventas", muchas(3));
+      expect(p.json.filas.map((f: Fila) => f.estado)).toEqual(["falta_asiento", "falta_asiento", "falta_asiento"]);
+    });
+
+    it("corte entre createMany y el primer asiento (las Ventas quedan, ningún asiento) → «Falta asiento» → se reparan sin duplicar", async () => {
+      expect((await conf("ventas", muchas(2), { claves: [clave(1), clave(2)] })).status).toBe(200);
+      // El proceso se cortó antes de los asientos: se sacan como si nunca se hubieran creado.
+      const ventas = fake.rows(T.ventas.id).map((v) => v.id);
+      fake.rows(T.lineasAsiento.id).length = 0;
+      fake.rows(A.id).length = 0;
+      for (const v of fake.rows(T.ventas.id)) delete v.fields[V.asientos];
+      expect(((await prev("ventas", muchas(2))).json.filas as Fila[]).map((f) => f.estado)).toEqual(["falta_asiento", "falta_asiento"]);
+      const r = await conf("ventas", muchas(2), { claves: [clave(1), clave(2)] });
+      expect(r.json).toMatchObject({ importadas: 0, reparadas: 2, pendientes: 0 });
+      expect(fake.rows(T.ventas.id).map((v) => v.id)).toEqual(ventas);
+      expect(ventasSinUnAsiento(fake)).toEqual([]);
+    });
+  });
+
+  describe("B3: un rollback que falla no esconde huérfanas", () => {
+    /** Falla la reversión de los asientos de las Ventas con estos números (por el link del asiento). */
+    const trabarReversion = (nums: number[], desde: () => boolean) =>
+      fake.failWhen((call) => {
+        if (!desde() || call.method !== "update" || call.tableId !== A.id) return false;
+        return (call.payload as { id: string }[]).some((p) => {
+          const a = fake.rows(A.id).find((x) => x.id === p.id);
+          const vid = (a?.fields[A.fields.venta] as string[] | undefined)?.[0];
+          return nums.includes(fake.rows(T.ventas.id).find((v) => v.id === vid)?.fields[V.numeroDesde] as number);
+        });
+      }, new Error("caída"));
+
+    it("fallan las reversiones de 2 asientos y el borrado de la 3.ª Venta una vez → se reintenta y verifica; 500 lista las trabadas; no se borra ninguna con asiento", async () => {
+      let caido = false;
+      vi.spyOn(console, "warn").mockImplementation(() => void (caido = true));
+      vi.stubEnv("NODE_ENV", "development");
+      vi.stubEnv("KAIROS_FAULT_INJECTION", "import:ventas:asiento:3");
+      trabarReversion([1, 2], () => caido);
+      let deletes = 0;
+      fake.failWhen((call) => caido && call.method === "delete" && call.tableId === T.ventas.id && ++deletes === 1, new Error("caída"));
+      const r = await conf("ventas", muchas(4), { claves: [1, 2, 3, 4].map(clave) });
+      expect(r.status).toBe(500);
+      const quedan = fake.rows(T.ventas.id);
+      expect(quedan.map((v) => v.fields[V.numeroDesde]).sort()).toEqual([1, 2]); // la 3.ª y la 4.ª se borraron en el reintento
+      for (const v of quedan) expect(vigentesDeVenta(fake, v.id)).toHaveLength(1);
+      expect(deletes).toBe(2);
+      expect(r.json.error).toBe(`El cambio quedó incompleto. Avisá a un administrador. Ventas cuyo asiento no se pudo sacar (no se borraron): ${quedan.map((v) => v.id).join(", ")}.`);
+      const log = vi.mocked(console.error).mock.calls.find((c) => String(c[0]).includes("TANDA INCOMPLETA"))?.[1] as Record<string, unknown>;
+      expect(log).toMatchObject({ ventasSinAsiento: [], ventasConAsientoSinSacar: expect.arrayContaining(quedan.map((v) => v.id)) });
+      expect(Object.keys(log.asientos as object).sort()).toEqual(quedan.map((v) => v.id).sort());
+    });
+
+    it("el borrado de la 3.ª Venta falla también en el reintento → ella (y la 4.ª, del mismo pedido) quedan listadas «sin asiento» en la respuesta y el log", async () => {
+      let caido = false;
+      vi.spyOn(console, "warn").mockImplementation(() => void (caido = true));
+      vi.stubEnv("NODE_ENV", "development");
+      vi.stubEnv("KAIROS_FAULT_INJECTION", "import:ventas:asiento:3");
+      trabarReversion([1, 2], () => caido);
+      fake.failWhen((call) => caido && call.method === "delete" && call.tableId === T.ventas.id && (call.payload as string[]).some((id) => fake.rows(T.ventas.id).find((v) => v.id === id)?.fields[V.numeroDesde] === 3), new Error("caída"));
+      const r = await conf("ventas", muchas(4), { claves: [1, 2, 3, 4].map(clave) });
+      expect(r.status).toBe(500);
+      const porNumero = (n: number) => fake.rows(T.ventas.id).find((v) => v.fields[V.numeroDesde] === n)!.id;
+      expect(numeros()).toEqual([1, 2, 3, 4]);
+      expect(r.json.error).toContain(`Ventas sin asiento (aparecen «Falta asiento» al volver a cargar el archivo): ${porNumero(3)}, ${porNumero(4)}.`);
+      expect(r.json.error).toContain(`Ventas cuyo asiento no se pudo sacar (no se borraron): ${porNumero(1)}, ${porNumero(2)}.`);
+      expect(vigentesDeVenta(fake, porNumero(3))).toHaveLength(0);
+      const log = vi.mocked(console.error).mock.calls.find((c) => String(c[0]).includes("TANDA INCOMPLETA"))?.[1];
+      expect(log).toMatchObject({ ventasSinAsiento: [porNumero(3), porNumero(4)] });
+      // Las dos sin asiento se reparan reimportando.
+      expect(((await prev("ventas", muchas(4))).json.filas as Fila[]).map((f) => f.estado)).toEqual(["ya_importada", "ya_importada", "falta_asiento", "falta_asiento"]);
+    });
   });
 });

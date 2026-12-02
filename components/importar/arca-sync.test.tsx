@@ -33,7 +33,7 @@ const PREVIEW: Preview = {
     },
   ],
   contexto: { proyectos: [], unidades: [], categorias: [{ id: "recCAT00000000000", nombre: "Ingresos por servicios", tipo: "Ingreso", requiereProyecto: false }], socios: [], categoriaVentasPorDefecto: { nombre: "Ingresos por servicios", id: "recCAT00000000000" } },
-  resumen: { total: 1, nuevas: 1, yaImportadas: 0, duplicadas: 0, conError: 0 },
+  resumen: { total: 1, nuevas: 1, yaImportadas: 0, faltaAsiento: 0, duplicadas: 0, conError: 0 },
   proveedoresNuevos: [],
 };
 

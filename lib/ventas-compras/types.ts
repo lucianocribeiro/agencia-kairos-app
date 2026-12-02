@@ -7,11 +7,17 @@ export interface Ref {
   nombre: string;
 }
 
-export type Estado = "nueva" | "ya_importada" | "duplicada" | "error";
+/**
+ * «falta_asiento» (solo Ventas, CC-F6-04b-FIX): la Venta ya existe, la creó la importación con asiento
+ * («Categoría cuenta» cargada) y no tiene asiento Vigente. Se puede confirmar: no se crea otra Venta,
+ * solo su asiento.
+ */
+export type Estado = "nueva" | "ya_importada" | "falta_asiento" | "duplicada" | "error";
 
 export const ESTADO_LABEL: Record<Estado, string> = {
   nueva: "Nueva",
   ya_importada: "Ya importada",
+  falta_asiento: "Falta asiento",
   duplicada: "Duplicada en el archivo",
   error: "Con error",
 };
@@ -57,6 +63,18 @@ export interface FilaBase {
   clientePorCuit: Ref | null;
   /** Compras: proveedor por CUIT del emisor (existente o a crear). */
   proveedor: ProveedorFila | null;
+  /** Solo estado «falta_asiento»: la Venta existente, con lo que tiene guardado (el asiento sale de esto). */
+  ventaExistente?: VentaReparable;
+}
+
+/** Una Venta ya creada sin asiento Vigente (IDs de lo guardado en la Venta). */
+export interface VentaReparable {
+  id: string;
+  cuenta: string | null;
+  cuentaOt: string | null;
+  proyecto: string | null;
+  unidadNegocio: string | null;
+  cliente: string | null;
 }
 
 /** Lo que el usuario puede cambiar antes de confirmar. Vacío / ausente = valor por defecto. */
@@ -108,6 +126,8 @@ export interface Resumen {
   total: number;
   nuevas: number;
   yaImportadas: number;
+  /** Ventas: ya creadas sin asiento Vigente (se reparan al confirmar). */
+  faltaAsiento: number;
   duplicadas: number;
   conError: number;
 }
@@ -131,4 +151,13 @@ export interface ResultadoImportacion {
   };
   conError: { fila: number; motivo: string }[];
   proveedoresCreados: { nombre: string; cuit: string }[];
+  /** Ventas: Ventas existentes («Falta asiento») a las que esta tanda les registró el asiento. */
+  reparadas?: number;
+  /**
+   * Ventas: comprobantes del archivo que, después de esta tanda, siguen sin importar (no están en la
+   * base, o están sin asiento Vigente). Calculado desde la base. Ausente si no se pudo leer.
+   */
+  pendientes?: number;
+  /** Sincronización: el log no se pudo actualizar (la importación sí se hizo). Aviso no bloqueante. */
+  avisoRegistro?: string;
 }

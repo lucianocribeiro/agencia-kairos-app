@@ -1,12 +1,15 @@
 import "server-only";
 
+import type { PlannedUpdate } from "@/lib/abm/server/compensation";
 import { getAirtableClient, type Fields } from "@/lib/airtable/client";
 import { TABLES } from "@/lib/airtable/schema";
+import type { VentaReparable } from "@/lib/ventas-compras/types";
 
 import type { CuentaContable } from "../asientos";
+import { ventasConAsientoVigente } from "../integridad";
 import { cuentasCategoriaVentas, type AsientoVenta } from "../ventas";
 import type { ContextoContableVentas, CuentaOpcion } from "../ventas-importacion";
-import { borrarAsientoDeOrigen, guardarAsiento, leerAsientosDeOrigen, type Actor, type Deps, type FalloAsiento } from "./asientos";
+import { borrarAsientoDeOrigen, guardarAsiento, leerAsientosDeOrigen, leerPorIds, type Actor, type Deps, type FalloAsiento } from "./asientos";
 import { leerCuentasPorDefecto } from "./parametros-cuentas";
 
 /**
@@ -119,4 +122,99 @@ export async function ventaConAsientoVigente(id: string): Promise<boolean | null
   } catch {
     return null;
   }
+}
+
+// ── CC-F6-04b-FIX: Ventas ya creadas, con o sin asiento ───────────────────────
+
+const ids = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+
+/** Una Venta existente por Clave ARCA, con lo que la importación necesita saber de su asiento. */
+export interface VentaImportada extends VentaReparable {
+  clave: string;
+  /** Tiene «Categoría cuenta» (la creó la importación con asiento). */
+  conCuenta: boolean;
+  /** Algún asiento Vigente la vincula. */
+  conVigente: boolean;
+}
+
+/**
+ * Las Ventas cuyas Claves ARCA están en `claves`, con el estado de su asiento (Ventas › «Asientos» y el
+ * Estado de cada asiento, que además tiene que vincular a la Venta). LANZA si una lectura falla: quien
+ * llama falla cerrado (503) y nunca clasifica a ciegas. Si hay Claves repetidas en la base, la primera.
+ */
+export async function leerVentasImportadas(claves: ReadonlySet<string>): Promise<Map<string, VentaImportada>> {
+  const F = V.fields;
+  const out = new Map<string, VentaImportada>();
+  if (claves.size === 0) return out;
+  const registros = await getAirtableClient().list(V.id, {
+    fields: [F.claveArca, F.categoriaCuenta, F.cuentaOtrosTributos, F.asientos, F.proyecto, F.unidadNegocio, F.cliente],
+  });
+  const delArchivo = registros.filter((r) => claves.has(text(r.fields[F.claveArca])));
+  const vinculados = delArchivo.flatMap((r) => ids(r.fields[F.asientos]));
+  const A = TABLES.asientos;
+  const asientos = vinculados.length === 0 ? [] : await leerPorIds(A.id, vinculados, [A.fields.estado, A.fields.venta]);
+  const conVigente = ventasConAsientoVigente(asientos.map((a) => ({ estado: typeof a.fields[A.fields.estado] === "string" ? (a.fields[A.fields.estado] as string) : null, venta: ids(a.fields[A.fields.venta]) })));
+  for (const r of delArchivo) {
+    const clave = text(r.fields[F.claveArca]);
+    if (out.has(clave)) continue;
+    const cuenta = ids(r.fields[F.categoriaCuenta])[0] ?? null;
+    out.set(clave, {
+      id: r.id,
+      clave,
+      cuenta,
+      cuentaOt: ids(r.fields[F.cuentaOtrosTributos])[0] ?? null,
+      proyecto: ids(r.fields[F.proyecto])[0] ?? null,
+      unidadNegocio: ids(r.fields[F.unidadNegocio])[0] ?? null,
+      cliente: ids(r.fields[F.cliente])[0] ?? null,
+      conCuenta: cuenta !== null,
+      conVigente: conVigente.has(r.id),
+    });
+  }
+  return out;
+}
+
+/** Venta incompleta de la importación: «Categoría cuenta» y sin asiento Vigente. */
+export const faltaAsiento = (v: Pick<VentaImportada, "conCuenta" | "conVigente">) => v.conCuenta && !v.conVigente;
+
+/**
+ * Estado de las Claves de un archivo, desde la base: `conAsiento` = Ventas con asiento Vigente;
+ * `pendientes` = Claves que no están en la base o están como «Falta asiento». LANZA si no se puede leer.
+ */
+export async function estadoDeClavesVentas(claves: ReadonlySet<string>): Promise<{ conAsiento: number; pendientes: number }> {
+  const ventas = await leerVentasImportadas(claves);
+  let conAsiento = 0;
+  let pendientes = 0;
+  for (const clave of claves) {
+    const v = ventas.get(clave);
+    if (!v || faltaAsiento(v)) pendientes++;
+    if (v?.conVigente) conAsiento++;
+  }
+  return { conAsiento, pendientes };
+}
+
+/**
+ * Reparación de una Venta «Falta asiento»: si el usuario eligió otras cuentas que las guardadas, el cambio
+ * de los links (con los valores anteriores, para el rollback). null si no cambia nada.
+ */
+export function actualizacionCuentasVenta(venta: VentaReparable, categoria: string, otrosTributos: string | null): PlannedUpdate | null {
+  if (venta.cuenta === categoria && venta.cuentaOt === otrosTributos) return null;
+  const F = V.fields;
+  return {
+    id: venta.id,
+    fields: { [F.categoriaCuenta]: [categoria], [F.cuentaOtrosTributos]: otrosTributos ? [otrosTributos] : [] },
+    previous: { [F.categoriaCuenta]: venta.cuenta ? [venta.cuenta] : [], [F.cuentaOtrosTributos]: venta.cuentaOt ? [venta.cuentaOt] : [] },
+  };
+}
+
+/** Los asientos (cualquier Estado) que todavía vinculan a cada Venta, para el log. Nunca lanza. */
+export async function asientosQueQuedan(ventaIds: readonly string[]): Promise<Record<string, string[] | "ilegible">> {
+  const out: Record<string, string[] | "ilegible"> = {};
+  for (const id of ventaIds) {
+    try {
+      out[id] = ((await leerAsientosDeOrigen({ tabla: "ventas", id })) ?? []).map((a) => a.id);
+    } catch {
+      out[id] = "ilegible";
+    }
+  }
+  return out;
 }

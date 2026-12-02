@@ -45,11 +45,30 @@ export const etiquetaCuenta = (c: Pick<CuentaOpcion, "codigo" | "nombre">) => `$
 
 const has = (v: string | undefined): v is string => typeof v === "string" && v !== "";
 
-/** Cuentas efectivas de la fila: la elegida o la por defecto (Categoría); la de Otros Tributos solo si hay Otros Tributos. */
-export function cuentasDeFila(fila: Pick<FilaBase, "importes">, ed: Ediciones, contable: ContextoContableVentas): { categoria: string | null; otrosTributos: string | null } {
+/**
+ * Ediciones efectivas de una fila. En una fila «Falta asiento» (CC-F6-04b-FIX) la Venta ya existe y no se
+ * toca: el asiento sale de lo que tiene guardado (Proyecto y UN); del usuario solo cuentan las cuentas.
+ */
+export function edicionesEfectivas(fila: Pick<FilaBase, "ventaExistente">, ed: Ediciones): Ediciones {
+  const ve = fila.ventaExistente;
+  if (!ve) return ed;
   return {
-    categoria: has(ed.cuenta) ? ed.cuenta : contable.cuentaPorDefecto,
-    otrosTributos: fila.importes.otros !== 0 && has(ed.cuentaOt) ? ed.cuentaOt : null,
+    ...(ve.proyecto ? { proyecto: ve.proyecto } : {}),
+    ...(ve.unidadNegocio ? { unidadNegocio: ve.unidadNegocio } : {}),
+    ...(has(ed.cuenta) ? { cuenta: ed.cuenta } : {}),
+    ...(has(ed.cuentaOt) ? { cuentaOt: ed.cuentaOt } : {}),
+  };
+}
+
+/**
+ * Cuentas efectivas de la fila: la elegida, la ya guardada en la Venta («Falta asiento») o la por defecto
+ * (Categoría); la de Otros Tributos solo si hay Otros Tributos.
+ */
+export function cuentasDeFila(fila: Pick<FilaBase, "importes" | "ventaExistente">, ed: Ediciones, contable: ContextoContableVentas): { categoria: string | null; otrosTributos: string | null } {
+  const ve = fila.ventaExistente;
+  return {
+    categoria: has(ed.cuenta) ? ed.cuenta : (ve?.cuenta ?? contable.cuentaPorDefecto),
+    otrosTributos: fila.importes.otros !== 0 ? (has(ed.cuentaOt) ? ed.cuentaOt : (ve?.cuentaOt ?? null)) : null,
   };
 }
 
@@ -59,8 +78,11 @@ export type ControlVenta = { ok: true; asiento: AsientoVenta; categoria: string;
  * El Control de una fila NUEVA de Ventas. `ok: true` trae el asiento que se va a guardar al confirmar
  * (y las cuentas a escribir en la Venta). `ev` es el de `evaluar` con las mismas ediciones.
  */
-export function controlVenta(fila: FilaBase, ed: Ediciones, ev: Evaluacion, contable: ContextoContableVentas): ControlVenta {
+export function controlVenta(fila: FilaBase, ed: Ediciones, evaluada: Evaluacion, contable: ContextoContableVentas): ControlVenta {
   const M = CONTROL_VENTA_MESSAGES;
+  // «Falta asiento»: el Cliente del asiento es el que ya tiene la Venta.
+  const ve = fila.ventaExistente;
+  const ev: Evaluacion = ve ? { ...evaluada, cliente: ve.cliente ? { id: ve.cliente, nombre: evaluada.cliente?.id === ve.cliente ? evaluada.cliente.nombre : "" } : null } : evaluada;
   const no = (control: string): ControlVenta => ({ ok: false, control });
   if (fila.signo === 0) return no(MENSAJES.tipoNoReconocido);
   if (has(ed.proyecto) && !ev.proyecto) return no(MENSAJES.proyectoInexistente);

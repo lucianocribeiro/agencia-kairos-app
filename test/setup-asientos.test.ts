@@ -56,7 +56,7 @@ const fullParams = (): Rec[] => PARAMETROS.map((p: { concepto: string; valor: st
 
 /** Meta API + Parámetros en memoria. `rejectNumberPrimary`: 422 si el primario es un número. */
 type Registro = { id: string; createdTime: string; fields: Record<string, unknown> };
-function fakeAirtable(tables: Table[], params: Rec[], opts: { rejectNumberPrimary?: boolean; asientos?: Registro[]; lineas?: Registro[] } = {}) {
+function fakeAirtable(tables: Table[], params: Rec[], opts: { rejectNumberPrimary?: boolean; asientos?: Registro[]; lineas?: Registro[]; ventas?: Registro[] } = {}) {
   const calls: { method: string; url: string; body?: unknown }[] = [];
   const fn = async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
@@ -65,6 +65,7 @@ function fakeAirtable(tables: Table[], params: Rec[], opts: { rejectNumberPrimar
     calls.push({ method, url, body });
     if (method === "GET" && url.includes(`/v0/appxGhn6qLbmWvMke/${TABLES.asientos.id}?`)) return Response.json({ records: opts.asientos ?? [] });
     if (method === "GET" && url.includes(`/v0/appxGhn6qLbmWvMke/${TABLES.lineasAsiento.id}?`)) return Response.json({ records: opts.lineas ?? [] });
+    if (method === "GET" && url.includes(`/v0/appxGhn6qLbmWvMke/${TABLES.ventas.id}?`)) return Response.json({ records: opts.ventas ?? [] });
     if (url.includes(`/${TABLES.parametros.id}`)) {
       if (method === "GET") return Response.json({ records: params });
       if (method === "POST") {
@@ -225,6 +226,38 @@ describe("setup-asientos · --verify", () => {
     it("un Vigente de Migración sin link no es error (no tiene registro de origen)", async () => {
       const r = await run(fakeAirtable(fullBase(), fullParams(), { asientos: [asiento("recM1", "2026-07-01T10:00:00.000Z", "Vigente", [], "Migración")], lineas: pares("recM1") }), true);
       expect(r.code).toBe(0);
+    });
+
+    describe("CC-F6-04b-FIX: Ventas con «Categoría cuenta» y sin asiento Vigente", () => {
+      const VF = TABLES.ventas.fields;
+      const venta = (id: string, clave: string, cuenta: boolean) => ({ id, createdTime: "2026-07-01T10:00:00.000Z", fields: { [VF.claveArca]: clave, ...(cuenta ? { [VF.categoriaCuenta]: ["recCUENTA0000001"] } : {}) } });
+      const deVenta = (id: string, estado: string, ventaId: string) => ({ id, createdTime: "2026-07-01T10:00:00.000Z", fields: { [AF.estado]: estado, [AF.origen]: "Venta", [AF.venta]: [ventaId] } });
+
+      it("una Venta con cuenta y sin Vigente (sin asiento, o solo Anulado) → 1 con el ID y la Clave; la vieja sin cuenta no cuenta; solo GET", async () => {
+        const ventas = [venta("recVSIN0000000001", "11|2|1|30111111118", true), venta("recVANU0000000002", "11|2|2|30111111118", true), venta("recVOK00000000003", "11|2|3|30111111118", true), venta("recVVIEJA00000004", "11|2|4|30111111118", false)];
+        const asientos = [deVenta("recAANU", "Anulado", "recVANU0000000002"), deVenta("recAOK", "Vigente", "recVOK00000000003")];
+        const r = await run(fakeAirtable(fullBase(), fullParams(), { ventas, asientos, lineas: pares("recAOK") }), true);
+        expect(r.code).toBe(1);
+        expect(r.writes).toEqual([]);
+        expect(r.err).toContain("Ventas con «Categoría cuenta» y sin asiento Vigente");
+        expect(r.err).toContain("  - recVSIN0000000001 · Clave ARCA 11|2|1|30111111118");
+        expect(r.err).toContain("  - recVANU0000000002 · Clave ARCA 11|2|2|30111111118");
+        expect(r.err).not.toContain("recVOK00000000003");
+        expect(r.err).not.toContain("recVVIEJA00000004");
+      });
+
+      it("todas con su Vigente, o Ventas viejas sin cuenta ni asiento → 0", async () => {
+        const ventas = [venta("recVOK00000000003", "11|2|3|30111111118", true), venta("recVVIEJA00000004", "11|2|4|30111111118", false)];
+        const r = await run(fakeAirtable(fullBase(), fullParams(), { ventas, asientos: [deVenta("recAOK", "Vigente", "recVOK00000000003")], lineas: pares("recAOK") }), true);
+        expect(r.code).toBe(0);
+        expect(r.out).toContain("ninguna Venta con «Categoría cuenta» sin asiento Vigente");
+      });
+
+      it("el helper puro (compartido con la app)", async () => {
+        const { ventasSinAsientoVigente } = await import("@/lib/contabilidad/integridad");
+        const ventas = [{ id: "a", conCuenta: true }, { id: "b", conCuenta: true }, { id: "c", conCuenta: false }];
+        expect(ventasSinAsientoVigente(ventas, [{ estado: "Vigente", venta: ["b"] }, { estado: "Anulado", venta: ["a"] }]).map((v) => v.id)).toEqual(["a"]);
+      });
     });
 
     it("sin datos → 0 sin avisos; sin --verify no se revisan los datos", async () => {

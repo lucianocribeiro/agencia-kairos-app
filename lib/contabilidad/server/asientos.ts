@@ -1032,13 +1032,40 @@ async function regenerar(ref: OrigenRef, input: AsientoInput, actor: Actor, deps
  * mientras tanto otra operación dejó un asiento Vigente nuevo en el origen → 409 (ese no se toca).
  */
 export async function borrarAsientoDeOrigen(ref: OrigenRef, deps: Deps = {}): Promise<ResultadoAsiento<{ ids: string[] }>> {
-  return porOrigen(ref, () => borrar(ref, deps));
+  return porOrigen(ref, () => borrar(ref, deps, null));
 }
 
-async function borrar(ref: OrigenRef, deps: Deps): Promise<ResultadoAsiento<{ ids: string[] }>> {
-  const label = "borrarAsientoDeOrigen";
-  const existentes = await leerAsientosDeOrigen(ref);
-  if (existentes === null) return fallo(404, "sinOrigen", ASIENTO_SERVER_MESSAGES.sinOrigen);
+/**
+ * Borra UN asiento por ID (CC-F6-04b-FIX3), con el mismo protocolo que `borrarAsientoDeOrigen` y bajo el
+ * mismo candado del origen: Anulado + desvincular, relectura, `borrarAsientosConfirmados`. Los demás
+ * asientos del origen (Vigentes o no) NUNCA se tocan; uno que ya estaba vinculado antes no cuenta como
+ * «apareció otro Vigente». Sirve para un asiento propio Vigente o que otra operación dejó Anulado. Si
+ * el asiento ya no está vinculado al origen: si no existe → OK sin borrar nada; si existe, se borra solo
+ * si se confirma Anulado y sin vincular (si no → 500, queda para --verify). Para revertir lo que creó
+ * un pedido: el llamador pasa el ID que le devolvió `guardarAsiento`.
+ */
+export async function borrarAsientoPorId(ref: OrigenRef, asientoId: string, deps: Deps = {}): Promise<ResultadoAsiento<{ ids: string[] }>> {
+  return porOrigen(ref, () => borrar(ref, deps, asientoId));
+}
+
+/**
+ * El candado por origen del motor, para que un llamador relea y escriba EL ORIGEN (p. ej. borrar una
+ * Venta recién creada en un rollback) sin que un `guardarAsiento` de la misma instancia se intercale
+ * (CC-F6-04b-FIX3). Solo dentro de este proceso (ver `porOrigen`). Dentro de `fn` NO se llama a una
+ * escritura del motor del mismo origen (esperaría a sí misma).
+ */
+export function enExclusivaDeOrigen<T>(ref: OrigenRef, fn: () => Promise<T>): Promise<T> {
+  return porOrigen(ref, fn);
+}
+
+async function borrar(ref: OrigenRef, deps: Deps, soloId: string | null): Promise<ResultadoAsiento<{ ids: string[] }>> {
+  const label = soloId ? "borrarAsientoPorId" : "borrarAsientoDeOrigen";
+  const leidos = await leerAsientosDeOrigen(ref);
+  if (leidos === null) return fallo(404, "sinOrigen", ASIENTO_SERVER_MESSAGES.sinOrigen);
+  // Por ID: solo ese; los que ya estaban vinculados (`previos`) no son «nuevos» ni se tocan.
+  const existentes = soloId ? leidos.filter((a) => a.id === soloId) : leidos;
+  const previos = new Set(leidos.map((a) => a.id));
+  if (soloId && existentes.length === 0) return borrarSuelto(soloId, deps, label, ref.id);
   for (const a of existentes) {
     const mes = await verificarMesAbierto(a.fecha ?? "");
     if (!mes.ok) return fallo(409, "mesCerrado", mes.error);
@@ -1073,7 +1100,7 @@ async function borrar(ref: OrigenRef, deps: Deps): Promise<ResultadoAsiento<{ id
     if (ahora === null) return incompleto(label, { origen: ref.id, asientos: [...nuestros] });
     quedan = ahora.filter((a) => nuestros.has(a.id));
   }
-  const ajenos = ahora.filter((a) => !nuestros.has(a.id) && a.estado === "Vigente");
+  const ajenos = ahora.filter((a) => !nuestros.has(a.id) && !previos.has(a.id) && a.estado === "Vigente");
 
   if (quedan.length > 0) {
     // No se pudo desvincular todo: se vuelve atrás solo si ningún otro Vigente apareció.
@@ -1117,7 +1144,7 @@ async function borrar(ref: OrigenRef, deps: Deps): Promise<ResultadoAsiento<{ id
   // Relectura final: si apareció un Vigente que no es nuestro (antes o durante el borrado), no se toca → 409.
   const final = await conReintento(() => leerAsientosDeOrigen(ref));
   if (final === null) return incompleto(label, { origen: ref.id, motivo: "relectura final", asientos: [...nuestros] });
-  const ajenosFinal = final.filter((a) => !nuestros.has(a.id) && a.estado === "Vigente");
+  const ajenosFinal = final.filter((a) => !nuestros.has(a.id) && !previos.has(a.id) && a.estado === "Vigente");
   if (!resultado.ok && ajenos.length === 0 && ajenosFinal.length === 0) {
     return incompleto(label, { origen: ref.id, noConfirmados: resultado.noConfirmados, quedan: resultado.quedan });
   }
@@ -1126,6 +1153,17 @@ async function borrar(ref: OrigenRef, deps: Deps): Promise<ResultadoAsiento<{ id
     return fallo(409, "concurrente", ASIENTO_SERVER_MESSAGES.concurrente);
   }
   return { ok: true, data: { ids: [...nuestros] } };
+}
+
+/** Un asiento propio que ya no está vinculado al origen: se borra solo si existe y se confirma Anulado y sin vincular. */
+async function borrarSuelto(asientoId: string, deps: Deps, label: string, origenId: string): Promise<ResultadoAsiento<{ ids: string[] }>> {
+  const leido = await conReintento(async () => (await leerPorIds(A.id, [asientoId], CAMPOS_ASIENTO)).map(toAsiento));
+  if (leido === null) return incompleto(label, { origen: origenId, asiento: asientoId, motivo: "no se pudo leer" });
+  if (leido.length === 0) return { ok: true, data: { ids: [] } };
+  const mes = await verificarMesAbierto(leido[0].fecha ?? "");
+  if (!mes.ok) return fallo(409, "mesCerrado", mes.error);
+  const r = await borrarAsientosConfirmados([asientoId], deps, label, origenId, new Map([[asientoId, leido[0].lineas]]));
+  return r.ok ? { ok: true, data: { ids: [asientoId] } } : incompleto(label, { origen: origenId, noConfirmados: r.noConfirmados, quedan: r.quedan });
 }
 
 /**

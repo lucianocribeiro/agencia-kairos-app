@@ -38,6 +38,8 @@ const C = T.compras.fields;
 const U = T.usuarios.fields;
 
 const CUIT_CLIENTE = cuitSintetico("30", 11111111);
+/** Lo que una importación anterior guardó de `factura({ nroDocReceptor: CUIT_CLIENTE })` (columnas ARCA; CC-F6-04b-FIX3). */
+const GUARDADO_POR_IMPORTACION = { [T.ventas.fields.fecha]: "2026-10-15", [T.ventas.fields.nroDocReceptor]: CUIT_CLIENTE, [T.ventas.fields.moneda]: "$", [T.ventas.fields.impTotal]: 1000, [T.ventas.fields.totalIva]: 0 };
 const CUIT_OTRO = cuitSintetico("30", 22222222);
 const CUIT_PROV_EXISTE = cuitSintetico("30", 33333333);
 const CUIT_PROV_NUEVO = cuitSintetico("27", 44444444);
@@ -762,7 +764,7 @@ describe("CC-F6-04b-FIX · claves elegibles, «Falta asiento» y rollback verifi
     });
 
     it("una Venta vieja (sin «Categoría cuenta» ni asiento) sigue «ya importada»: pedirla se saltea (yaImportadas) y no recibe asiento", async () => {
-      fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1 });
+      fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1, ...GUARDADO_POR_IMPORTACION });
       expect(((await prev("ventas", muchas(1))).json.filas as Fila[])[0].estado).toBe("ya_importada");
       expect((await conf("ventas", muchas(1), { claves: [clave(1)] })).json).toMatchObject({ importadas: 0, reparadas: 0, yaImportadas: 1 });
       expect(fake.rows(A.id)).toHaveLength(0);
@@ -827,16 +829,16 @@ describe("CC-F6-04b-FIX · claves elegibles, «Falta asiento» y rollback verifi
       const r = await conf("ventas", muchas(4), { claves: [1, 2, 3, 4].map(clave) });
       expect(r.status).toBe(500);
       const quedan = fake.rows(T.ventas.id);
-      expect(quedan.map((v) => v.fields[V.numeroDesde]).sort()).toEqual([1, 2]); // la 3.ª y la 4.ª se borraron en el reintento
+      expect(quedan.map((v) => v.fields[V.numeroDesde]).sort()).toEqual([1, 2]); // la 3.ª (en el reintento) y la 4.ª se borraron
       for (const v of quedan) expect(vigentesDeVenta(fake, v.id)).toHaveLength(1);
-      expect(deletes).toBe(2);
+      expect(deletes).toBe(3); // CC-F6-04b-FIX3: de a una bajo el candado: 3.ª (falla + reintento) y 4.ª
       expect(r.json.error).toBe(`El cambio quedó incompleto. Avisá a un administrador. Ventas cuyo asiento no se pudo sacar (no se borraron): ${quedan.map((v) => v.id).join(", ")}.`);
       const log = vi.mocked(console.error).mock.calls.find((c) => String(c[0]).includes("TANDA INCOMPLETA"))?.[1] as Record<string, unknown>;
       expect(log).toMatchObject({ ventasSinAsiento: [], ventasConAsientoSinSacar: expect.arrayContaining(quedan.map((v) => v.id)) });
       expect(Object.keys(log.asientos as object).sort()).toEqual(quedan.map((v) => v.id).sort());
     });
 
-    it("el borrado de la 3.ª Venta falla también en el reintento → ella (y la 4.ª, del mismo pedido) quedan listadas «sin asiento» en la respuesta y el log", async () => {
+    it("el borrado de la 3.ª Venta falla también en el reintento → solo ella queda listada «sin asiento» (la 4.ª se borra aparte, CC-F6-04b-FIX3)", async () => {
       let caido = false;
       vi.spyOn(console, "warn").mockImplementation(() => void (caido = true));
       vi.stubEnv("NODE_ENV", "development");
@@ -846,14 +848,14 @@ describe("CC-F6-04b-FIX · claves elegibles, «Falta asiento» y rollback verifi
       const r = await conf("ventas", muchas(4), { claves: [1, 2, 3, 4].map(clave) });
       expect(r.status).toBe(500);
       const porNumero = (n: number) => fake.rows(T.ventas.id).find((v) => v.fields[V.numeroDesde] === n)!.id;
-      expect(numeros()).toEqual([1, 2, 3, 4]);
-      expect(r.json.error).toContain(`Ventas sin asiento (aparecen «Falta asiento» al volver a cargar el archivo): ${porNumero(3)}, ${porNumero(4)}.`);
+      expect(numeros()).toEqual([1, 2, 3]);
+      expect(r.json.error).toContain(`Ventas sin asiento (aparecen «Falta asiento» al volver a cargar el archivo): ${porNumero(3)}.`);
       expect(r.json.error).toContain(`Ventas cuyo asiento no se pudo sacar (no se borraron): ${porNumero(1)}, ${porNumero(2)}.`);
       expect(vigentesDeVenta(fake, porNumero(3))).toHaveLength(0);
       const log = vi.mocked(console.error).mock.calls.find((c) => String(c[0]).includes("TANDA INCOMPLETA"))?.[1];
-      expect(log).toMatchObject({ ventasSinAsiento: [porNumero(3), porNumero(4)] });
-      // Las dos sin asiento se reparan reimportando.
-      expect(((await prev("ventas", muchas(4))).json.filas as Fila[]).map((f) => f.estado)).toEqual(["ya_importada", "ya_importada", "falta_asiento", "falta_asiento"]);
+      expect(log).toMatchObject({ ventasSinAsiento: [porNumero(3)] });
+      // La que quedó sin asiento se repara reimportando; la 4.ª vuelve a ser nueva.
+      expect(((await prev("ventas", muchas(4))).json.filas as Fila[]).map((f) => f.estado)).toEqual(["ya_importada", "ya_importada", "falta_asiento", "nueva"]);
     });
   });
 });
@@ -864,7 +866,7 @@ describe("CC-F6-04b-FIX2 · rollback con el falso estricto, asientos ajenos, rei
   const clave = (n: number) => `11|2|${n}|${CUIT_CLIENTE}`;
   const A = T.asientos;
   const escrituras = () => fake.calls.filter((c) => c.method !== "list");
-  const ventaSinAsiento = (n: number) => fake.seed(T.ventas.id, { [V.claveArca]: clave(n), [V.numeroDesde]: n, [V.cliente]: [ids.cliente], [V.categoriaCuenta]: [cuentas["4.2.1.03"]] });
+  const ventaSinAsiento = (n: number) => fake.seed(T.ventas.id, { [V.claveArca]: clave(n), [V.numeroDesde]: n, [V.cliente]: [ids.cliente], [V.categoriaCuenta]: [cuentas["4.2.1.03"]], ...GUARDADO_POR_IMPORTACION });
   const porNumero = (n: number) => fake.rows(T.ventas.id).find((v) => v.fields[V.numeroDesde] === n)?.id;
   /** Un asiento Vigente «de otro pedido» para una Venta (con dos líneas balanceadas). */
   function asientoAjeno(ventaId: string) {
@@ -923,12 +925,12 @@ describe("CC-F6-04b-FIX2 · rollback con el falso estricto, asientos ajenos, rei
     expect(fake.rows(T.ventas.id).map((v) => v.id)).toEqual([v2]); // las nuevas se borraron; la 2 (ya existía) intacta
   });
 
-  it("revertirAsientosPropios: si el Vigente actual no es el que creó este pedido, no lo toca (lo informa como ajeno)", async () => {
+  it("revertirAsientosPropios borra POR ID: un asiento ajeno vinculado nunca se toca; un propio que ya no existe cuenta como revertido (CC-F6-04b-FIX3)", async () => {
     const { revertirAsientosPropios } = await import("@/lib/contabilidad/server/ventas-importacion");
     const v = ventaSinAsiento(1);
     const otro = asientoAjeno(v);
     const r = await revertirAsientosPropios([{ ventaId: v, asientoId: "recPROPIOINEXIST1" }], { sleep: async () => {} });
-    expect(r).toEqual({ fallidas: [], ajenas: [v] });
+    expect(r).toEqual({ fallidas: [], revertidos: ["recPROPIOINEXIST1"] });
     expect(vigentesDeVenta(fake, v).map((a) => a.id)).toEqual([otro]);
     expect(fake.calls.some((c) => (c.method === "delete" || c.method === "update") && c.tableId === A.id)).toBe(false);
   });
@@ -981,4 +983,182 @@ describe("CC-F6-04b-FIX2 · rollback con el falso estricto, asientos ajenos, rei
     caido = false;
     expect(((await prev("ventas", muchas(2))).json.filas as Fila[]).map((f) => f.estado)).toEqual(["falta_asiento", "falta_asiento"]);
   }, 20_000);
+});
+
+describe("CC-F6-04b-FIX3 · borrado bajo candado, reversión por ID, reintento que compara contenido", () => {
+  beforeEach(() => loginAs(ids.admin));
+  const archivo = (filas: FilaArca[]) => arcaXlsx("ventas", filas);
+  const muchas = (n: number) => archivo(Array.from({ length: n }, (_, i) => factura({ numeroDesde: i + 1, nroDocReceptor: CUIT_CLIENTE })));
+  const clave = (n: number) => `11|2|${n}|${CUIT_CLIENTE}`;
+  const A = T.asientos;
+  const L = T.lineasAsiento;
+  const escrituras = () => fake.calls.filter((c) => c.method !== "list").length;
+  const porNumero = (n: number) => fake.rows(T.ventas.id).find((v) => v.fields[V.numeroDesde] === n)?.id;
+  /** Un asiento de OTRO pedido vinculado a la Venta (con dos líneas balanceadas). */
+  function asientoAjeno(ventaId: string | null, estado = "Vigente") {
+    const id = fake.seed(A.id, { [A.fields.estado]: estado, [A.fields.origen]: "Venta", ...(ventaId ? { [A.fields.venta]: [ventaId] } : {}), [A.fields.fecha]: "2026-10-15" });
+    fake.seed(L.id, { [L.fields.asiento]: [id], [L.fields.cuenta]: [cuentas["4.2.1.03"]], [L.fields.debe]: 1000, [L.fields.haber]: 0, [L.fields.orden]: 1 });
+    fake.seed(L.id, { [L.fields.asiento]: [id], [L.fields.cuenta]: [cuentas["4.2.1.03"]], [L.fields.debe]: 0, [L.fields.haber]: 1000, [L.fields.orden]: 2 });
+    return id;
+  }
+  const existe = (id: string) => fake.rows(A.id).some((a) => a.id === id);
+
+  describe("1 · una Venta nueva no se borra si apareció un asiento ajeno", () => {
+    it("carrera: P falla después de crear V1; Q le registra el asiento justo antes del borrado → V1 NO se borra, el asiento de Q queda, 503 «no revertida» (no 500)", async () => {
+      let caido = false;
+      vi.spyOn(console, "warn").mockImplementation(() => void (caido = true));
+      vi.stubEnv("NODE_ENV", "development");
+      vi.stubEnv("KAIROS_FAULT_INJECTION", "import:ventas:asiento:0");
+      let deQ: string | null = null;
+      // Q (otra instancia) registra el asiento de V1 entre la clasificación y el borrado: justo antes de la relectura por ID de V1.
+      fake.failWhen((call) => {
+        const v1 = porNumero(1);
+        if (caido && !deQ && v1 && call.method === "list" && call.tableId === T.ventas.id && String((call.options as { filterByFormula?: unknown }).filterByFormula ?? "").includes(v1)) deQ = asientoAjeno(v1);
+        return false;
+      });
+      const r = await conf("ventas", muchas(2), { claves: [clave(1), clave(2)] });
+      const v1 = porNumero(1)!;
+      expect(deQ).not.toBeNull();
+      expect(r.status).toBe(503);
+      expect(r.json.error).toBe(
+        `No se pudo registrar el asiento de la fila 4: Ocurrió un error. Probá de nuevo. Se deshizo la tanda salvo estas ventas, no revertidas (apareció un asiento ajeno; quedan importadas con ese asiento): ${v1}. Podés reintentar.`,
+      );
+      expect(v1).toBeDefined();
+      expect(porNumero(2)).toBeUndefined(); // la otra Venta nueva sí se borró
+      expect(vigentesDeVenta(fake, v1).map((a) => a.id)).toEqual([deQ]);
+      expect(fake.calls.some((c) => c.method === "delete" && c.tableId === A.id)).toBe(false);
+      const log = vi.mocked(console.error).mock.calls.find((c) => String(c[0]).includes("tanda revertida"))?.[1];
+      expect(log).toMatchObject({ ventasNoRevertidasAsientoAjeno: [v1] });
+    });
+
+    it("un asiento ajeno NO Vigente (Anulado) vinculado también la conserva", async () => {
+      let caido = false;
+      vi.spyOn(console, "warn").mockImplementation(() => void (caido = true));
+      vi.stubEnv("NODE_ENV", "development");
+      vi.stubEnv("KAIROS_FAULT_INJECTION", "import:ventas:asiento:0");
+      let anulado: string | null = null;
+      fake.failWhen((call) => {
+        const v1 = porNumero(1);
+        if (caido && !anulado && v1 && call.method === "list" && call.tableId === T.ventas.id && String((call.options as { filterByFormula?: unknown }).filterByFormula ?? "").includes(v1)) anulado = asientoAjeno(v1, "Anulado");
+        return false;
+      });
+      const r = await conf("ventas", muchas(1), { claves: [clave(1)] });
+      expect(r.status).toBe(503);
+      expect(r.json.error).toContain(`no revertidas (apareció un asiento ajeno; quedan importadas con ese asiento): ${porNumero(1)}.`);
+      expect(existe(anulado!)).toBe(true);
+    });
+
+    it("candado del motor (misma instancia): una escritura del motor sobre esa Venta que llega durante el borrado espera y encuentra la Venta borrada (nunca deja un asiento colgando)", async () => {
+      const { borrarVentasNuevas } = await import("@/lib/contabilidad/server/ventas-importacion");
+      const { borrarAsientoDeOrigen } = await import("@/lib/contabilidad/server/asientos");
+      const v = fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1, ...GUARDADO_POR_IMPORTACION });
+      const orden: string[] = [];
+      let motor: Promise<unknown> | null = null;
+      const r = await borrarVentasNuevas([v], new Set(), async (id) => {
+        motor = borrarAsientoDeOrigen({ tabla: "ventas", id }).then((x) => (orden.push("motor"), x));
+        await new Promise((ok) => setTimeout(ok, 30));
+        const filas = fake.rows(T.ventas.id);
+        filas.splice(filas.findIndex((x) => x.id === id), 1);
+        orden.push("borrado");
+        return true;
+      });
+      expect(r).toEqual({ borradas: [v], conAsientoAjeno: [], conAsientoPropio: [], inciertas: [] });
+      expect(await motor).toMatchObject({ ok: false, status: 404, codigo: "sinOrigen" });
+      expect(orden).toEqual(["borrado", "motor"]);
+    });
+  });
+
+  describe("2 · se revierte solo el asiento propio, por ID", () => {
+    /** Una Venta importada de verdad (con su asiento propio) y el ID de ese asiento. */
+    async function importada() {
+      expect((await conf("ventas", muchas(1), { claves: [clave(1)] })).status).toBe(200);
+      const venta = porNumero(1)!;
+      return { venta, propio: vigentesDeVenta(fake, venta)[0].id };
+    }
+
+    it("propio Vigente + ajenos (Anulado vinculado y borrador sin vincular) → borra SOLO el propio y sus líneas", async () => {
+      const { revertirAsientosPropios } = await import("@/lib/contabilidad/server/ventas-importacion");
+      const { venta, propio } = await importada();
+      const lineasPropias = lineasDe(fake, propio).map((l) => l.id);
+      const anulado = asientoAjeno(venta, "Anulado");
+      const borrador = asientoAjeno(null, "Anulado");
+      expect(await revertirAsientosPropios([{ ventaId: venta, asientoId: propio }], { sleep: async () => {} })).toEqual({ fallidas: [], revertidos: [propio] });
+      expect(existe(propio)).toBe(false);
+      expect(fake.rows(L.id).some((l) => lineasPropias.includes(l.id))).toBe(false);
+      expect(existe(anulado)).toBe(true);
+      expect(existe(borrador)).toBe(true);
+      expect(lineasDe(fake, anulado)).toHaveLength(2);
+    });
+
+    it("un propio que otra operación dejó Anulado (todavía vinculado) se borra por ID; un Vigente ajeno de la misma Venta queda", async () => {
+      const { revertirAsientosPropios } = await import("@/lib/contabilidad/server/ventas-importacion");
+      const { venta, propio } = await importada();
+      fake.rows(A.id).find((a) => a.id === propio)!.fields[A.fields.estado] = "Anulado";
+      const ajeno = asientoAjeno(venta);
+      expect(await revertirAsientosPropios([{ ventaId: venta, asientoId: propio }], { sleep: async () => {} })).toEqual({ fallidas: [], revertidos: [propio] });
+      expect(existe(propio)).toBe(false);
+      expect(vigentesDeVenta(fake, venta).map((a) => a.id)).toEqual([ajeno]);
+    });
+
+    it("si el propio no se puede borrar → la Venta va a `fallidas` y se loguea (nunca en silencio)", async () => {
+      const { revertirAsientosPropios } = await import("@/lib/contabilidad/server/ventas-importacion");
+      const { venta, propio } = await importada();
+      fake.failWhen((call) => call.method === "delete" && call.tableId === A.id, new Error("caída"));
+      const r = await revertirAsientosPropios([{ ventaId: venta, asientoId: propio }], { sleep: async () => {} });
+      expect(r).toEqual({ fallidas: [venta], revertidos: [] });
+      expect(existe(propio)).toBe(true);
+      expect(vi.mocked(console.error).mock.calls.some((c) => String(c[0]).includes("no se pudo revertir el asiento propio") && JSON.stringify(c[1]).includes(propio))).toBe(true);
+    });
+  });
+
+  describe("3 · el reintento idempotente compara el contenido", () => {
+    const USD = { moneda: "DOL", tipoCambio: 1050.25, impTotal: 12.34 };
+    const distinta = (c: string) => `La clave ${c} ya está importada con datos distintos a los del archivo. No se modificó nada.`;
+
+    it("reintento legítimo: Excel recién importado, Venta vieja (sin cuenta ni asiento) y Venta en USD → 200 con yaImportadas, sin escribir", async () => {
+      const filas = [factura({ numeroDesde: 1, nroDocReceptor: CUIT_CLIENTE }), factura({ numeroDesde: 2, nroDocReceptor: CUIT_CLIENTE, ...USD }), factura({ numeroDesde: 3, nroDocReceptor: CUIT_CLIENTE })];
+      const usd = (await conf("ventas", archivo(filas), { claves: [clave(1), clave(2)] })).json;
+      expect(usd).toMatchObject({ importadas: 2 });
+      // La 3: una Venta vieja, como la guardó una importación anterior (las columnas ARCA, sin cuenta ni asiento).
+      fake.seed(T.ventas.id, { [V.claveArca]: clave(3), [V.numeroDesde]: 3, ...GUARDADO_POR_IMPORTACION });
+      const antes = escrituras();
+      expect(await conf("ventas", archivo(filas), { claves: [clave(1), clave(2), clave(3)] })).toMatchObject({ status: 200, json: { importadas: 0, yaImportadas: 3 } });
+      expect(escrituras()).toBe(antes);
+    });
+
+    it("Venta vieja en USD guardada por una importación anterior → coincide (200)", async () => {
+      fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1, ...GUARDADO_POR_IMPORTACION, [V.moneda]: "DOL", [V.tipoCambio]: 1050.25, [V.impTotal]: 12.34 });
+      expect(await conf("ventas", archivo([factura({ numeroDesde: 1, nroDocReceptor: CUIT_CLIENTE, ...USD })]), { claves: [clave(1)] })).toMatchObject({ status: 200, json: { yaImportadas: 1 } });
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ["Total distinto", { [V.impTotal]: 1000.01 }],
+      ["Moneda distinta", { [V.moneda]: "DOL", [V.tipoCambio]: 1 }],
+      ["TC distinto (USD)", { [V.moneda]: "DOL", [V.tipoCambio]: 1000, [V.impTotal]: 12.34 }],
+      ["CUIT del receptor distinto", { [V.nroDocReceptor]: cuitSintetico("30", 22222222) }],
+      ["fecha distinta", { [V.fecha]: "2026-10-16" }],
+    ])("%s → 400 «ya está importada con datos distintos», sin escribir nada", async (_n, guardado) => {
+      const usd = "TC distinto (USD)" === _n;
+      fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1, ...GUARDADO_POR_IMPORTACION, ...guardado });
+      const antes = escrituras();
+      const r = await conf("ventas", archivo([factura({ numeroDesde: 1, nroDocReceptor: CUIT_CLIENTE, ...(usd ? USD : {}) })]), { claves: [clave(1)] });
+      expect(r).toEqual({ status: 400, json: { error: distinta(clave(1)) } });
+      expect(escrituras()).toBe(antes);
+    });
+
+    it("pedido mezclado (una coincide, una nueva y una distinta) → 400 sin escribir nada (tampoco la nueva)", async () => {
+      fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1, ...GUARDADO_POR_IMPORTACION });
+      fake.seed(T.ventas.id, { [V.claveArca]: clave(3), [V.numeroDesde]: 3, ...GUARDADO_POR_IMPORTACION, [V.impTotal]: 999 });
+      const antes = escrituras();
+      const r = await conf("ventas", muchas(3), { claves: [clave(1), clave(2), clave(3)] });
+      expect(r).toEqual({ status: 400, json: { error: distinta(clave(3)) } });
+      expect(escrituras()).toBe(antes);
+      expect(porNumero(2)).toBeUndefined();
+    });
+
+    it("la vista previa no cambia: una ya importada con datos distintos sigue «Ya importada»", async () => {
+      fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1, ...GUARDADO_POR_IMPORTACION, [V.impTotal]: 999 });
+      expect(((await prev("ventas", muchas(1))).json.filas as Fila[])[0].estado).toBe("ya_importada");
+    });
+  });
 });

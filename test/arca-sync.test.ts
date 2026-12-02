@@ -907,3 +907,26 @@ describe("CC-F6-04b-FIX2: reintento idempotente en la sincronización", () => {
     expect(fake.calls.filter((c) => c.method !== "list").length).toBe(antes);
   });
 });
+
+describe("CC-F6-04b-FIX3: el reintento de la sincronización compara el contenido", () => {
+  beforeEach(() => loginAs(ids.admin));
+  const filas = (n: number) => Array.from({ length: n }, (_, i) => afipRow("ventas", { "Número Desde": String(i + 1), "Nro. Doc. Receptor": CUIT_CLIENTE }));
+  const clave = (n: number) => `11|2|${n}|${CUIT_CLIENTE}`;
+  const escrituras = () => fake.calls.filter((c) => c.method !== "list").length;
+
+  it("log «Importada» + reenvío con las Ventas iguales → 200; si una Venta guardada difiere (Total) → 400 (no 200 ni 409) sin escribir", async () => {
+    const { syncId, payload } = await syncToPreview("ventas", filas(2));
+    expect((await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1), clave(2)] })).json).toMatchObject({ importadas: 2, pendientes: 0 });
+    expect(await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1), clave(2)] })).toMatchObject({ status: 200, json: { yaImportadas: 2 } });
+    const V = T.ventas.fields;
+    const v2 = fake.rows(T.ventas.id).find((v) => v.fields[V.numeroDesde] === 2)!;
+    v2.fields[V.impTotal] = (v2.fields[V.impTotal] as number) + 1;
+    const antes = escrituras();
+    expect(await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1), clave(2)] })).toMatchObject({
+      status: 400,
+      json: { error: `La clave ${clave(2)} ya está importada con datos distintos a los del archivo. No se modificó nada.` },
+    });
+    expect(escrituras()).toBe(antes);
+    expect(log(syncId)).toMatchObject({ [S.estado]: "Importada", [S.importadas]: 2 });
+  });
+});

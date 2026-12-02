@@ -8,7 +8,7 @@ import type { CuentaContable } from "../asientos";
 import { ventasConAsientoVigente } from "../integridad";
 import { cuentasCategoriaVentas, type AsientoVenta } from "../ventas";
 import type { ContextoContableVentas, CuentaOpcion } from "../ventas-importacion";
-import { borrarAsientoDeOrigen, guardarAsiento, leerAsientosDeOrigen, leerPorIds, type Actor, type Deps, type FalloAsiento } from "./asientos";
+import { borrarAsientoPorId, enExclusivaDeOrigen, guardarAsiento, leerAsientosDeOrigen, leerPorIds, type Actor, type Deps, type FalloAsiento } from "./asientos";
 import { leerCuentasPorDefecto } from "./parametros-cuentas";
 
 /**
@@ -108,49 +108,70 @@ export async function guardarAsientosDeVentas(
 }
 
 /**
- * Revierte SOLO asientos propios (CC-F6-04b-FIX2), en orden inverso: relee los asientos de la Venta y
- * llama a `borrarAsientoDeOrigen` únicamente si su único Vigente es el que creó este pedido. Si el
- * Vigente es otro (o hay más de uno), no lo toca y lo informa: un asiento sano de otro pedido nunca se
- * borra. `fallidas`: Ventas cuyo asiento propio no se pudo sacar (o no se pudo leer): no se deben borrar.
- * `ajenas`: Ventas con un Vigente que no es el propio (se dejan como están). Nunca lanza.
+ * Revierte SOLO asientos propios, POR ID (CC-F6-04b-FIX3), en orden inverso: `borrarAsientoPorId` del
+ * motor con el ID que devolvió `guardarAsiento` (mismo protocolo, mismo candado del origen). Los demás
+ * asientos de la Venta (de otro pedido, Vigentes o no) nunca se tocan. Un propio que otra operación dejó
+ * Anulado también se borra por ID (el motor lo permite). Si el motor no responde OK se relee el asiento:
+ * si ya no existe, quedó revertido igual; si sigue, la Venta va a `fallidas` (no se borra, se informa).
+ * Nunca lanza.
  */
-export async function revertirAsientosPropios(propios: readonly AsientoPropio[], deps?: Deps): Promise<{ fallidas: string[]; ajenas: string[] }> {
+export async function revertirAsientosPropios(propios: readonly AsientoPropio[], deps?: Deps): Promise<{ fallidas: string[]; revertidos: string[] }> {
   const fallidas: string[] = [];
-  const ajenas: string[] = [];
+  const revertidos: string[] = [];
   for (const { ventaId, asientoId } of [...propios].reverse()) {
     try {
-      const asientos = await leerAsientosDeOrigen({ tabla: "ventas", id: ventaId });
-      const vigentes = (asientos ?? []).filter((a) => a.estado === "Vigente").map((a) => a.id);
-      if (vigentes.length !== 1 || vigentes[0] !== asientoId) {
-        if (vigentes.includes(asientoId)) fallidas.push(ventaId); // el propio convive con otro: no se toca a ciegas
-        else ajenas.push(ventaId);
-        console.error("[importar] ventas: no se revierte un asiento que no es (solo) el propio", { venta: ventaId, propio: asientoId, vigentes });
+      const r = await borrarAsientoPorId({ tabla: "ventas", id: ventaId }, asientoId, deps);
+      if (r.ok) {
+        revertidos.push(asientoId);
         continue;
       }
-      const r = await borrarAsientoDeOrigen({ tabla: "ventas", id: ventaId }, deps);
-      if (!r.ok) fallidas.push(ventaId);
+      const sigue = (await leerPorIds(TABLES.asientos.id, [asientoId], [TABLES.asientos.fields.estado])).length > 0;
+      if (!sigue) {
+        console.error("[importar] ventas: el motor no respondió OK, pero el asiento propio ya no existe", { venta: ventaId, asiento: asientoId, codigo: r.codigo });
+        revertidos.push(asientoId);
+        continue;
+      }
+      console.error("[importar] ventas: no se pudo revertir el asiento propio", { venta: ventaId, asiento: asientoId, codigo: r.codigo });
+      fallidas.push(ventaId);
     } catch {
       fallidas.push(ventaId);
     }
   }
-  return { fallidas: fallidas.reverse(), ajenas: ajenas.reverse() };
+  return { fallidas: fallidas.reverse(), revertidos };
 }
 
 /**
- * Antes de borrar Ventas creadas por este pedido (rollback): se relee cada una. Con un asiento Vigente
- * (p. ej. uno que este pedido no confirmó, o de otro pedido) NO se borra (está completa); sin Vigente se
- * sacan los restos no Vigentes (borradores) por el motor y queda borrable; si no se puede leer o limpiar,
- * no se borra. Nunca lanza.
+ * Borra las Ventas creadas por este pedido en un rollback (CC-F6-04b-FIX3). Cada una, bajo el candado
+ * del origen del motor (`enExclusivaDeOrigen`, el mismo que usa `guardarAsiento`): se releen sus asientos
+ * JUSTO antes del borrado y
+ * - si tiene algún asiento que este pedido NO creó (Vigente o no: otro pedido la reparó) → no se borra
+ *   (`conAsientoAjeno`: «no revertida, apareció un asiento ajeno»);
+ * - si todavía tiene un asiento propio (no se pudo revertir) → no se borra (`conAsientoPropio`);
+ * - sin asientos → `borrar(id)` (el llamador borra y verifica por ID): `borradas` o `inciertas`.
+ * Una que ya no existe cuenta como borrada; una que no se puede leer, como incierta. El candado es solo
+ * de esta instancia: entre dos instancias queda la ventana documentada en AGENTS.md. Nunca lanza.
  */
-export async function clasificarParaBorrar(ventaIds: readonly string[], deps?: Deps): Promise<{ borrables: string[]; conAsiento: string[]; inciertas: string[] }> {
-  const out = { borrables: [] as string[], conAsiento: [] as string[], inciertas: [] as string[] };
+export async function borrarVentasNuevas(
+  ventaIds: readonly string[],
+  asientosPropios: ReadonlySet<string>,
+  borrar: (ventaId: string) => Promise<boolean>,
+): Promise<{ borradas: string[]; conAsientoAjeno: string[]; conAsientoPropio: string[]; inciertas: string[] }> {
+  const out = { borradas: [] as string[], conAsientoAjeno: [] as string[], conAsientoPropio: [] as string[], inciertas: [] as string[] };
   for (const id of ventaIds) {
+    const ref = { tabla: "ventas" as const, id };
     try {
-      const asientos = await leerAsientosDeOrigen({ tabla: "ventas", id });
-      if (asientos === null) continue; // ya no existe
-      if (asientos.some((a) => a.estado === "Vigente")) out.conAsiento.push(id);
-      else if (asientos.length === 0 || (await borrarAsientoDeOrigen({ tabla: "ventas", id }, deps)).ok) out.borrables.push(id);
-      else out.inciertas.push(id);
+      const destino = await enExclusivaDeOrigen(ref, async () => {
+        const asientos = await leerAsientosDeOrigen(ref);
+        if (asientos === null) return "borradas" as const; // ya no existe
+        const ajenos = asientos.filter((a) => !asientosPropios.has(a.id));
+        if (ajenos.length > 0) {
+          console.error("[importar] ventas: no se borra una Venta nueva: apareció un asiento ajeno", { venta: id, asientos: ajenos.map((a) => ({ id: a.id, estado: a.estado })) });
+          return "conAsientoAjeno" as const;
+        }
+        if (asientos.length > 0) return "conAsientoPropio" as const;
+        return (await borrar(id)) ? ("borradas" as const) : ("inciertas" as const);
+      });
+      out[destino].push(id);
     } catch {
       out.inciertas.push(id);
     }

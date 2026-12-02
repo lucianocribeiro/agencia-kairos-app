@@ -16,6 +16,7 @@ import {
   cuentasCategoriaVentas,
   cuentasOtrosTributosVentas,
   monedaDeVenta,
+  monedaYTcDeVenta,
   motivoCategoriaVenta,
   VENTAS_CONTABLE_MESSAGES as M,
   type VentaParaAsiento,
@@ -266,6 +267,114 @@ describe("armarAsientoVenta · rechazos", () => {
     expect(armarAsientoVenta(venta({ total: 1210, iva: 210 }), sinIva)).toEqual({ ok: false, error: M.cuentaSistemaFalta(CUENTAS_SISTEMA.ivaDebitoFiscal) });
     const dup = [...CUENTAS, { ...DEUDORES, id: "recDEUDORESDUP001" }];
     expect(armarAsientoVenta(venta({ total: 1210, iva: 210 }), dup)).toEqual({ ok: false, error: M.cuentaSistemaRepetida(CUENTAS_SISTEMA.deudoresPorVentas) });
+  });
+});
+
+// ── Moneda y TC coherentes (CC-F6-04a-FIX · F6-04a-01) ──────────────────────
+
+describe("armarAsientoVenta · Moneda y Tipo de cambio coherentes", () => {
+  /** La venta del hallazgo: Moneda vacía, Imp. Total 100, TC 1000 (calcularImportes ya dio $ 100.000). */
+  it("el escenario del hallazgo: Moneda vacía, TC 1000, Total 100 → error, ninguna línea", () => {
+    const v = venta({ total: 100, moneda: "", tc: 1000 });
+    expect(v.fila.importes.total).toBe(10_000_000);
+    const r = armarAsientoVenta(v, CUENTAS);
+    expect(r).toEqual({ ok: false, error: M.sinMonedaConTc(1000) });
+    expect(r).not.toHaveProperty("asiento");
+    expect(M.sinMonedaConTc(1000)).toBe("La venta no tiene Moneda y tiene un Tipo de cambio distinto de 1 (1000): no se puede registrar el asiento. Revisá la moneda del comprobante.");
+  });
+
+  it("Moneda vacía (o null) con TC 1 o sin TC → asiento en ARS como siempre", () => {
+    for (const moneda of ["", "  "]) for (const tc of [1, null]) {
+      expect(resumen(ok(venta({ total: 1210, iva: 210, moneda, tc })))).toEqual([
+        [DEUDORES.codigo, 121000, 0, "ARS", 121000, 1],
+        [HONORARIOS.codigo, 0, 100000, "ARS", 100000, 1],
+        [IVA.codigo, 0, 21000, "ARS", 21000, 1],
+      ]);
+    }
+    const sinMoneda = venta({ total: 100 });
+    expect(ok({ ...sinMoneda, fila: { ...sinMoneda.fila, datos: { ...sinMoneda.fila.datos, moneda: null } } })).toHaveLength(2);
+  });
+
+  it("«$» o «PES» con TC 1000 → error (no se ignora el TC); con TC 1 o sin TC → OK", () => {
+    for (const moneda of ["$", "PES", " pes "]) {
+      expect(armarAsientoVenta(venta({ total: 100, moneda, tc: 1000 }), CUENTAS)).toEqual({ ok: false, error: M.pesosConTc(moneda.trim(), 1000) });
+      expect(armarAsientoVenta(venta({ total: 100, moneda, tc: 0.5 }), CUENTAS)).toEqual({ ok: false, error: M.pesosConTc(moneda.trim(), 0.5) });
+      expect(ok(venta({ total: 100, moneda, tc: 1 }))[0]).toMatchObject({ debe: 10000, monedaOriginal: "ARS", tc: 1 });
+      expect(ok(venta({ total: 100, moneda, tc: null }))[0]).toMatchObject({ debe: 10000, monedaOriginal: "ARS", tc: 1 });
+    }
+  });
+
+  it("USD sin TC, con TC null, 0 o negativo → error (nunca se toma TC 1); con TC válido → Deudores USD y el resto ARS", () => {
+    const sinTc = venta({ total: 121, iva: 21, moneda: "DOL" });
+    const { tipoCambio: _omitido, ...datosSinTc } = sinTc.fila.datos;
+    expect(armarAsientoVenta({ ...sinTc, fila: { ...sinTc.fila, datos: datosSinTc } }, CUENTAS)).toEqual({ ok: false, error: M.usdSinTc });
+    for (const tc of [null, 0, -1050]) expect(armarAsientoVenta(venta({ total: 121, iva: 21, moneda: "DOL", tc }), CUENTAS)).toEqual({ ok: false, error: M.usdSinTc });
+    expect(resumen(ok(venta({ total: 121, iva: 21, moneda: "DOL", tc: 1000 })))).toEqual([
+      [DEUDORES.codigo, 12100000, 0, "USD", 12100, 1000],
+      [HONORARIOS.codigo, 0, 10000000, "ARS", 10000000, 1],
+      [IVA.codigo, 0, 2100000, "ARS", 2100000, 1],
+    ]);
+  });
+
+  it("cada grafía aceptada (mayúsculas y espacios) y una moneda desconocida", () => {
+    for (const m of ["DOL", "dol", " USD ", "usd", "U$S", "u$s", "US$", " us$ "]) {
+      expect(monedaDeVenta(m)).toBe("USD");
+      expect(monedaYTcDeVenta(m, 1000)).toEqual({ moneda: "USD", tc: 1000 });
+    }
+    for (const m of ["$", "PES", "pes", " Pes ", "", null, undefined]) {
+      expect(monedaDeVenta(m)).toBe("ARS");
+      expect(monedaYTcDeVenta(m, 1)).toEqual({ moneda: "ARS", tc: 1 });
+    }
+    for (const m of ["EUR", "U$D", "DOLAR", "060"]) {
+      expect(monedaDeVenta(m)).toBeNull();
+      expect(monedaYTcDeVenta(m, 1000)).toEqual({ error: M.monedaNoSoportada(m) });
+    }
+    expect(armarAsientoVenta(venta({ total: 100, moneda: "EUR", tc: 1100 }), CUENTAS)).toEqual({ ok: false, error: M.monedaNoSoportada("EUR") });
+    // Un TC que no es un número finito cuenta como ausente.
+    expect(monedaYTcDeVenta("", Number.NaN)).toEqual({ moneda: "ARS", tc: 1 });
+    expect(monedaYTcDeVenta("DOL", Number.POSITIVE_INFINITY)).toEqual({ error: M.usdSinTc });
+  });
+});
+
+describe("armarAsientoVenta · casos que faltaban (auditoría CX-F6-04a v1)", () => {
+  it("Otros Tributos = Total (Neto 0): la línea de Categoría no va; quedan Deudores y Otros Tributos (2 líneas). La Categoría igual se exige", () => {
+    const l = ok(venta({ total: 30, otros: 30, otrosTributos: PERCEPCION_IIBB.id }));
+    expect(resumen(l)).toEqual([
+      [DEUDORES.codigo, 3000, 0, "ARS", 3000, 1],
+      [PERCEPCION_IIBB.codigo, 0, 3000, "ARS", 3000, 1],
+    ]);
+    expect(l.map((x) => x.orden)).toEqual([1, 2]);
+    expect(armarAsientoVenta(venta({ total: 30, otros: 30, otrosTributos: PERCEPCION_IIBB.id, categoria: null }), CUENTAS)).toEqual({ ok: false, error: M.sinCategoria });
+  });
+
+  it("Nota de Débito (Signo 1): mismo lado que una factura", () => {
+    const fac = venta({ total: 1210, iva: 210 });
+    const nd: VentaParaAsiento = { ...fac, fila: { ...fac.fila, datos: { ...fac.fila.datos, tipo: "2 - Nota de Débito A" } } };
+    const r = armarAsientoVenta(nd, CUENTAS);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.asiento.concepto).toBe("Venta · Nota de Débito A 00002-00000123 · Cliente SA");
+    expect(r.asiento.lineas.map((x) => [x.debe, x.haber])).toEqual(ok(fac).map((x) => [x.debe, x.haber]));
+  });
+
+  it("importe muy grande ($ 9.000.000.000,00 con IVA 21 %): centavos enteros, sin deriva, balancea", () => {
+    const l = ok(venta({ total: 9_000_000_000, iva: 1_561_983_471.07 }));
+    expect(resumen(l)).toEqual([
+      [DEUDORES.codigo, 900_000_000_000, 0, "ARS", 900_000_000_000, 1],
+      [HONORARIOS.codigo, 0, 743_801_652_893, "ARS", 743_801_652_893, 1],
+      [IVA.codigo, 0, 156_198_347_107, "ARS", 156_198_347_107, 1],
+    ]);
+    for (const x of l) for (const n of [x.debe, x.haber, x.importeOriginal]) expect(Number.isSafeInteger(n)).toBe(true);
+  });
+
+  it("USD con fracción de centavo (USD 100,01 × 1000,5 = 100.060,005): Deudores redondeado mitad arriba y cumple la regla 7", () => {
+    const l = ok(venta({ total: 100.01, moneda: "USD", tc: 1000.5 }));
+    expect(l[0]).toMatchObject({ debe: 10_006_001, monedaOriginal: "USD", importeOriginal: 10_001, tc: 1000.5 });
+    expect(convertirAPesos(l[0].importeOriginal, l[0].tc)).toBe(l[0].debe);
+    const l2 = ok(venta({ total: 121.07, iva: 21.01, moneda: "USD", tc: 1234.5678 }));
+    expect(l2[0]).toMatchObject({ debe: 14_946_912, importeOriginal: 12_107 });
+    expect(convertirAPesos(12_107, 1234.5678)).toBe(14_946_912);
+    expect(l2[1].haber + l2[2].haber).toBe(l2[0].debe);
   });
 });
 

@@ -21,9 +21,13 @@
  * separado. Es lo usual: lo monetario en USD es el crédito; ingreso e IVA se miden en pesos a la
  * fecha de la operación. La diferencia de cambio al cobrar la resuelve `aplicarDinero`.
  * Una venta en pesos: todas las líneas en ARS con TC 1.
+ *
+ * MONEDA Y TC COHERENTES (CC-F6-04a-FIX): antes de armar una línea, `monedaYTcDeVenta` exige que la
+ * Moneda y el Tipo Cambio digan lo mismo (vacía o pesos solo con TC ausente o 1; USD con TC > 0;
+ * nunca se toma 1 por defecto en USD). Si no, error y ninguna línea.
  */
 import { toCents } from "@/lib/ventas-compras/money";
-import { esPesos, tcAplicado, type Evaluacion } from "@/lib/ventas-compras/rules";
+import { esPesos, type Evaluacion } from "@/lib/ventas-compras/rules";
 import type { FilaBase } from "@/lib/ventas-compras/types";
 
 import { validarAsiento, type CuentaContable, type Linea, type MonedaLinea, type Origen, type ReglaAsiento } from "./asientos";
@@ -48,6 +52,11 @@ export const VENTAS_CONTABLE_MESSAGES = {
   importeCero: "La venta tiene Total 0: no hay asiento para armar.",
   importesInconsistentes: "Los importes de la venta no son coherentes (el IVA y los Otros Tributos superan el Total).",
   usdSinImporte: "La venta en USD no tiene Imp. Total en dólares.",
+  sinMonedaConTc: (tc: number) =>
+    `La venta no tiene Moneda y tiene un Tipo de cambio distinto de 1 (${formatearTc(tc)}): no se puede registrar el asiento. Revisá la moneda del comprobante.`,
+  pesosConTc: (moneda: string, tc: number) =>
+    `La venta está en pesos («${moneda}») pero tiene un Tipo de cambio distinto de 1 (${formatearTc(tc)}): la moneda y el tipo de cambio no coinciden.`,
+  usdSinTc: "La venta en USD no tiene un Tipo de cambio mayor a 0: no se puede registrar el asiento.",
 } as const;
 
 // ── Cuentas que puede usar una venta ─────────────────────────────────────────
@@ -76,11 +85,39 @@ export function motivoOtrosTributosVenta(c: CuentaContable): string | null {
 /** Las cuentas permitidas para los Otros Tributos de una venta. */
 export const cuentasOtrosTributosVentas = <C extends CuentaContable>(cuentas: readonly C[]): C[] => cuentas.filter((c) => motivoOtrosTributosVenta(c) === null);
 
+/** Tipo de cambio en es-AR, solo para mensajes (1000.5 → «1000,5»). */
+const formatearTc = (tc: number) => String(tc).replace(".", ",");
+
 /** Moneda de la venta para el asiento: pesos («$», «PES» o vacío) → ARS; «DOL», «USD», «U$S», «US$» → USD; otra → null. */
 export function monedaDeVenta(moneda: unknown): MonedaLinea | null {
   if (esPesos(moneda)) return "ARS";
   const m = String(moneda ?? "").trim().toUpperCase();
   return ["DOL", "USD", "U$S", "US$"].includes(m) ? "USD" : null;
+}
+
+/**
+ * Moneda y TC de la venta, coherentes entre sí (CC-F6-04a-FIX, hallazgo F6-04a-01). La importación
+ * multiplica por el Tipo Cambio sea cual sea la Moneda (`calcularImportes` con `tcAplicado`), así que
+ * acá se exige que los dos digan lo mismo antes de armar una sola línea:
+ * - Moneda vacía: pesos solo si el TC falta o es exactamente 1; con otro TC → error (no se sabe si
+ *   era USD o pesos con un TC espurio que infló el importe).
+ * - «$» / «PES» con un TC presente distinto de 1 → error (nunca se ignora el TC).
+ * - USD («DOL», «USD», «U$S», «US$») sin TC o con TC ≤ 0 → error (nunca se toma 1).
+ * - Otra moneda → «moneda no soportada».
+ * Un TC que no es un número finito cuenta como ausente.
+ */
+export function monedaYTcDeVenta(moneda: unknown, tipoCambio: unknown): { moneda: MonedaLinea; tc: number } | { error: string } {
+  const M = VENTAS_CONTABLE_MESSAGES;
+  const texto = String(moneda ?? "").trim();
+  const tc = typeof tipoCambio === "number" && Number.isFinite(tipoCambio) ? tipoCambio : null;
+  const m = monedaDeVenta(moneda);
+  if (m === null) return { error: M.monedaNoSoportada(texto) };
+  if (m === "ARS") {
+    if (tc === null || tc === 1) return { moneda: "ARS", tc: 1 };
+    return { error: texto === "" ? M.sinMonedaConTc(tc) : M.pesosConTc(texto, tc) };
+  }
+  if (tc === null || tc <= 0) return { error: M.usdSinTc };
+  return { moneda: "USD", tc };
 }
 
 // ── Armado del asiento ───────────────────────────────────────────────────────
@@ -140,8 +177,9 @@ export function armarAsientoVenta(venta: VentaParaAsiento, cuentas: readonly Cue
   if (signo !== 1 && signo !== -1) return fail(M.tipoNoReconocido);
   const fecha = typeof datos.fecha === "string" ? datos.fecha : "";
   if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return fail(M.sinFecha);
-  const moneda = monedaDeVenta(datos.moneda);
-  if (!moneda) return fail(M.monedaNoSoportada(String(datos.moneda ?? "")));
+  const monedaTc = monedaYTcDeVenta(datos.moneda, datos.tipoCambio);
+  if ("error" in monedaTc) return fail(monedaTc.error);
+  const { moneda } = monedaTc;
 
   // Importes de calcularImportes (con el signo del comprobante) → valores absolutos.
   const total = importes.total * signo;
@@ -175,8 +213,7 @@ export function armarAsientoVenta(venta: VentaParaAsiento, cuentas: readonly Cue
   if (moneda === "USD") {
     const impTotal = typeof datos.impTotal === "number" && Number.isFinite(datos.impTotal) ? datos.impTotal : null;
     if (impTotal === null || impTotal === 0) return fail(M.usdSinImporte);
-    const tc = typeof datos.tipoCambio === "number" ? tcAplicado(datos.tipoCambio) : tcAplicado(null);
-    deudoresMoneda = { monedaOriginal: "USD", importeOriginal: Math.abs(toCents(impTotal)), tc };
+    deudoresMoneda = { monedaOriginal: "USD", importeOriginal: Math.abs(toCents(impTotal)), tc: monedaTc.tc };
   }
 
   const ars = (importe: number) => ({ monedaOriginal: "ARS" as const, importeOriginal: importe, tc: 1 });

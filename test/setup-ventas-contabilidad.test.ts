@@ -35,13 +35,15 @@ function base(completa: boolean): Table[] {
 const paramsCompletos = (valores: Record<string, string> = {}): Rec[] =>
   (PARAMETROS_NUEVOS as { concepto: string }[]).map((p, i) => ({ id: `recPARAM0000000${i}0`, fields: { [P.concepto]: p.concepto, ...(valores[p.concepto] ? { [P.valor]: valores[p.concepto] } : {}) } }));
 
-function fakeAirtable(tables: Table[], params: Rec[], opts: { ventas?: Rec[]; cuentas?: Rec[] } = {}) {
+function fakeAirtable(tables: Table[], params: Rec[], opts: { ventas?: Rec[]; cuentas?: Rec[]; rechazar?: (method: string, url: string, body?: Record<string, unknown>) => boolean } = {}) {
   const calls: { method: string; url: string; body?: Record<string, unknown> }[] = [];
   const fn = async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const method = init?.method ?? "GET";
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ method, url, body });
+    // Pedido rechazado por la Meta API / la API de registros: no se aplica nada.
+    if (opts.rechazar?.(method, url, body)) return Response.json({ error: { type: "INVALID_REQUEST_UNKNOWN" } }, { status: 422 });
     if (url.includes(`/v0/${BASE}/${TABLES.parametros.id}`)) {
       if (method === "GET") return Response.json({ records: params });
       const created = body.records.map((r: Rec) => ({ id: newId("rec"), fields: r.fields }));
@@ -125,6 +127,50 @@ describe("setup-ventas-contabilidad · --apply", () => {
     expect(r.code).toBe(0);
     expect(r.writes).toHaveLength(1);
     expect((r.writes[0].body as { records: Rec[] }).records.map((x) => x.fields[P.concepto])).toEqual(["Cuenta de egresos por defecto"]);
+  });
+
+  it("un pedido rechazado a mitad del --apply: corta con un error claro, no escribe nada más, sale con 1; la segunda corrida completa el resto sin duplicar", async () => {
+    const tables = base(false);
+    const params: Rec[] = [];
+    // Primera corrida: la Meta API rechaza el segundo campo («Cuenta Otros Tributos»).
+    const fake1 = fakeAirtable(tables, params, { rechazar: (m, _u, b) => m === "POST" && b?.name === "Cuenta Otros Tributos" });
+    const r1 = await run(fake1, "apply");
+    expect(r1.code).toBe(1);
+    expect(r1.err).toContain("✖ Airtable respondió 422 (INVALID_REQUEST_UNKNOWN)");
+    expect(r1.err).toContain("hecho antes del error: link «Ventas › Categoría cuenta» creado");
+    expect(r1.err).toContain("Corré el script de nuevo: reusa lo que ya existe.");
+    // Intentó el primero (aplicado) y el segundo (rechazado); después no escribió nada más (ni Parámetros).
+    expect(r1.writes.map((w) => (w.body as { name?: string }).name)).toEqual(["Categoría cuenta", "Cuenta Otros Tributos"]);
+    expect(params).toEqual([]);
+    expect(tables[0].fields.map((f) => f.name)).toEqual(["Clave ARCA", "Categoría cuenta"]);
+
+    // Segunda corrida sobre la misma base: crea solo lo que falta (sin duplicar «Categoría cuenta»).
+    const fake2 = fakeAirtable(tables, params);
+    const r2 = await run(fake2, "apply");
+    expect(r2.writes.filter((w) => w.url.endsWith("/fields")).map((w) => (w.body as { name: string }).name)).toEqual(["Cuenta Otros Tributos"]);
+    expect(r2.writes.filter((w) => w.url.includes(TABLES.parametros.id))).toHaveLength(1);
+    expect(tables[0].fields.map((f) => f.name)).toEqual(["Clave ARCA", "Categoría cuenta", "Cuenta Otros Tributos"]);
+    expect(tables[1].fields.filter((f) => f.type === "multipleRecordLinks")).toHaveLength(2);
+    expect(params.map((p) => p.fields[P.concepto])).toEqual(["Cuenta de ingresos por defecto", "Cuenta de egresos por defecto"]);
+    // Termina pidiendo actualizar schema.ts (los IDs del fake son nuevos), como toda primera creación.
+    expect(r2.code).toBe(1);
+    expect(r2.err).toContain(UPDATE_SCHEMA_MESSAGE);
+    // Tercera corrida: nada para crear.
+    const r3 = await run(fakeAirtable(tables, params), "apply");
+    expect(r3.writes).toEqual([]);
+  });
+
+  it("el POST de Parámetros rechazado: los links quedan, los Parámetros no; la segunda corrida crea solo los Parámetros", async () => {
+    const tables = base(false);
+    const params: Rec[] = [];
+    const r1 = await run(fakeAirtable(tables, params, { rechazar: (m, u) => m === "POST" && u.includes(TABLES.parametros.id) }), "apply");
+    expect(r1.code).toBe(1);
+    expect(r1.err).toContain("hecho antes del error: link «Ventas › Cuenta Otros Tributos» creado");
+    expect(params).toEqual([]);
+    const r2 = await run(fakeAirtable(tables, params), "apply");
+    expect(r2.writes).toHaveLength(1);
+    expect(r2.writes[0].url).toContain(TABLES.parametros.id);
+    expect(params).toHaveLength(2);
   });
 
   it("un problema de estructura: no escribe nada", async () => {

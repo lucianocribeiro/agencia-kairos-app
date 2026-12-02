@@ -56,11 +56,13 @@ export const COMPROBANTE_MESSAGES = {
 } as const;
 
 /**
- * Claves que acepta la edición (allowlist de toRawValues). Ventas no tiene socio; desde CC-F6-04c sí
- * las cuentas (`cuenta` = «Categoría cuenta», `cuentaOt`): cambiarlas regenera el asiento. Compras, sin cuentas.
+ * Claves que acepta la edición (allowlist de toRawValues: una clave que no está se IGNORA, como siempre).
+ * Ventas no tiene socio; desde CC-F6-04c sí las cuentas (`cuenta` = «Categoría cuenta», `cuentaOt`):
+ * cambiarlas regenera el asiento. Desde CC-F6-04d Ventas tampoco acepta `categoria`: la Categoría vieja
+ * es de solo lectura en Ventas (también por la API). Compras, sin cuentas y con su Categoría.
  */
 export const COMPROBANTE_INPUT_KEYS: Record<Kind, readonly string[]> = {
-  ventas: EDICION_KEYS.filter((k) => k !== "socio"),
+  ventas: EDICION_KEYS.filter((k) => k !== "socio" && k !== "categoria"),
   compras: EDICION_KEYS.filter((k) => k !== "cuenta" && k !== "cuentaOt"),
 };
 
@@ -69,7 +71,7 @@ const first = (v: unknown): string | null => (Array.isArray(v) && typeof v[0] ==
 
 function readFieldIds(kind: Kind): string[] {
   const F = TABLES[kind].fields as Record<string, string>;
-  const extra = ["claveArca", "tipoComprobante", "mesDevengado", "proyecto", "unidadNegocio", "categoria", "observaciones", ...(kind === "compras" ? ["socio", "proveedor"] : ["cliente"])];
+  const extra = ["claveArca", "tipoComprobante", "mesDevengado", "proyecto", "unidadNegocio", "categoria", "observaciones", ...(kind === "compras" ? ["socio", "proveedor"] : ["cliente", "comprobantesEmitidos"])];
   // Ventas (CC-F6-04c): también lo contable (cuentas y asientos), por el módulo de contabilidad.
   return [...new Set([...COLUMNS[kind].map((c) => F[c.key]), ...extra.map((k) => F[k]), ...(kind === "ventas" ? CAMPOS_CONTABLES_VENTA : [])])];
 }
@@ -209,7 +211,9 @@ async function agregarContable(filas: FilaListado[], records: readonly { id: str
     const g = guardadoPorId.get(f.id);
     if (!c || !g) continue;
     const { fila } = aFila("ventas", g, loaded.refs);
-    f.contable = { cuenta: c.cuenta, cuentaOt: c.cuentaOt, asiento: vigentes.get(f.id) ?? null, signo: fila.signo, importes: fila.importes, clientePorCuit: fila.clientePorCuit };
+    const emitidos = records.find((r) => r.id === f.id)?.fields[TABLES.ventas.fields.comprobantesEmitidos];
+    const facturaA = Array.isArray(emitidos) && emitidos.length > 0;
+    f.contable = { cuenta: c.cuenta, cuentaOt: c.cuentaOt, asiento: vigentes.get(f.id) ?? null, signo: fila.signo, importes: fila.importes, clientePorCuit: fila.clientePorCuit, facturaA };
   }
 }
 

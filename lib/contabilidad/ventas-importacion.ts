@@ -125,6 +125,11 @@ export interface ContableFilaVenta {
   cuentaOt: string | null;
   /** ID del asiento Vigente (para «Ver asiento»), o null. */
   asiento: string | null;
+  /**
+   * CC-F6-04d: la Venta es de una Factura A emitida desde la app (link «Comprobantes emitidos»). Sin
+   * asiento Vigente es «Falta asiento» aunque no tenga cuenta (nunca se ve como una Venta vieja).
+   */
+  facturaA?: boolean;
   /** Para correr en el formulario el MISMO Control que el servidor: signo, importes y Cliente por CUIT. */
   signo: number;
   importes: Importes;

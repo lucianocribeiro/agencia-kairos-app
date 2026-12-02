@@ -84,3 +84,49 @@ describe("FacturaArca · tipo de cambio", () => {
     expect(fetchMock.mock.calls.map(([u]) => String(u)).find((u) => u.startsWith("/api/admin/facturas?"))).toBe("/api/admin/facturas?cliente=recCLIENTE1000000&mes=2026-10");
   });
 });
+
+describe("FacturaArca · CC-F6-04d: asiento pendiente", () => {
+  const comprobante = (over: Partial<FacturaEstado["comprobantes"][number]> = {}): FacturaEstado["comprobantes"][number] => ({
+    id: "recFACTURA0000001",
+    label: "FA 00007-00000010 · QA · 10/2026 · Producción",
+    estado: "Autorizada",
+    ambiente: "Producción",
+    puntoVenta: 7,
+    numero: 10,
+    cae: "70000000000001",
+    vencimientoCae: "2026-11-29",
+    total: 100,
+    mensaje: null,
+    pdf: true,
+    verificable: false,
+    completable: true,
+    pendienteRegistro: false,
+    asientoPendiente: true,
+    datosIncompletos: false,
+    ...over,
+  });
+
+  it("muestra «falta su asiento contable» con «Completar registro»; el 409 con el motivo se muestra tal cual", async () => {
+    const motivo = "La factura está autorizada y registrada en Ventas, pero falta su asiento contable. Falta la cuenta.";
+    fetchMock.mockImplementation(async (url: string) =>
+      url.includes("/completar")
+        ? new Response(JSON.stringify({ error: motivo }), { status: 409, headers: { "content-type": "application/json" } })
+        : new Response(JSON.stringify(estado({ comprobantes: [comprobante()] })), { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    await act(async () => root.render(<FacturaArca cliente={{ id: "recCLIENTE1000000", nombre: "QA" }} mes="2026-10" mesLabel="10/2026" initial={estado({ comprobantes: [comprobante()] })} tipoCambio={null} />));
+    expect(container.textContent).toContain("falta su asiento contable");
+    const boton = [...container.querySelectorAll("button")].find((b) => b.textContent === "Completar registro")!;
+    expect(boton).toBeDefined();
+    await act(async () => boton.click());
+    await act(async () => {});
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).endsWith("/api/admin/facturas/recFACTURA0000001/completar"))).toBe(true);
+    expect(container.textContent).toContain(motivo);
+  });
+
+  it("con el asiento hecho no muestra el aviso ni el botón", async () => {
+    const c = comprobante({ asientoPendiente: false, completable: false });
+    await act(async () => root.render(<FacturaArca cliente={{ id: "recCLIENTE1000000", nombre: "QA" }} mes="2026-10" mesLabel="10/2026" initial={estado({ comprobantes: [c] })} tipoCambio={null} />));
+    expect(container.textContent).not.toContain("falta su asiento contable");
+    expect([...container.querySelectorAll("button")].some((b) => b.textContent === "Completar registro")).toBe(false);
+  });
+});

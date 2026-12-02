@@ -28,6 +28,7 @@ const maestroItem = await import("@/app/api/admin/maestros/[tabla]/[id]/route");
 const coll = await import("@/app/api/admin/maestros/[tabla]/route");
 const { MENSAJES } = await import("@/lib/ventas-compras/rules");
 const { FIELD_TABLE } = await import("@/lib/airtable/schema");
+const { COMPROBANTE_INPUT_KEYS } = await import("@/lib/ventas-compras/server/comprobantes");
 
 const T = TABLES;
 const V = T.ventas.fields;
@@ -219,6 +220,7 @@ describe("edición", () => {
 
   it("escribe solo los editables; Ventas recalcula y escribe el link de Cliente (proyecto → CUIT → ninguno)", async () => {
     const id = venta();
+    // CC-F6-04d: `categoria` ya no es editable en Ventas (se ignora: la Categoría vieja es de solo lectura).
     const res = await patch("ventas", id, { proyecto: ids.proyecto, mesDevengado: "2026-09", unidadNegocio: ids.un, categoria: ids.ingreso, observaciones: " nota " });
     expect(res.status).toBe(200);
     const upd = fake.calls.filter((c) => c.method === "update");
@@ -227,14 +229,13 @@ describe("edición", () => {
       [V.mesDevengado]: "2026-09-01",
       [V.proyecto]: [ids.proyecto],
       [V.unidadNegocio]: [ids.un],
-      [V.categoria]: [ids.ingreso],
       [V.observaciones]: "nota",
       [V.cliente]: [ids.clienteP],
     });
     expect(res.json.fila).toMatchObject({ contraparte: { id: ids.clienteP }, control: MENSAJES.ok });
 
-    // Vaciar el proyecto: el Cliente vuelve a salir del CUIT; vaciar categoría → la por defecto.
-    const cleared = await patch("ventas", id, { proyecto: "", categoria: "", mesDevengado: "", unidadNegocio: "", observaciones: "" });
+    // Vaciar el proyecto: el Cliente vuelve a salir del CUIT; la categoría (sin guardar) es la por defecto.
+    const cleared = await patch("ventas", id, { proyecto: "", mesDevengado: "", unidadNegocio: "", observaciones: "" });
     expect(cleared.status).toBe(200);
     const f = fake.rows(T.ventas.id).find((r) => r.id === id)!.fields;
     expect(f[V.cliente]).toEqual([ids.clienteA]);
@@ -264,7 +265,6 @@ describe("edición", () => {
     ["ventas", { proyecto: "cerrado" }, /proyecto activo/],
     ["ventas", { proyecto: "recNOEXISTE00000X" }, /proyecto activo/],
     ["ventas", { unidadNegocio: "recNOEXISTE00000X" }, /unidad de negocio/],
-    ["ventas", { categoria: "gastos" }, /categoría de ingreso/],
     ["compras", { categoria: "ingreso" }, /categoría de gasto/],
     ["compras", { socio: "recNOEXISTE00000X" }, /socio válido/],
     ["ventas", { mesDevengado: "2026-13" }, /mes devengado/],
@@ -277,6 +277,20 @@ describe("edición", () => {
     expect(res.status).toBe(400);
     expect(res.json.error).toMatch(message);
     expect(fake.calls.some((c) => c.method === "update")).toBe(false);
+  });
+
+  it("CC-F6-04d: la Categoría vieja de una Venta es de solo lectura por la API (la clave se ignora: nada escrito); Compras la sigue editando", async () => {
+    const id = venta({ [V.categoria]: [ids.ingreso] });
+    const res = await patch("ventas", id, { categoria: ids.gastos });
+    expect(res.status).toBe(200);
+    expect(fake.rows(T.ventas.id).find((r) => r.id === id)!.fields[V.categoria]).toEqual([ids.ingreso]);
+    const upd = fake.calls.filter((c) => c.method === "update" && c.tableId === T.ventas.id);
+    for (const u of upd) expect((u.payload as { fields: Record<string, unknown> }[])[0].fields).not.toHaveProperty(V.categoria);
+    expect(COMPROBANTE_INPUT_KEYS.ventas).not.toContain("categoria");
+    expect(COMPROBANTE_INPUT_KEYS.compras).toContain("categoria");
+    const c = compra();
+    expect((await patch("compras", c, { categoria: ids.gastos })).status).toBe(200);
+    expect(fake.rows(T.compras.id).find((r) => r.id === c)!.fields[C.categoria]).toEqual([ids.gastos]);
   });
 
   it("se puede mantener el proyecto linkeado aunque ya no esté Activo", async () => {

@@ -5,6 +5,8 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 
 import { TABLES } from "@/lib/airtable/schema";
 import { cuitSintetico } from "./arca-fixture";
+import { revisarDatos } from "../scripts/lib/setup-asientos.mjs";
+import { lineasDe, sembrarContabilidad, vigentesDeVenta } from "./contable-fixture";
 import { createFakeAirtable } from "./fake-airtable";
 import { pdfText } from "./pdf-text";
 import { createFakeWsfe } from "./wsfe-fixture";
@@ -39,6 +41,8 @@ const { FACTURA_MESSAGES, parseDatos } = await import("@/lib/factura/factura");
 const { deleteHora } = await import("@/lib/horas/server/admin-service");
 const { deleteComprobante } = await import("@/lib/ventas-compras/server/comprobantes");
 const { updateMaestro, loadMaestro } = await import("@/lib/abm/server/maestros-service");
+const ventasListRoute = await import("@/app/api/admin/comprobantes/[tabla]/route");
+const ventasItemRoute = await import("@/app/api/admin/comprobantes/[tabla]/[id]/route");
 
 const T = TABLES;
 const U = T.usuarios.fields;
@@ -64,6 +68,7 @@ beforeAll(async () => {
 });
 
 let ids: Record<string, string>;
+let cuentas: Record<string, string>;
 let consoleLines: string[];
 const responses: string[] = [];
 const t = (hhmm: string) => Number(hhmm.slice(0, 2)) * 3600 + Number(hhmm.slice(3)) * 60;
@@ -117,6 +122,11 @@ beforeEach(() => {
   ids.pInicio = param("Inicio de actividades", "2020-03-01");
   ids.pPv = param("Punto de venta web services", "7");
   ids.pLeyenda = param("Leyenda factura A", "PAGO EN C.B.U. INFORMADA");
+  // CC-F6-04d: el registro de Producción también registra el asiento de la Venta (Plan real y «Cuenta de
+  // ingresos por defecto» 4.2.1.03, que no pide UN ni Proyecto).
+  cuentas = sembrarContabilidad(fake);
+  // El inverso Ventas › «Comprobantes emitidos» (lo mantiene Airtable): la lista y --verify lo leen.
+  fake.linkInverse(CE.id, F.venta, T.ventas.id, V.comprobantesEmitidos);
 });
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -1254,5 +1264,235 @@ describe("CC-F5-21 · tipo de cambio: proformas en USD facturadas en pesos", () 
     for (const id of [ids.h1, ids.h2]) fake.rows(T.horas.id).find((r) => r.id === id)!.fields[Hf.facturable] = true;
     for (const id of [hU1, hU2]) fake.rows(T.horas.id).find((r) => r.id === id)!.fields[Hf.facturable] = false;
     expect(await lineas(TC)).toEqual(await lineas(null));
+  });
+});
+
+describe("CC-F6-04d · Factura A: el asiento de la Venta registrada", () => {
+  beforeEach(async () => {
+    await login();
+    usarProduccion();
+    wsfe.setUltimo(9);
+  });
+  const A = T.asientos;
+  const L = T.lineasAsiento;
+  const PA2 = T.parametros.fields;
+  const cuentaPorDefecto = (valor: string | null) => {
+    const r = fake.rows(T.parametros.id).find((x) => x.fields[PA2.concepto] === "Cuenta de ingresos por defecto")!;
+    if (valor === null) delete r.fields[PA2.valor];
+    else r.fields[PA2.valor] = valor;
+  };
+  const laVenta = () => {
+    const vs = fake.rows(T.ventas.id);
+    expect(vs).toHaveLength(1);
+    return vs[0];
+  };
+  const codigo = (id: string) => Object.entries(cuentas).find(([, v]) => v === id)?.[0];
+  const lineas = (ventaId: string) =>
+    lineasDe(fake, vigentesDeVenta(fake, ventaId)[0].id).map((l) => ({
+      cuenta: codigo((l.fields[L.fields.cuenta] as string[])[0]),
+      debe: l.fields[L.fields.debe] ?? 0,
+      haber: l.fields[L.fields.haber] ?? 0,
+      moneda: l.fields[L.fields.monedaOriginal],
+      tc: l.fields[L.fields.tc],
+      cliente: l.fields[L.fields.cliente] ?? null,
+      un: l.fields[L.fields.unidadNegocio] ?? null,
+      proyecto: l.fields[L.fields.proyecto] ?? null,
+    }));
+  /** `setup:asientos --verify` (la lógica del script) sobre el Airtable falso, solo lectura. */
+  async function verificarBase() {
+    const request = async (_m: string, url: string) => {
+      const u = new URL(url);
+      const tableId = u.pathname.split("/").pop()!;
+      const pedidos = u.searchParams.getAll("fields[]");
+      return { records: fake.rows(tableId).map((r) => ({ id: r.id, createdTime: r.createdTime, fields: Object.fromEntries(pedidos.filter((f) => f in r.fields).map((f) => [f, r.fields[f]])) })) };
+    };
+    return (await revisarDatos(request, "appxGhn6qLbmWvMke", undefined, Date.now())) as { facturasSinAsiento: { id: string; facturas: string[] }[]; ventasSinAsiento: unknown[]; ventasDescuadradas: unknown[]; duplicados: unknown[] };
+  }
+  const listaVentas = async () => {
+    const r = await call(ventasListRoute.GET as never, "/api/admin/comprobantes/ventas?desde=2026-11-01&hasta=2026-11-30", { tabla: "ventas" }, { method: "GET" });
+    return r.json.filas as { id: string; contable?: { cuenta: string | null; asiento: string | null; facturaA?: boolean } }[];
+  };
+  const editarVenta = (id: string, body: Record<string, string>) => call(ventasItemRoute.PATCH as never, `/api/admin/comprobantes/ventas/${id}`, { tabla: "ventas", id }, { method: "PATCH", body });
+
+  it("con la «Cuenta de ingresos por defecto» válida: Venta + un asiento Vigente (Concepto, Cliente en Deudores, UN y Proyecto en la Categoría, IVA), Creado por = quien emite", async () => {
+    const un = fake.seed(T.unidadesNegocio.id, { [T.unidadesNegocio.fields.nombre]: "Consultoría" });
+    fake.rows(T.proyectos.id).find((r) => r.id === ids.web)!.fields[P.unidadNegocio] = [un];
+    const r = await emitir();
+    expect(r.json).toMatchObject({ estado: "Autorizada", mensaje: null });
+    const venta = laVenta();
+    expect(venta.fields[V.categoriaCuenta]).toEqual([cuentas["4.2.1.03"]]);
+    const [asiento] = vigentesDeVenta(fake, venta.id);
+    expect(vigentesDeVenta(fake, venta.id)).toHaveLength(1);
+    expect(asiento.fields).toMatchObject({ [A.fields.concepto]: `Venta · Factura A 00007-00000010 · QA Cliente RI S.A.`, [A.fields.origen]: "Venta", [A.fields.creadoPor]: "ana@kairos.test", [A.fields.fecha]: "2026-11-19" });
+    expect(lineas(venta.id)).toEqual([
+      { cuenta: "1.1.2.01", debe: TOTAL / 100, haber: 0, moneda: "ARS", tc: 1, cliente: [ids.cliente], un: null, proyecto: null },
+      { cuenta: "4.2.1.03", debe: 0, haber: NETO / 100, moneda: "ARS", tc: 1, cliente: null, un: [un], proyecto: [ids.web] },
+      { cuenta: "2.1.3.01", debe: 0, haber: IVA / 100, moneda: "ARS", tc: 1, cliente: null, un: null, proyecto: null },
+    ]);
+    expect((await estado()).json.comprobantes[0]).toMatchObject({ pendienteRegistro: false, asientoPendiente: false, completable: false });
+    expect((await completar(r.json.id)).status).toBe(409);
+    const d = await verificarBase();
+    expect([d.facturasSinAsiento, d.ventasSinAsiento, d.ventasDescuadradas, d.duplicados]).toEqual([[], [], [], []]);
+  });
+
+  it.each<[string, () => void, string]>([
+    ["Parámetro vacío", () => cuentaPorDefecto(null), FACTURA_MESSAGES.sinCuentaPorDefecto],
+    ["Parámetro con un código que no existe", () => cuentaPorDefecto("9.9.9.99"), "la cuenta 9.9.9.99 no existe en el Plan de cuentas"],
+    ["cuenta que pide UN (el proyecto no tiene)", () => cuentaPorDefecto("4.1.1.01"), "La cuenta requiere UN"],
+  ])("sin cuenta usable (%s): Autorizada y registrada, SIN asiento y pendiente con el motivo; «Falta asiento» en Ventas; --verify la marca; la edición de 04c elige la cuenta, crea el asiento y limpia el pendiente", async (_n, preparar, motivo) => {
+    preparar();
+    const r = await emitir();
+    expect(r.json.estado).toBe("Autorizada");
+    expect(r.json.mensaje).toContain("falta su asiento contable");
+    expect(r.json.mensaje).toContain(motivo);
+    expect(r.json.mensaje).toContain("Ventas › editar");
+    const venta = laVenta();
+    expect(venta.fields[V.categoriaCuenta]).toBeUndefined(); // nunca otra cuenta, ni la Categoría vieja
+    expect(venta.fields[V.categoria]).toBeUndefined();
+    expect(fake.rows(A.id)).toEqual([]);
+    expect(rows()[0].fields).toMatchObject({ [F.estado]: "Autorizada", [F.venta]: [venta.id] }); // registro completo
+    expect((await estado()).json.comprobantes[0]).toMatchObject({ estado: "Autorizada", pendienteRegistro: false, asientoPendiente: true, completable: true });
+    // Completar registro: sigue sin cuenta → 409 con el motivo; nada nuevo.
+    const c = await completar(r.json.id);
+    expect(c.status).toBe(409);
+    expect(c.json.error).toContain(motivo);
+    expect(fake.rows(T.ventas.id)).toHaveLength(1);
+    expect(fake.rows(A.id)).toEqual([]);
+    // Ventas: «Falta asiento» (no se ve como una Venta vieja).
+    expect((await listaVentas()).find((f) => f.id === venta.id)?.contable).toMatchObject({ cuenta: null, asiento: null, facturaA: true });
+    // --verify la marca (link factura ↔ venta).
+    expect((await verificarBase()).facturasSinAsiento).toEqual([{ id: venta.id, clave: `1|7|10|${CUIT_CLIENTE}`, facturas: [r.json.id] }]);
+    // 04c: un Admin elige la cuenta → primer asiento; el pendiente se limpia solo.
+    expect((await editarVenta(venta.id, { cuenta: cuentas["4.2.1.01"] })).status).toBe(200);
+    expect(vigentesDeVenta(fake, venta.id)).toHaveLength(1);
+    expect((await estado()).json.comprobantes[0]).toMatchObject({ asientoPendiente: false, completable: false });
+    expect((await verificarBase()).facturasSinAsiento).toEqual([]);
+    expect((await completar(r.json.id)).status).toBe(409);
+    expect(rows()[0].fields[F.estado]).toBe("Autorizada");
+  });
+
+  it("después de configurar el Parámetro, «Completar registro» crea el asiento (y una segunda vez → 409, sin duplicar)", async () => {
+    cuentaPorDefecto(null);
+    const r = await emitir();
+    cuentaPorDefecto("4.2.1.03");
+    const c = await completar(r.json.id);
+    expect(c.status).toBe(200);
+    expect(c.json).toMatchObject({ estado: "Autorizada" });
+    const venta = laVenta();
+    expect(vigentesDeVenta(fake, venta.id)).toHaveLength(1);
+    expect((await completar(r.json.id)).status).toBe(409);
+    expect(fake.rows(T.ventas.id)).toHaveLength(1);
+    expect(fake.rows(A.id).filter((a) => a.fields[A.fields.estado] === "Vigente")).toHaveLength(1);
+  });
+
+  it("el asiento falla después de crear la Venta: la factura sigue Autorizada (nunca se borra ni se deshace), la Venta queda sin cuenta y pendiente; el reintento repara", async () => {
+    let caida = true;
+    fake.failWhen((c) => caida && c.method === "create" && c.tableId === L.id, new Error("caída"));
+    const r = await emitir();
+    expect(r.json.estado).toBe("Autorizada");
+    expect(r.json.mensaje).toContain("falta su asiento contable");
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].fields).toMatchObject({ [F.estado]: "Autorizada", [F.cae]: "70000000000001" });
+    const venta = laVenta();
+    expect(venta.fields[V.categoriaCuenta]).toBeUndefined(); // la edición volvió la Venta atrás
+    expect(vigentesDeVenta(fake, venta.id)).toEqual([]);
+    expect((await estado()).json.comprobantes[0]).toMatchObject({ asientoPendiente: true, completable: true });
+    // Falla transitoria → 503 al reintentar mientras sigue caído; después, el reintento repara.
+    expect((await completar(r.json.id)).status).toBe(503);
+    caida = false;
+    expect((await completar(r.json.id)).status).toBe(200);
+    expect(vigentesDeVenta(fake, venta.id)).toHaveLength(1);
+    expect(fake.rows(T.ventas.id)).toHaveLength(1);
+    expect(wsfe.calls("FECAESolicitar")).toHaveLength(1);
+  });
+
+  it("idempotencia: doble clic / respuesta perdida (dos «Completar registro» seguidos) → una Venta y un Vigente", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    vi.stubEnv("KAIROS_FAULT_INJECTION", "factura:ventas:0");
+    const r = await emitir();
+    vi.stubEnv("KAIROS_FAULT_INJECTION", "");
+    expect(fake.rows(T.ventas.id)).toHaveLength(0);
+    const primera = await completar(r.json.id); // la «respuesta perdida»: el cliente no la ve y reintenta
+    expect(primera.status).toBe(200);
+    expect((await completar(r.json.id)).status).toBe(409);
+    expect(fake.rows(T.ventas.id)).toHaveLength(1);
+    expect(fake.rows(A.id).filter((a) => a.fields[A.fields.estado] === "Vigente")).toHaveLength(1);
+  });
+
+  it("concurrencia con barrera: dos «Completar registro» a la vez → una Venta y un Vigente", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    vi.stubEnv("KAIROS_FAULT_INJECTION", "factura:ventas:0");
+    const r = await emitir();
+    vi.stubEnv("KAIROS_FAULT_INJECTION", "");
+    fake.barrier("create", T.ventas.id, 2); // las dos crean su Venta a la vez; la carrera de la Clave deja una
+    const [a, b] = await Promise.all([completar(r.json.id), completar(r.json.id)]);
+    expect([a.status, b.status].filter((x) => x === 200).length).toBeGreaterThanOrEqual(1);
+    expect(fake.rows(T.ventas.id)).toHaveLength(1);
+    const venta = laVenta();
+    expect(vigentesDeVenta(fake, venta.id)).toHaveLength(1);
+    expect(fake.rows(A.id).filter((x) => x.fields[A.fields.estado] === "Vigente")).toHaveLength(1);
+    expect(rows()[0].fields[F.venta]).toEqual([venta.id]);
+    const d = await verificarBase();
+    expect([d.facturasSinAsiento, d.ventasSinAsiento, d.duplicados]).toEqual([[], [], []]);
+  });
+
+  it("concurrencia sin barrera con el registro ya hecho y el asiento pendiente: dos a la vez → un Vigente", async () => {
+    cuentaPorDefecto(null);
+    const r = await emitir();
+    cuentaPorDefecto("4.2.1.03");
+    await Promise.all([completar(r.json.id), completar(r.json.id)]);
+    expect(vigentesDeVenta(fake, laVenta().id)).toHaveLength(1);
+  });
+
+  it("las guardas de una factura autorizada no cambian: su Venta (con asiento) no se borra (409) y el asiento queda", async () => {
+    const r = await emitir();
+    const venta = laVenta();
+    const del = await call(ventasItemRoute.DELETE as never, `/api/admin/comprobantes/ventas/${venta.id}`, { tabla: "ventas", id: venta.id }, { method: "DELETE" });
+    expect(del.status).toBe(409);
+    expect(vigentesDeVenta(fake, venta.id)).toHaveLength(1);
+    expect(rows()[0].fields[F.estado]).toBe("Autorizada");
+    expect(r.json.estado).toBe("Autorizada");
+  });
+
+  it("«Verificar en ARCA» (Incierta → Autorizada en Producción) también registra la Venta con su asiento, una sola vez", async () => {
+    wsfe.on("FECAESolicitar", "network");
+    const r = await emitir();
+    expect(r.json.estado).toBe("Incierta");
+    expect(fake.rows(T.ventas.id)).toEqual([]);
+    wsfe.autorizarAMano(7, 10, { docNro: Number(CUIT_CLIENTE), impTotal: TOTAL / 100, cbteFch: 20261119 });
+    const v = await verificar(r.json.id);
+    expect(v.json.estado).toBe("Autorizada");
+    const venta = laVenta();
+    expect(vigentesDeVenta(fake, venta.id)).toHaveLength(1);
+    expect((await completar(r.json.id)).status).toBe(409);
+    expect(fake.rows(A.id).filter((x) => x.fields[A.fields.estado] === "Vigente")).toHaveLength(1);
+    expect(wsfe.calls("FECAESolicitar")).toHaveLength(1);
+  });
+
+  it("Homologación nunca escribe Ventas ni asientos", async () => {
+    vi.stubEnv("AFIP_WSFE_ENV", "");
+    const r = await emitir();
+    expect(r.json.estado).toBe("Autorizada");
+    expect(fake.rows(T.ventas.id)).toEqual([]);
+    expect(fake.rows(A.id)).toEqual([]);
+  });
+
+  it("WSFE sin cambios: MonId PES y MonCotiz 1 en cada caso (Homologación, Producción y proforma con USD)", async () => {
+    type Det = { MonId: string; MonCotiz: number };
+    const monedas = () =>
+      wsfe.calls("FECAESolicitar").map((c) => {
+        const det = (c.body.params as { FeCAEReq: { FeDetReq: { FECAEDetRequest: Det | Det[] } } }).FeCAEReq.FeDetReq.FECAEDetRequest;
+        return (Array.isArray(det) ? det : [det]).map((d) => [d.MonId, d.MonCotiz]);
+      });
+    vi.stubEnv("AFIP_WSFE_ENV", "");
+    await emitir();
+    usarProduccion();
+    expect((await emitir()).json.estado).toBe("Autorizada"); // el mismo mes, en Producción
+    const usd = fake.seed(T.proyectos.id, { [P.codigo]: "QR - USD", [P.cliente]: [ids.cliente], [P.valorHora]: 50, [P.monedaValorHora]: "USD", [P.estado]: "Activo" });
+    fake.seed(T.horas.id, { [Hf.fecha]: "2026-08-05", [Hf.proyecto]: [usd], [Hf.tarea]: "x", [Hf.horaDesde]: t("09:00"), [Hf.horaHasta]: t("10:00"), [Hf.facturable]: true });
+    expect((await emitir(emitirBody({ mes: "2026-08", detalle: "Servicios 08/2026", tipoCambio: "1000" }))).json.estado).toBe("Autorizada");
+    const todas = monedas().flat();
+    expect(todas).toHaveLength(3); // una por factura emitida (Homologación, Producción ARS, Producción con USD)
+    for (const m of todas) expect(m).toEqual(["PES", 1]);
   });
 });

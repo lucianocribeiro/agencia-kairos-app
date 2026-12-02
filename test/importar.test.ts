@@ -397,7 +397,6 @@ describe("borrar y volver a importar (CC-F2-03 fix 4)", () => {
 
   it("un comprobante borrado vuelve como Nueva y se importa otra vez", async () => {
     const itemRoute = await import("@/app/api/admin/comprobantes/[tabla]/[id]/route");
-    const { borrarAsientoDeOrigen } = await import("@/lib/contabilidad/server/asientos");
     const file = arcaXlsx("ventas", [factura({ numeroDesde: 1, nroDocReceptor: CUIT_CLIENTE }), factura({ numeroDesde: 2, nroDocReceptor: CUIT_CLIENTE })]);
     expect((await conf("ventas", file)).json.importadas).toBe(2);
     const target = fake.rows(T.ventas.id).find((r) => r.fields[V.numeroDesde] === 1)!.id;
@@ -406,12 +405,12 @@ describe("borrar y volver a importar (CC-F2-03 fix 4)", () => {
       itemRoute.DELETE(new NextRequest(`http://localhost/x/${target}`, { method: "DELETE", headers: { cookie: `${SESSION_COOKIE}=${cookie}` } }), {
         params: Promise.resolve({ tabla: "ventas", id: target }),
       });
-    // Guarda temporal CC-F6-04b: con asiento Vigente no se borra; sin asiento, igual que siempre.
-    expect((await borrar()).status).toBe(409);
-    expect((await borrarAsientoDeOrigen({ tabla: "ventas", id: target }, { sleep: async () => {} })).ok).toBe(true);
+    // CC-F6-04c: borrar la Venta borra también su asiento (por el motor); la otra conserva el suyo.
     const del = await borrar();
     expect(del.status).toBe(200);
     expect(fake.rows(T.ventas.id)).toHaveLength(1);
+    expect(vigentesDeVenta(fake, target)).toHaveLength(0);
+    expect(fake.rows(T.asientos.id)).toHaveLength(1);
     const p = await prev("ventas", file);
     expect(p.json.filas.map((f: Fila) => f.estado)).toEqual(["nueva", "ya_importada"]);
     const again = await conf("ventas", file);
@@ -1053,15 +1052,21 @@ describe("CC-F6-04b-FIX3 · borrado bajo candado, reversión por ID, reintento q
       const { borrarAsientoDeOrigen } = await import("@/lib/contabilidad/server/asientos");
       const v = fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1, ...GUARDADO_POR_IMPORTACION });
       const orden: string[] = [];
-      let motor: Promise<unknown> | null = null;
-      const r = await borrarVentasNuevas([v], new Set(), async (id) => {
-        motor = borrarAsientoDeOrigen({ tabla: "ventas", id }).then((x) => (orden.push("motor"), x));
+      // La otra escritura es OTRO pedido: se lanza desde el contexto del test (no desde adentro del candado,
+      // que desde CC-F6-04c es reentrante para su propia cadena asíncrona), mientras el borrado está adentro.
+      let entro!: () => void;
+      const dentro = new Promise<void>((ok) => (entro = ok));
+      const borrado = borrarVentasNuevas([v], new Set(), async (id) => {
+        entro();
         await new Promise((ok) => setTimeout(ok, 30));
         const filas = fake.rows(T.ventas.id);
         filas.splice(filas.findIndex((x) => x.id === id), 1);
         orden.push("borrado");
         return true;
       });
+      await dentro;
+      const motor = borrarAsientoDeOrigen({ tabla: "ventas", id: v }).then((x) => (orden.push("motor"), x));
+      const r = await borrado;
       expect(r).toEqual({ borradas: [v], conAsientoAjeno: [], conAsientoPropio: [], inciertas: [] });
       expect(await motor).toMatchObject({ ok: false, status: 404, codigo: "sinOrigen" });
       expect(orden).toEqual(["borrado", "motor"]);

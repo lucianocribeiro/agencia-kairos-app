@@ -9,8 +9,8 @@
  * Tipo de comprobante, Proyecto, Moneda y Tipo de cambio, TC con más de 4 decimales, cuenta de la
  * Categoría, cuenta de Otros Tributos, Proyecto y UN que pide la cuenta, Cliente.
  */
-import { MENSAJES, type Evaluacion } from "@/lib/ventas-compras/rules";
-import type { Ediciones, FilaBase } from "@/lib/ventas-compras/types";
+import { evaluar, MENSAJES, type Evaluacion } from "@/lib/ventas-compras/rules";
+import type { Contexto, Dato, Ediciones, FilaBase, Importes, Ref } from "@/lib/ventas-compras/types";
 
 import type { CuentaContable } from "./asientos";
 import { esTcValido } from "./tipo-cambio";
@@ -114,4 +114,43 @@ export function controlVenta(fila: FilaBase, ed: Ediciones, evaluada: Evaluacion
   const r = armarAsientoVenta({ fila, ev, categoria, otrosTributos }, contable.plan);
   if (!r.ok) return no(r.error);
   return { ok: true, asiento: r.asiento, categoria, otrosTributos };
+}
+
+// ── Edición desde Comprobantes (CC-F6-04c) ───────────────────────────────────
+
+/** Lo contable de una Venta en la lista de Comprobantes (solo Admin: la lista y su API son de Admin). */
+export interface ContableFilaVenta {
+  /** «Categoría cuenta» guardada (ID del Plan de cuentas), o null (Venta vieja: Categoría legado). */
+  cuenta: string | null;
+  cuentaOt: string | null;
+  /** ID del asiento Vigente (para «Ver asiento»), o null. */
+  asiento: string | null;
+  /** Para correr en el formulario el MISMO Control que el servidor: signo, importes y Cliente por CUIT. */
+  signo: number;
+  importes: Importes;
+  clientePorCuit: Ref | null;
+}
+
+/**
+ * El Control del formulario de edición de una Venta: la misma `controlVenta` que corre el servidor al
+ * guardar, sobre la Venta con lo editado (Proyecto, UN, cuentas). null = no hay asiento en juego (Venta
+ * vieja sin cuenta y sin elegir una) o falta el contexto contable.
+ */
+export function controlEdicionVenta(datos: Record<string, Dato>, contable: ContableFilaVenta, ed: Ediciones, ctx: Contexto): ControlVenta | null {
+  if (!has(ed.cuenta) || !ctx.contable) return null;
+  const fila: FilaBase = {
+    fila: 0,
+    clave: null,
+    estado: "nueva",
+    error: null,
+    datos,
+    codigo: null,
+    signo: contable.signo,
+    tipoComprobanteId: null,
+    importes: contable.importes,
+    mesFecha: null,
+    clientePorCuit: contable.clientePorCuit,
+    proveedor: null,
+  };
+  return controlVenta(fila, ed, evaluar("ventas", fila, ed, ctx), ctx.contable);
 }

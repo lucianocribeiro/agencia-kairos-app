@@ -187,7 +187,8 @@ describe("4. Ventas/Compras · edición, Mes devengado (opcional)", () => {
     await marzo2030("Mes devengado");
     fetchMock.mockReturnValueOnce(json(200, { ok: true, id: "recCOMPROBANTE001" })).mockImplementation(() => json(200, { ok: true, ...INITIAL }));
     await guardar();
-    expect(patchBody()).toEqual({ mesDevengado: "2030-03", proyecto: "", unidadNegocio: "", categoria: "", socio: undefined, observaciones: "" });
+    // CC-F6-04c: Ventas manda las cuentas (vacías en una venta vieja: no cambian nada) y ya no la Categoría vieja.
+    expect(patchBody()).toEqual({ mesDevengado: "2030-03", proyecto: "", unidadNegocio: "", cuenta: "", cuentaOt: "", observaciones: "" });
   });
 
   it("los dos vacíos → \"\" (vuelve al mes de la Fecha, como borrar el input nativo)", async () => {

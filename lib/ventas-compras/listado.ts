@@ -4,6 +4,8 @@
  * `calcularImportes`), así la vista previa y las listas nunca difieren. Puro y
  * client-safe; el servidor arma los `ComprobanteGuardado` desde Airtable.
  */
+import type { ContableFilaVenta } from "@/lib/contabilidad/ventas-importacion";
+
 import type { Kind } from "./columns";
 import { calcularImportes, evaluar, MENSAJES, primeroDeMes, soloDigitos, tcAplicado } from "./rules";
 import type { Contexto, Dato, Ediciones, FilaBase, Ref } from "./types";
@@ -87,6 +89,8 @@ export interface FilaListado {
   /** Lo guardado (para el formulario; "" = vacío → valor por defecto). */
   guardado: Required<Pick<Ediciones, "mesDevengado" | "proyecto" | "unidadNegocio" | "categoria" | "socio" | "observaciones">>;
   control: string;
+  /** Solo Ventas, en la lista (Admin): cuentas, asiento Vigente y datos para el Control de la edición (CC-F6-04c). */
+  contable?: ContableFilaVenta;
 }
 
 const refOf = (list: readonly Ref[] | readonly { id: string; nombre: string }[], id: string | null): Ref | null => {

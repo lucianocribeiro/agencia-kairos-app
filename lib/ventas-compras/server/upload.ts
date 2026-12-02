@@ -20,6 +20,7 @@ export const UPLOAD_MESSAGES = {
   sinArchivo: "Elegí el archivo .xlsx de ARCA.",
   extension: "El archivo tiene que ser un .xlsx (Excel) descargado de ARCA.",
   ediciones: "Las ediciones no tienen el formato esperado.",
+  claves: "La lista de comprobantes a importar no tiene el formato esperado.",
 } as const;
 
 const err = (status: number, error: string) => NextResponse.json({ error }, { status });
@@ -28,6 +29,8 @@ export interface Upload {
   file: Uint8Array;
   /** Ediciones (JSON) si vinieron; undefined si no. */
   ediciones: unknown;
+  /** Ventas (CC-F6-04b): las Claves ARCA de la tanda (JSON) si vinieron; undefined si no. */
+  claves: unknown;
 }
 
 /**
@@ -72,5 +75,15 @@ export async function readUpload(request: NextRequest): Promise<Upload | Respons
       return err(400, UPLOAD_MESSAGES.ediciones);
     }
   }
-  return { file, ediciones };
+  let claves: unknown;
+  const rawClaves = form.get("claves");
+  if (rawClaves !== null) {
+    if (typeof rawClaves !== "string" || rawClaves.length > 64 * 1024) return err(400, UPLOAD_MESSAGES.claves);
+    try {
+      claves = JSON.parse(rawClaves);
+    } catch {
+      return err(400, UPLOAD_MESSAGES.claves);
+    }
+  }
+  return { file, ediciones, claves };
 }

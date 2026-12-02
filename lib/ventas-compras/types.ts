@@ -1,4 +1,5 @@
 /** Tipos de la importación ARCA que viajan entre servidor y cliente. Client-safe. */
+import type { ContextoContableVentas } from "@/lib/contabilidad/ventas-importacion";
 import type { Kind } from "./columns";
 
 export interface Ref {
@@ -68,9 +69,13 @@ export interface Ediciones {
   /** Solo Compras. */
   socio?: string;
   observaciones?: string;
+  /** Solo la importación de Ventas (CC-F6-04b): ID de la cuenta del Plan para la Categoría. */
+  cuenta?: string;
+  /** Solo la importación de Ventas (CC-F6-04b): ID de la cuenta de Otros Tributos. */
+  cuentaOt?: string;
 }
 
-export const EDICION_KEYS = ["mesDevengado", "proyecto", "unidadNegocio", "categoria", "socio", "observaciones"] as const;
+export const EDICION_KEYS = ["mesDevengado", "proyecto", "unidadNegocio", "categoria", "socio", "observaciones", "cuenta", "cuentaOt"] as const;
 export const OBSERVACIONES_MAX = 2000;
 
 export interface ProyectoCtx {
@@ -95,6 +100,8 @@ export interface Contexto {
   socios: Ref[];
   /** Ventas: Parámetro «Categoría por defecto en Ventas» (nombre) y la categoría que le corresponde. */
   categoriaVentasPorDefecto: { nombre: string | null; id: string | null };
+  /** Solo la vista previa / confirmación de la importación de Ventas (CC-F6-04b, Admin). */
+  contable?: ContextoContableVentas;
 }
 
 export interface Resumen {

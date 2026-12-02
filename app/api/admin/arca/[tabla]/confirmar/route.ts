@@ -10,16 +10,21 @@ import { MAX_EDICIONES_BYTES, rejectCrossOrigin } from "@/lib/ventas-compras/ser
 
 type Context = { params: Promise<{ tabla: string }> };
 
-/** Vercel Hobby: 300 s es el máximo. Escribe como la importación del .xlsx. */
+/**
+ * Vercel Hobby: 300 s es el máximo; se fija explícito. Escribe como la importación del .xlsx; Ventas en
+ * tandas de hasta 20 filas con su asiento (CC-F6-04b): ≈ 80 s el camino feliz, ≈ 130 s el peor caso.
+ */
 export const maxDuration = 300;
 
 /** Payload firmado + ediciones + margen: por debajo del límite de 4,5 MB de Vercel. */
 const MAX_BODY_BYTES = MAX_PAYLOAD_CHARS + MAX_EDICIONES_BYTES + 64 * 1024;
 
 /**
- * POST /api/admin/arca/:tabla/confirmar · JSON { syncId, payload, ediciones }. Verifica la
- * firma y los claims y vuelve a correr adaptador + parse + confirmImport, igual que la
- * confirmación del .xlsx (sin estado). Una sincronización ya importada → 409.
+ * POST /api/admin/arca/:tabla/confirmar · JSON { syncId, payload, ediciones } y, en Ventas,
+ * { claves, final } (la tanda, hasta 20 Claves ARCA; `final: true` en la última). Verifica la
+ * firma y los claims y vuelve a correr adaptador + parse + confirmación, igual que la
+ * confirmación del .xlsx (sin estado). Una sincronización ya importada → 409; en Ventas el log
+ * pasa a «Importada» recién con la tanda final.
  */
 export const POST = adminRoute<Context>(
   async (request, user, { params }) => {

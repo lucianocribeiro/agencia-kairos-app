@@ -256,8 +256,9 @@ export async function pollSync(id: string, user: SessionUser, config: ArcaConfig
 }
 
 export async function confirmSync(kind: Kind, user: SessionUser, body: Record<string, unknown>, now: Date = new Date()): Promise<ServiceResult<ResultadoImportacion>> {
-  if (!onlyKeys(body, ["syncId", "payload", "ediciones"])) return fail(400, SYNC_MESSAGES.campos);
-  const { syncId, payload, ediciones } = body;
+  if (!onlyKeys(body, ["syncId", "payload", "ediciones", "claves", "final"])) return fail(400, SYNC_MESSAGES.campos);
+  const { syncId, payload, ediciones, claves, final } = body;
+  if (final !== undefined && typeof final !== "boolean") return fail(400, SYNC_MESSAGES.campos);
   if (typeof syncId !== "string" || !REC_ID.test(syncId)) return fail(404, SYNC_MESSAGES.noEncontrada);
 
   const rec = await readSync(syncId);
@@ -273,10 +274,17 @@ export async function confirmSync(kind: Kind, user: SessionUser, body: Record<st
 
   const adapted = adaptArcaRows(kind, verified.rows);
   if (!adapted.ok) return fail(400, adapted.error);
-  const result = await confirmSheet(kind, adapted.sheet, ediciones, "arca", adapted.invalidas);
+  const result = await confirmSheet(kind, adapted.sheet, ediciones, "arca", adapted.invalidas, { actor: { email: user.email }, claves });
   if (!result.ok) return result;
 
   const r = result.data;
+  if (kind === "ventas") {
+    // Ventas confirma en tandas (CC-F6-04b): la sincronización sigue «Lista para revisar» hasta la última
+    // tanda (así un reintento después de una tanda fallida sigue funcionando); se acumula «importadas».
+    const importadas = sync.importadas + r.importadas;
+    await updateSyncQuiet(syncId, final === true ? { estado: "Importada", finalizada: new Date(), counts: { importadas } } : { counts: { importadas } });
+    return result;
+  }
   await updateSyncQuiet(syncId, {
     estado: "Importada",
     finalizada: new Date(),

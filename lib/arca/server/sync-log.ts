@@ -41,9 +41,11 @@ export interface SyncRecord {
   /** ms desde epoch, o NaN */
   iniciada: number;
   finalizada: number;
+  /** Comprobantes importados hasta ahora (Ventas confirma en tandas, CC-F6-04b). */
+  importadas: number;
 }
 
-const READ_FIELDS = [F.tipo, F.desde, F.hasta, F.usuario, F.jobId, F.estado, F.mensaje, F.iniciada, F.finalizada];
+const READ_FIELDS = [F.tipo, F.desde, F.hasta, F.usuario, F.jobId, F.estado, F.mensaje, F.iniciada, F.finalizada, F.importadas];
 const KIND_BY_TIPO: Record<string, Kind> = { Ventas: "ventas", Compras: "compras" };
 
 function toRecord(r: { id: string; fields: Record<string, unknown> }): SyncRecord {
@@ -61,6 +63,7 @@ function toRecord(r: { id: string; fields: Record<string, unknown> }): SyncRecor
     mensaje: str(f[F.mensaje]),
     iniciada: typeof f[F.iniciada] === "string" ? Date.parse(f[F.iniciada] as string) : NaN,
     finalizada: typeof f[F.finalizada] === "string" ? Date.parse(f[F.finalizada] as string) : NaN,
+    importadas: typeof f[F.importadas] === "number" ? (f[F.importadas] as number) : 0,
   };
 }
 

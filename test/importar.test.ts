@@ -4,6 +4,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 
 import { TABLES } from "@/lib/airtable/schema";
 import { arcaXlsx, cuitSintetico, factura, type FilaArca } from "./arca-fixture";
+import { lineasDe, sembrarContabilidad, ventasSinUnAsiento, vigentesDeVenta } from "./contable-fixture";
 import { createFakeAirtable } from "./fake-airtable";
 
 /**
@@ -47,6 +48,7 @@ beforeAll(async () => {
 });
 
 let ids: Record<string, string>;
+let cuentas: Record<string, string>;
 beforeEach(() => {
   fake.reset();
   cookieJar.clear();
@@ -82,6 +84,8 @@ beforeEach(() => {
     proveedor: fake.seed(T.proveedores.id, { [T.proveedores.fields.nombre]: "QA Proveedor existente", [T.proveedores.fields.cuit]: CUIT_PROV_EXISTE, [T.proveedores.fields.categoriaPorDefecto]: [gastoDefault] }),
   };
   fake.seed(T.parametros.id, { [T.parametros.fields.concepto]: "Categoría por defecto en Ventas", [T.parametros.fields.valor]: "Ingresos por servicios" });
+  // CC-F6-04b: cada Venta importada lleva asiento (Plan real, cuenta de ingresos por defecto 4.2.1.03).
+  cuentas = sembrarContabilidad(fake);
 });
 afterEach(() => vi.unstubAllEnvs());
 
@@ -90,11 +94,13 @@ async function loginAs(userId: string) {
 }
 
 type Route = { POST: (req: NextRequest, ctx: { params: Promise<{ tabla: string }> }) => Promise<Response> };
-async function send(route: Route, tabla: string, file: Buffer | null, opts: { ediciones?: unknown; name?: string; headers?: Record<string, string>; rawEdiciones?: string } = {}) {
+type SendOpts = { ediciones?: unknown; name?: string; headers?: Record<string, string>; rawEdiciones?: string; claves?: unknown };
+async function send(route: Route, tabla: string, file: Buffer | null, opts: SendOpts = {}) {
   const fd = new FormData();
   if (file) fd.append("archivo", new File([new Uint8Array(file)], opts.name ?? "arca.xlsx"));
   if (opts.ediciones !== undefined) fd.append("ediciones", JSON.stringify(opts.ediciones));
   if (opts.rawEdiciones !== undefined) fd.append("ediciones", opts.rawEdiciones);
+  if (opts.claves !== undefined) fd.append("claves", JSON.stringify(opts.claves));
   const cookie = cookieJar.get(SESSION_COOKIE);
   const req = new NextRequest(`http://localhost/api/admin/importar/${tabla}/x`, {
     method: "POST",
@@ -105,8 +111,15 @@ async function send(route: Route, tabla: string, file: Buffer | null, opts: { ed
   const text = await res.text();
   return { status: res.status, json: text ? JSON.parse(text) : null };
 }
-const prev = (tabla: string, file: Buffer | null, opts?: Parameters<typeof send>[3]) => send(preview, tabla, file, opts);
-const conf = (tabla: string, file: Buffer | null, opts?: Parameters<typeof send>[3]) => send(confirmar, tabla, file, opts);
+const prev = (tabla: string, file: Buffer | null, opts?: SendOpts) => send(preview, tabla, file, opts);
+/** Claves ARCA de las filas «nueva» del archivo (por la vista previa). */
+async function clavesNuevas(file: Buffer): Promise<string[]> {
+  const p = await prev("ventas", file);
+  return p.status === 200 ? (p.json.filas as Fila[]).filter((f) => f.estado === "nueva" && f.clave).map((f) => f.clave!) : [];
+}
+/** Ventas (CC-F6-04b): si no se pasan claves, se confirman todas las filas nuevas en una tanda. */
+const conf = async (tabla: string, file: Buffer | null, opts: SendOpts = {}) =>
+  send(confirmar, tabla, file, tabla === "ventas" && file && !("claves" in opts) ? { ...opts, claves: await clavesNuevas(file) } : opts);
 
 type Fila = { fila: number; clave: string | null; estado: string; error: string | null; importes: { total: number; iva: number; neto: number } };
 
@@ -189,7 +202,7 @@ describe("archivo malformado → 400 sin escribir nada (fixes 1, 2, 4)", () => {
     ["entidad &#x110000;", '<row r="1"><c r="A1" t="inlineStr"><is><t>&#x110000;</t></is></c></row>', /caracteres inválidos/],
   ])("%s", async (_n, sheetXml, message) => {
     const { xlsxParts, zip } = await import("./xlsx-fixture");
-    for (const route of [prev, conf]) {
+    for (const route of [prev, (t: string, f: Buffer) => conf(t, f, { claves: ["x"] })]) {
       const res = await route("ventas", zip(xlsxParts([], { sheetXml }), false));
       expect(res.status).toBe(400);
       expect(res.json.error).toMatch(message);
@@ -251,16 +264,13 @@ describe("vista previa · estados, importes y cliente", () => {
 describe("confirmar · escritura", () => {
   beforeEach(() => loginAs(ids.admin));
 
-  it("Ventas: escribe las filas nuevas con columnas ARCA, tipo, clave y cliente; la categoría por defecto no se escribe; re-importar → 0 nuevas", async () => {
-    const res = await conf("ventas", ventasFile());
+  it("Ventas: escribe las filas pedidas con columnas ARCA, tipo, clave, cliente y la cuenta (no la Categoría vieja), cada una con su asiento; re-importar → ya importadas", async () => {
+    const ok = [`11|2|1|${CUIT_CLIENTE}`, `13|2|2|${CUIT_CLIENTE}`];
+    const res = await conf("ventas", ventasFile(), { claves: ok });
     expect(res.status).toBe(200);
-    expect(res.json).toMatchObject({ importadas: 4, omitidas: { yaImportadas: 0, duplicadasEnArchivo: 0, enParalelo: 0 }, proveedoresCreados: [] });
-    expect(res.json.conError).toEqual([
-      { fila: 7, motivo: MENSAJES.monedaSinTc },
-      { fila: 8, motivo: MENSAJES.tipoNoReconocido },
-    ]);
+    expect(res.json).toMatchObject({ importadas: 2, omitidas: { yaImportadas: 0, duplicadasEnArchivo: 0, enParalelo: 0 }, conError: [], proveedoresCreados: [] });
     const rows = fake.rows(T.ventas.id);
-    expect(rows).toHaveLength(4);
+    expect(rows).toHaveLength(2);
     const first = rows.find((r) => r.fields[V.numeroDesde] === 1)!.fields;
     expect(first).toEqual({
       [V.claveArca]: `11|2|1|${CUIT_CLIENTE}`,
@@ -278,35 +288,51 @@ describe("confirmar · escritura", () => {
       [V.impTotal]: 1000,
       [V.totalIva]: 0,
       [V.cliente]: [ids.cliente],
+      [V.categoriaCuenta]: [cuentas["4.2.1.03"]],
+      [V.asientos]: [vigentesDeVenta(fake, rows.find((r) => r.fields[V.numeroDesde] === 1)!.id)[0].id],
     });
-    const usd = rows.find((r) => r.fields[V.numeroDesde] === 3)!.fields;
-    expect(usd).toMatchObject({ [V.tipoCambio]: 1000.5, [V.moneda]: "DOL", [V.otrosTributos]: 0.5 });
-    expect(usd).not.toHaveProperty(V.cliente); // sin match por CUIT
+    expect(ventasSinUnAsiento(fake)).toEqual([]);
     // toda escritura usa solo campos de Ventas declarados en schema.ts
     const { FIELD_TABLE } = await import("@/lib/airtable/schema");
     for (const r of rows) for (const k of Object.keys(r.fields)) expect(FIELD_TABLE.get(k), k).toBe(T.ventas.id);
     // lotes de ≤ 10
-    expect(fake.calls.filter((c) => c.method === "create").every((c) => (c.payload as unknown[]).length <= 10)).toBe(true);
+    expect(fake.calls.filter((c) => c.method === "create" && c.tableId === T.ventas.id).every((c) => (c.payload as unknown[]).length <= 10)).toBe(true);
 
-    const again = await conf("ventas", ventasFile());
-    expect(again.json).toMatchObject({ importadas: 0, omitidas: { yaImportadas: 4 } });
-    expect(fake.rows(T.ventas.id)).toHaveLength(4);
+    // Una fila bloqueada por el Control (USD sin cliente y con Otros Tributos sin cuenta) → 400 sin escribir.
+    const antes = fake.calls.length;
+    const bloqueada = await conf("ventas", ventasFile(), { claves: [`1|2|3|${CUIT_OTRO}`] });
+    expect(bloqueada.status).toBe(400);
+    expect(bloqueada.json.error).toBe("Revisá la fila 6: Falta cuenta de Otros Tributos");
+    expect(fake.calls.slice(antes).some((c) => c.method !== "list")).toBe(false);
+
+    const again = await conf("ventas", ventasFile(), { claves: ok });
+    expect(again.json).toMatchObject({ importadas: 0, omitidas: { yaImportadas: 2 } });
+    expect(fake.rows(T.ventas.id)).toHaveLength(2);
   });
 
   it("Ventas: las ediciones del usuario se escriben; el proyecto cambia el cliente", async () => {
     const clave = `11|2|1|${CUIT_CLIENTE}`;
     const res = await conf("ventas", arcaXlsx("ventas", [factura({ numeroDesde: 1, nroDocReceptor: CUIT_CLIENTE })]), {
-      ediciones: { [clave]: { proyecto: ids.proyecto, unidadNegocio: ids.un2, categoria: ids.ingreso, mesDevengado: "2026-09", observaciones: "  QA nota  " } },
+      ediciones: { [clave]: { proyecto: ids.proyecto, unidadNegocio: ids.un2, categoria: ids.ingreso, cuenta: cuentas["4.1.1.01"], mesDevengado: "2026-09", observaciones: "  QA nota  " } },
     });
     expect(res.status).toBe(200);
-    expect(fake.rows(T.ventas.id)[0].fields).toMatchObject({
+    const venta = fake.rows(T.ventas.id)[0];
+    expect(venta.fields).toMatchObject({
       [V.proyecto]: [ids.proyecto],
       [V.cliente]: [ids.otroCliente],
       [V.unidadNegocio]: [ids.un2],
-      [V.categoria]: [ids.ingreso],
+      [V.categoriaCuenta]: [cuentas["4.1.1.01"]],
       [V.mesDevengado]: "2026-09-01",
       [V.observaciones]: "QA nota",
     });
+    // CC-F6-04b: la Categoría vieja ya no se escribe en una Venta nueva.
+    expect(venta.fields).not.toHaveProperty(V.categoria);
+    // El asiento usa la UN y el Proyecto efectivos y el Cliente del proyecto.
+    const [asiento] = vigentesDeVenta(fake, venta.id);
+    const L = T.lineasAsiento.fields;
+    const [deudores, ingreso] = lineasDe(fake, asiento.id);
+    expect(deudores.fields).toMatchObject({ [L.cliente]: [ids.otroCliente], [L.debe]: 1000 });
+    expect(ingreso.fields).toMatchObject({ [L.cuenta]: [cuentas["4.1.1.01"]], [L.unidadNegocio]: [ids.un2], [L.proyecto]: [ids.proyecto], [L.haber]: 1000 });
   });
 
   it("Compras: crea el proveedor nuevo una vez, linkea ambos; categoría por defecto del proveedor existente; socio", async () => {
@@ -341,7 +367,10 @@ describe("confirmar · escritura", () => {
   ])("edición inválida (%s) → 400 y no se escribe nada", async (_n, tabla, ed, message) => {
     const doc = tabla === "ventas" ? CUIT_CLIENTE : CUIT_PROV_EXISTE;
     const resolved = Object.fromEntries(Object.entries(ed).map(([k, v]) => [k, ids[v as string] ?? v]));
-    const res = await conf(tabla, arcaXlsx(tabla as "ventas", [factura({ numeroDesde: 1, nroDocReceptor: doc, nroDocEmisor: doc })]), { ediciones: { [`11|2|1|${doc}`]: resolved } });
+    const res = await conf(tabla, arcaXlsx(tabla as "ventas", [factura({ numeroDesde: 1, nroDocReceptor: doc, nroDocEmisor: doc })]), {
+      ediciones: { [`11|2|1|${doc}`]: resolved },
+      ...(tabla === "ventas" ? { claves: [`11|2|1|${doc}`] } : {}),
+    });
     expect(res.status).toBe(400);
     expect(res.json.error).toMatch(tabla === "ventas" && "cliente" in ed ? message : new RegExp(`Revisá la fila 4: .*${message.source}`));
     expect(fake.calls.some((c) => c.method === "create")).toBe(false);
@@ -350,8 +379,9 @@ describe("confirmar · escritura", () => {
   it("ediciones de filas que no son nuevas se ignoran; JSON roto → 400", async () => {
     fake.seed(T.ventas.id, { [V.claveArca]: `11|2|1|${CUIT_CLIENTE}` });
     const file = arcaXlsx("ventas", [factura({ numeroDesde: 1, nroDocReceptor: CUIT_CLIENTE })]);
-    expect((await conf("ventas", file, { ediciones: { [`11|2|1|${CUIT_CLIENTE}`]: { proyecto: "recNOEXISTE00000X" } } })).json).toMatchObject({ importadas: 0 });
-    expect((await conf("ventas", file, { rawEdiciones: "{roto" })).status).toBe(400);
+    const claves = [`11|2|1|${CUIT_CLIENTE}`];
+    expect((await conf("ventas", file, { claves, ediciones: { [`11|2|1|${CUIT_CLIENTE}`]: { proyecto: "recNOEXISTE00000X" } } })).json).toMatchObject({ importadas: 0, omitidas: { yaImportadas: 1 } });
+    expect((await conf("ventas", file, { claves, rawEdiciones: "{roto" })).status).toBe(400);
   });
 });
 
@@ -360,19 +390,26 @@ describe("borrar y volver a importar (CC-F2-03 fix 4)", () => {
 
   it("un comprobante borrado vuelve como Nueva y se importa otra vez", async () => {
     const itemRoute = await import("@/app/api/admin/comprobantes/[tabla]/[id]/route");
+    const { borrarAsientoDeOrigen } = await import("@/lib/contabilidad/server/asientos");
     const file = arcaXlsx("ventas", [factura({ numeroDesde: 1, nroDocReceptor: CUIT_CLIENTE }), factura({ numeroDesde: 2, nroDocReceptor: CUIT_CLIENTE })]);
     expect((await conf("ventas", file)).json.importadas).toBe(2);
     const target = fake.rows(T.ventas.id).find((r) => r.fields[V.numeroDesde] === 1)!.id;
     const cookie = cookieJar.get(SESSION_COOKIE);
-    const del = await itemRoute.DELETE(new NextRequest(`http://localhost/x/${target}`, { method: "DELETE", headers: { cookie: `${SESSION_COOKIE}=${cookie}` } }), {
-      params: Promise.resolve({ tabla: "ventas", id: target }),
-    });
+    const borrar = () =>
+      itemRoute.DELETE(new NextRequest(`http://localhost/x/${target}`, { method: "DELETE", headers: { cookie: `${SESSION_COOKIE}=${cookie}` } }), {
+        params: Promise.resolve({ tabla: "ventas", id: target }),
+      });
+    // Guarda temporal CC-F6-04b: con asiento Vigente no se borra; sin asiento, igual que siempre.
+    expect((await borrar()).status).toBe(409);
+    expect((await borrarAsientoDeOrigen({ tabla: "ventas", id: target }, { sleep: async () => {} })).ok).toBe(true);
+    const del = await borrar();
     expect(del.status).toBe(200);
     expect(fake.rows(T.ventas.id)).toHaveLength(1);
     const p = await prev("ventas", file);
     expect(p.json.filas.map((f: Fila) => f.estado)).toEqual(["nueva", "ya_importada"]);
     const again = await conf("ventas", file);
-    expect(again.json).toMatchObject({ importadas: 1, omitidas: { yaImportadas: 1 } });
+    // La tanda lleva solo la fila nueva: la ya importada la informa la vista previa, no la tanda.
+    expect(again.json).toMatchObject({ importadas: 1, omitidas: { yaImportadas: 0 } });
     expect(fake.rows(T.ventas.id).map((r) => r.fields[V.numeroDesde]).sort()).toEqual([1, 2]);
   });
 });
@@ -409,23 +446,28 @@ describe("confirmar · rollback y carreras", () => {
   });
 
   it("la verificación posterior no se puede leer → se deshace todo → 503", async () => {
+    const claves = await clavesNuevas(muchas(3));
     let lists = 0;
     fake.failWhen((call) => call.method === "list" && call.tableId === T.ventas.id && ++lists === 2, new Error("caída"));
-    const res = await conf("ventas", muchas(3));
+    const res = await conf("ventas", muchas(3), { claves });
     expect(res).toEqual({ status: 503, json: { error: "No pudimos verificar el cambio. No se modificó nada; probá de nuevo." } });
     expect(fake.rows(T.ventas.id)).toHaveLength(0);
   });
 
   it("carrera de Clave ARCA: dos importaciones del mismo archivo a la vez → cada clave queda una sola vez", async () => {
+    const claves = await clavesNuevas(muchas(3));
     fake.barrier("create", T.ventas.id, 2); // las dos pasan el chequeo previo antes de escribir
-    const [a, b] = await Promise.all([conf("ventas", muchas(3)), conf("ventas", muchas(3))]);
+    const [a, b] = await Promise.all([conf("ventas", muchas(3), { claves }), conf("ventas", muchas(3), { claves })]);
     expect(a.status).toBe(200);
     expect(b.status).toBe(200);
     expect(a.json.importadas + b.json.importadas).toBe(3);
     expect(a.json.omitidas.enParalelo + b.json.omitidas.enParalelo).toBe(3);
-    const claves = fake.rows(T.ventas.id).map((r) => r.fields[V.claveArca]);
-    expect(new Set(claves).size).toBe(3);
-    expect(claves).toHaveLength(3);
+    const escritas = fake.rows(T.ventas.id).map((r) => r.fields[V.claveArca]);
+    expect(new Set(escritas).size).toBe(3);
+    expect(escritas).toHaveLength(3);
+    // CC-F6-04b: las perdedoras se descartaron sin asiento; cada Venta que quedó tiene exactamente uno.
+    expect(ventasSinUnAsiento(fake)).toEqual([]);
+    expect(fake.rows(T.asientos.id).filter((a) => a.fields[T.asientos.fields.estado] === "Vigente")).toHaveLength(3);
   });
 
   it("carrera de proveedor: dos importaciones crean el mismo proveedor → la que pierde se deshace entera (409)", async () => {
@@ -461,5 +503,119 @@ describe("rutas · guard y límites", () => {
     expect((await prev("ventas", null)).json.error).toBe("Elegí el archivo .xlsx de ARCA.");
     const big = Buffer.concat([ventasFile(), Buffer.alloc(MAX_FILE_BYTES)]);
     expect(await prev("ventas", big)).toEqual({ status: 413, json: { error: "El archivo supera los 4 MB. Exportá un período más corto desde ARCA." } });
+  });
+});
+
+describe("CC-F6-04b · Ventas en tandas con asiento", () => {
+  beforeEach(() => loginAs(ids.admin));
+  const muchas = (n: number) => arcaXlsx("ventas", Array.from({ length: n }, (_, i) => factura({ numeroDesde: i + 1, nroDocReceptor: CUIT_CLIENTE })));
+  const clave = (n: number) => `11|2|${n}|${CUIT_CLIENTE}`;
+  const A = T.asientos;
+  const escrituras = () => fake.calls.filter((c) => c.method !== "list");
+
+  it("maxDuration = 300 explícito en las dos rutas de confirmación", async () => {
+    const arca = await import("@/app/api/admin/arca/[tabla]/confirmar/route");
+    expect(confirmar.maxDuration).toBe(300);
+    expect(arca.maxDuration).toBe(300);
+  });
+
+  it.each<[string, unknown, string]>([
+    ["sin claves", undefined, "Indicá qué comprobantes importar."],
+    ["claves vacías", [], "La lista de comprobantes a importar no tiene el formato esperado."],
+    ["claves que no son texto", [1], "La lista de comprobantes a importar no tiene el formato esperado."],
+    ["claves repetidas", [clave(1), clave(1)], "La lista de comprobantes a importar no tiene el formato esperado."],
+    ["21 claves", Array.from({ length: 21 }, (_, i) => clave(i + 1)), "Se pueden importar hasta 20 comprobantes por vez (llegaron 21)."],
+  ])("%s → 400 sin escribir nada", async (_n, claves, error) => {
+    const res = await send(confirmar, "ventas", muchas(21), claves === undefined ? {} : { claves });
+    expect(res).toEqual({ status: 400, json: { error } });
+    expect(escrituras()).toEqual([]);
+  });
+
+  it("20 claves (el máximo) → 200: 20 Ventas, 20 asientos Vigentes, Creado por = el usuario", async () => {
+    const res = await conf("ventas", muchas(20), { claves: Array.from({ length: 20 }, (_, i) => clave(i + 1)) });
+    expect(res.status).toBe(200);
+    expect(res.json.importadas).toBe(20);
+    expect(ventasSinUnAsiento(fake)).toEqual([]);
+    const asientos = fake.rows(A.id);
+    expect(asientos).toHaveLength(20);
+    expect(new Set(asientos.map((a) => a.fields[A.fields.creadoPor]))).toEqual(new Set(["ana@kairos.test"]));
+  });
+
+  it("solo se importan las claves pedidas; una clave pedida que ya está importada cuenta como «ya importada»", async () => {
+    expect((await conf("ventas", muchas(5), { claves: [clave(2)] })).json).toMatchObject({ importadas: 1 });
+    const r = await conf("ventas", muchas(5), { claves: [clave(2), clave(4)] });
+    expect(r.json).toMatchObject({ importadas: 1, omitidas: { yaImportadas: 1, duplicadasEnArchivo: 0, enParalelo: 0 } });
+    expect(fake.rows(T.ventas.id).map((v) => v.fields[V.numeroDesde]).sort()).toEqual([2, 4]);
+  });
+
+  it("cuentas elegidas: se escriben «Categoría cuenta» y «Cuenta Otros Tributos»; el asiento lleva la línea de Otros Tributos", async () => {
+    const file = arcaXlsx("ventas", [factura({ numeroDesde: 1, nroDocReceptor: CUIT_CLIENTE, impTotal: "1050,00", otrosTributos: "50,00" })]);
+    const res = await conf("ventas", file, { claves: [clave(1)], ediciones: { [clave(1)]: { cuenta: cuentas["4.1.1.02"], cuentaOt: cuentas["2.1.3.03"], proyecto: ids.proyecto } } });
+    expect(res.status).toBe(200);
+    const [venta] = fake.rows(T.ventas.id);
+    expect(venta.fields).toMatchObject({ [V.categoriaCuenta]: [cuentas["4.1.1.02"]], [V.cuentaOtrosTributos]: [cuentas["2.1.3.03"]] });
+    expect(venta.fields).not.toHaveProperty(V.categoria);
+    const lineas = lineasDe(fake, vigentesDeVenta(fake, venta.id)[0].id);
+    expect(lineas.map((l) => l.fields[T.lineasAsiento.fields.cuenta])).toEqual(expect.arrayContaining([[cuentas["4.1.1.02"]], [cuentas["2.1.3.03"]]]));
+  });
+
+  it.each<[string, Record<string, string>, RegExp]>([
+    ["cuenta de gastos como Categoría", { cuenta: "5.1.1.01" }, /elegí una cuenta de ingresos permitida/],
+    ["cuenta no imputable", { cuenta: "4.1" }, /elegí una cuenta de ingresos permitida/],
+    ["cuenta de Otros Tributos no permitida", { cuentaOt: "4.2.1.01" }, /elegí una cuenta de Otros Tributos permitida/],
+  ])("edición inválida (%s) → 400 sin escribir", async (_n, ed, message) => {
+    const resolved = Object.fromEntries(Object.entries(ed).map(([k, v]) => [k, cuentas[v]]));
+    const res = await conf("ventas", muchas(1), { claves: [clave(1)], ediciones: { [clave(1)]: resolved } });
+    expect(res.status).toBe(400);
+    expect(res.json.error).toMatch(message);
+    expect(escrituras()).toEqual([]);
+  });
+
+  it("fila bloqueada por el Control (Cliente sin identificar) → 400 «Revisá la fila N: …» sin escribir", async () => {
+    const file = arcaXlsx("ventas", [factura({ numeroDesde: 1, nroDocReceptor: CUIT_CLIENTE }), factura({ numeroDesde: 2, nroDocReceptor: CUIT_OTRO })]);
+    const res = await conf("ventas", file, { claves: [clave(1), `11|2|2|${CUIT_OTRO}`] });
+    expect(res).toEqual({ status: 400, json: { error: `Revisá la fila 5: ${MENSAJES.sinCliente}` } });
+    expect(escrituras()).toEqual([]);
+  });
+
+  it("falla el asiento de la 2.ª Venta (import:ventas:asiento:1) → 503; se revierte el asiento de la 1.ª y se borran las 3 Ventas", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.stubEnv("NODE_ENV", "development");
+    vi.stubEnv("KAIROS_FAULT_INJECTION", "import:ventas:asiento:1");
+    const res = await conf("ventas", muchas(3), { claves: [clave(1), clave(2), clave(3)] });
+    expect(res).toEqual({ status: 503, json: { error: "No se pudo registrar el asiento de la fila 5: Ocurrió un error. Probá de nuevo. No se importó ningún comprobante de esta tanda; podés reintentar." } });
+    expect(fake.rows(T.ventas.id)).toHaveLength(0);
+    expect(fake.rows(A.id)).toHaveLength(0);
+    expect(fake.rows(T.lineasAsiento.id)).toHaveLength(0);
+    // Reintentar sin la falla → las 3 con su asiento.
+    vi.stubEnv("KAIROS_FAULT_INJECTION", "");
+    expect((await conf("ventas", muchas(3), { claves: [clave(1), clave(2), clave(3)] })).json.importadas).toBe(3);
+    expect(ventasSinUnAsiento(fake)).toEqual([]);
+  });
+
+  it("el motor no puede escribir el 2.º asiento (Airtable caído) → 503 con el motivo y nada queda", async () => {
+    let creates = 0;
+    fake.failWhen((call) => call.method === "create" && call.tableId === A.id && ++creates === 2, new Error("caída"));
+    const res = await conf("ventas", muchas(2), { claves: [clave(1), clave(2)] });
+    expect(res.status).toBe(503);
+    expect(res.json.error).toMatch(/^No se pudo registrar el asiento de la fila 5: .+ No se importó ningún comprobante de esta tanda; podés reintentar\.$/);
+    expect(fake.rows(T.ventas.id)).toHaveLength(0);
+    expect(fake.rows(A.id)).toHaveLength(0);
+  });
+
+  it("si un asiento no se puede revertir → 500 «quedó incompleto»; esa Venta NO se borra (no queda asiento colgando) y se loguean los IDs", async () => {
+    // La caída de Airtable empieza recién con la falla inyectada (los dos primeros asientos sí se activaron).
+    let caido = false;
+    vi.spyOn(console, "warn").mockImplementation(() => void (caido = true));
+    vi.stubEnv("NODE_ENV", "development");
+    vi.stubEnv("KAIROS_FAULT_INJECTION", "import:ventas:asiento:2");
+    fake.failWhen((call) => caido && call.method === "update" && call.tableId === A.id, new Error("caída"));
+    const res = await conf("ventas", muchas(3), { claves: [clave(1), clave(2), clave(3)] });
+    expect(res).toEqual({ status: 500, json: { error: "El cambio quedó incompleto. Avisá a un administrador." } });
+    const quedan = fake.rows(T.ventas.id);
+    expect(quedan.map((v) => v.fields[V.numeroDesde]).sort()).toEqual([1, 2]); // la 3.ª (sin asiento) sí se borró
+    for (const v of quedan) expect(vigentesDeVenta(fake, v.id)).toHaveLength(1);
+    const log = vi.mocked(console.error).mock.calls.find((c) => String(c[0]).includes("TANDA INCOMPLETA"));
+    expect(log?.[1]).toMatchObject({ ventas: quedan.map((v) => v.id).sort((a, b) => quedan.findIndex((q) => q.id === a) - quedan.findIndex((q) => q.id === b)) });
   });
 });

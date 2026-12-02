@@ -155,7 +155,7 @@ describe("Sincronizar con ARCA (UI)", () => {
     await act(async () => {});
     const [url, init] = fetchMock.mock.calls[3] as [string, RequestInit];
     expect(url).toBe("/api/admin/arca/ventas/confirmar");
-    expect(JSON.parse(String(init.body))).toEqual({ syncId: "rec00000000000001", payload: "firmado.x", ediciones: {} });
+    expect(JSON.parse(String(init.body))).toEqual({ syncId: "rec00000000000001", payload: "firmado.x", ediciones: {}, claves: ["11|2|1|30111111118"], final: true });
     expect(container.textContent).toContain("Importación terminada");
     // Ningún pedido llevó la clave salvo el de inicio.
     expect(fetchMock.mock.calls.filter(([, i]) => String((i as RequestInit | undefined)?.body ?? "").includes(CLAVE))).toHaveLength(1);

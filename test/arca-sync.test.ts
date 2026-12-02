@@ -5,6 +5,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { TABLES } from "@/lib/airtable/schema";
 import { afipRow, afipRowVentasReal, createFakeAfipSdk, type AfipRow } from "./afipsdk-fixture";
 import { cuitSintetico } from "./arca-fixture";
+import { sembrarContabilidad, ventasSinUnAsiento } from "./contable-fixture";
 import { createFakeAirtable } from "./fake-airtable";
 
 /**
@@ -79,6 +80,9 @@ beforeEach(() => {
   };
   fake.seed(T.parametros.id, { [T.parametros.fields.concepto]: "Categoría por defecto en Ventas", [T.parametros.fields.valor]: "Ingresos por servicios" });
   ids.paramCuit = fake.seed(T.parametros.id, { [T.parametros.fields.concepto]: "CUIT", [T.parametros.fields.valor]: CUIT_EMPRESA });
+  // CC-F6-04b: cada Venta importada lleva asiento.
+  sembrarContabilidad(fake);
+  nuevasPorSync.clear();
 });
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -107,8 +111,22 @@ async function call(handler: (req: NextRequest, ctx: { params: Promise<Record<st
 
 const body = (over: Record<string, unknown> = {}) => ({ desde: "2026-10-01", hasta: "2026-10-31", usuario: CUIT_LOGIN, clave: CLAVE, ...over });
 const start = (tabla: string, b: unknown = body(), headers?: Record<string, string>) => call(sincronizar.POST as never, `/api/admin/arca/${tabla}/sincronizar`, { tabla }, { method: "POST", body: b, headers });
-const poll = (id: string, headers?: Record<string, string>) => call(estadoRoute.GET as never, `/api/admin/arca/sincronizaciones/${id}`, { id }, { method: "GET", headers });
-const conf = (tabla: string, b: unknown, headers?: Record<string, string>) => call(confirmar.POST as never, `/api/admin/arca/${tabla}/confirmar`, { tabla }, { method: "POST", body: b, headers });
+/** Claves de las filas nuevas de la última vista previa de cada sincronización (para la tanda de Ventas). */
+const nuevasPorSync = new Map<string, string[]>();
+const poll = async (id: string, headers?: Record<string, string>) => {
+  const r = await call(estadoRoute.GET as never, `/api/admin/arca/sincronizaciones/${id}`, { id }, { method: "GET", headers });
+  if (r.json?.preview) nuevasPorSync.set(id, (r.json.preview.filas as { estado: string; clave: string | null }[]).filter((f) => f.estado === "nueva" && f.clave).map((f) => f.clave!));
+  return r;
+};
+/** Ventas (CC-F6-04b): sin `claves`, se confirma todo lo nuevo de la vista previa en una sola tanda final. */
+const conf = (tabla: string, b: unknown, headers?: Record<string, string>) => {
+  const o = b as Record<string, unknown> | null;
+  const conTanda =
+    tabla === "ventas" && o && typeof o === "object" && "ediciones" in o && !("claves" in o) && typeof o.syncId === "string" && nuevasPorSync.has(o.syncId)
+      ? { ...o, claves: nuevasPorSync.get(o.syncId), final: true }
+      : b;
+  return call(confirmar.POST as never, `/api/admin/arca/${tabla}/confirmar`, { tabla }, { method: "POST", body: conTanda, headers });
+};
 
 const logs = () => fake.rows(T.sincronizacionesArca.id);
 const log = (id: string) => logs().find((r) => r.id === id)!.fields;
@@ -153,7 +171,9 @@ describe("flujo Ventas: sincronizar → vista previa → importar", () => {
 
     const c = await conf("ventas", { syncId: s.json.syncId, payload: p.json.payload, ediciones: {} });
     expect(c.status).toBe(200);
-    expect(c.json).toMatchObject({ importadas: 2, omitidas: { yaImportadas: 0, duplicadasEnArchivo: 0, enParalelo: 0 }, conError: [{ fila: 3, motivo: "Tipo de comprobante no reconocido" }] });
+    // La tanda informa solo lo que se mandó; las filas con error las informa la vista previa.
+    expect(c.json).toMatchObject({ importadas: 2, omitidas: { yaImportadas: 0, duplicadasEnArchivo: 0, enParalelo: 0 }, conError: [] });
+    expect(ventasSinUnAsiento(fake)).toEqual([]);
     const ventas = fake.rows(T.ventas.id);
     expect(ventas.map((r) => r.fields[T.ventas.fields.claveArca]).sort()).toEqual([`11|2|1|${CUIT_CLIENTE}`, `13|2|2|${CUIT_CLIENTE}`]);
     expect(ventas.find((r) => r.fields[T.ventas.fields.numeroDesde] === 1)!.fields).toMatchObject({ [T.ventas.fields.impTotal]: 1210, [T.ventas.fields.totalIva]: 210, [T.ventas.fields.cliente]: [ids.cliente] });
@@ -512,7 +532,7 @@ describe("CC-F5-04 · F-05: datos no primitivos en la respuesta", () => {
       ["nueva", `11|2|3|${CUIT_CLIENTE}`, null],
     ]);
     const c = await conf("ventas", { syncId, payload, ediciones: {} });
-    expect(c.json).toMatchObject({ importadas: 1, conError: [{ fila: 1 }, { fila: 2 }] });
+    expect(c.json).toMatchObject({ importadas: 1, conError: [] });
     expect(fake.rows(T.ventas.id).map((r) => r.fields[T.ventas.fields.claveArca])).toEqual([`11|2|3|${CUIT_CLIENTE}`]);
   });
 });
@@ -586,6 +606,7 @@ describe("CC-F5-05 · F-08: posiciones de las filas de ARCA", () => {
     for (const bad of [{ cuit: CUIT_CLIENTE }, [CUIT_CLIENTE]]) {
       fake.rows(T.sincronizacionesArca.id).length = 0;
       fake.rows(T.ventas.id).length = 0;
+      for (const t of [T.asientos.id, T.lineasAsiento.id]) fake.rows(t).length = 0;
       afip.reset();
       const rows = [{ ...vacia(), "Nro. Doc. Receptor": bad as unknown as string }, afipRow("ventas", { "Número Desde": "5", "Nro. Doc. Receptor": CUIT_CLIENTE })];
       const { syncId, preview, payload } = await syncToPreview("ventas", rows);
@@ -594,7 +615,7 @@ describe("CC-F5-05 · F-08: posiciones de las filas de ARCA", () => {
         [2, "nueva", `11|2|5|${CUIT_CLIENTE}`, null],
       ]);
       const c = await conf("ventas", { syncId, payload, ediciones: {} });
-      expect(c.json).toMatchObject({ importadas: 1, conError: [{ fila: 1, motivo: "Dato inválido en la respuesta de ARCA (columna «Nro. Doc. Receptor»)." }] });
+      expect(c.json).toMatchObject({ importadas: 1, conError: [] });
       expect(fake.rows(T.ventas.id).map((r) => r.fields[T.ventas.fields.claveArca])).toEqual([`11|2|5|${CUIT_CLIENTE}`]);
     }
   });
@@ -608,7 +629,7 @@ describe("CC-F5-05 · F-08: posiciones de las filas de ARCA", () => {
       [3, "nueva", `11|2|6|${CUIT_CLIENTE}`, null],
     ]);
     const c = await conf("ventas", { syncId, payload, ediciones: { [`11|2|6|${CUIT_CLIENTE}`]: { observaciones: "QA" } } });
-    expect(c.json).toMatchObject({ importadas: 1, conError: [{ fila: 1 }, { fila: 2 }] });
+    expect(c.json).toMatchObject({ importadas: 1, conError: [] });
     expect(fake.rows(T.ventas.id)).toHaveLength(1);
     expect(fake.rows(T.ventas.id)[0].fields[T.ventas.fields.observaciones]).toBe("QA");
   });
@@ -743,5 +764,55 @@ describe("CC-F5-08: mensajes conocidos de ARCA en la sincronización", () => {
     for (let i = 0; i < 5; i++) expect((await start("ventas")).json.error).toBe(CONOCIDO);
     expect((await start("ventas")).status).toBe(429);
     expect(afip.requests.filter((r) => r.method === "POST")).toHaveLength(5);
+  });
+});
+
+describe("CC-F6-04b: Ventas desde ARCA en tandas", () => {
+  beforeEach(() => loginAs(ids.admin));
+  const filas = (n: number) => Array.from({ length: n }, (_, i) => afipRow("ventas", { "Número Desde": String(i + 1), "Nro. Doc. Receptor": CUIT_CLIENTE }));
+  const clave = (n: number) => `11|2|${n}|${CUIT_CLIENTE}`;
+
+  it("tandas intermedias dejan el log «Lista para revisar» y acumulan Importadas; la final lo pasa a «Importada»", async () => {
+    const { syncId, payload } = await syncToPreview("ventas", filas(5));
+    const t1 = await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1), clave(2)], final: false });
+    expect(t1).toMatchObject({ status: 200, json: { importadas: 2 } });
+    expect(log(syncId)).toMatchObject({ [S.estado]: "Lista para revisar", [S.importadas]: 2 });
+    const t2 = await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(3), clave(4)], final: false });
+    expect(t2.json.importadas).toBe(2);
+    expect(log(syncId)).toMatchObject({ [S.estado]: "Lista para revisar", [S.importadas]: 4 });
+    const t3 = await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(5)], final: true });
+    expect(t3.json.importadas).toBe(1);
+    expect(log(syncId)).toMatchObject({ [S.estado]: "Importada", [S.importadas]: 5, [S.finalizada]: expect.any(String) });
+    expect(ventasSinUnAsiento(fake)).toEqual([]);
+    expect(fake.rows(T.ventas.id)).toHaveLength(5);
+  });
+
+  it("una tanda que falla no cambia el log; reintentarla funciona (no 409)", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    const { syncId, payload } = await syncToPreview("ventas", filas(3));
+    expect((await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1)], final: false })).status).toBe(200);
+    vi.stubEnv("KAIROS_FAULT_INJECTION", "import:ventas:asiento:0");
+    const falla = await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(2), clave(3)], final: true });
+    expect(falla.status).toBe(503);
+    expect(falla.json.error).toMatch(/^No se pudo registrar el asiento del comprobante 2: /);
+    expect(log(syncId)).toMatchObject({ [S.estado]: "Lista para revisar", [S.importadas]: 1 });
+    vi.stubEnv("KAIROS_FAULT_INJECTION", "");
+    const again = await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(2), clave(3)], final: true });
+    expect(again).toMatchObject({ status: 200, json: { importadas: 2 } });
+    expect(log(syncId)).toMatchObject({ [S.estado]: "Importada", [S.importadas]: 3 });
+  });
+
+  it("«final» que no es booleano → 400; más de 20 claves → 400; sin claves → 400", async () => {
+    const { syncId, payload } = await syncToPreview("ventas", filas(1));
+    expect(await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1)], final: "si" })).toMatchObject({ status: 400, json: { error: SYNC_MESSAGES.campos } });
+    expect(await conf("ventas", { syncId, payload, ediciones: {}, claves: Array.from({ length: 21 }, (_, i) => clave(i + 1)) })).toMatchObject({ status: 400, json: { error: "Se pueden importar hasta 20 comprobantes por vez (llegaron 21)." } });
+    expect(await conf("ventas", { syncId, payload, ediciones: {}, claves: undefined })).toMatchObject({ status: 400, json: { error: "Indicá qué comprobantes importar." } });
+    expect(fake.rows(T.ventas.id)).toHaveLength(0);
+  });
+
+  it("Creado por del asiento = el Admin que confirma", async () => {
+    const { syncId, payload } = await syncToPreview("ventas", filas(1));
+    await conf("ventas", { syncId, payload, ediciones: {} });
+    expect(fake.rows(T.asientos.id).map((a) => a.fields[T.asientos.fields.creadoPor])).toEqual(["ana@kairos.test"]);
   });
 });

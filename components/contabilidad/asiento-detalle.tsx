@@ -18,6 +18,8 @@ const COLS_LINEA = COLUMNAS_DIARIO.slice(PRIMERA_DE_LINEA).map((c, i) => ({ ...c
 const idx = (key: (typeof COLUMNAS_DIARIO)[number]["key"]) => COLUMNAS_DIARIO.findIndex((c) => c.key === key);
 const celda = (f: FilaDiario, key: (typeof COLUMNAS_DIARIO)[number]["key"]) => mostrarCelda(COLUMNAS_DIARIO[idx(key)].tipo, f.celdas[idx(key)]);
 const esDebe = (f: FilaDiario) => (f.celdas[idx("debe")] ?? 0) !== 0;
+/** Ancho mínimo de las columnas de texto (celda y encabezado iguales). */
+const anchoTexto = (key: string) => (key === "cuenta" ? "min-w-48" : key === "tercero" || key === "proyecto" ? "min-w-32" : "whitespace-nowrap");
 
 /** Las líneas del asiento (y su total): tabla desde md, tarjetas en mobile. */
 export function LineasAsiento({ asiento }: { asiento: AsientoVista }) {
@@ -29,7 +31,8 @@ export function LineasAsiento({ asiento }: { asiento: AsientoVista }) {
           <thead className="bg-surface text-xs uppercase tracking-wide text-muted">
             <tr>
               {COLS_LINEA.map((c) => (
-                <th key={c.key} scope="col" className={cn("whitespace-nowrap px-3 py-2 font-medium", c.tipo !== "text" && "text-right")}>
+                // Los encabezados de texto pueden ocupar dos renglones: «Cliente o proveedor» ya no se corta a la derecha (CC-F6-03b).
+                <th key={c.key} scope="col" className={cn("px-3 py-2 align-bottom font-medium", c.tipo !== "text" ? "whitespace-nowrap text-right" : anchoTexto(c.key))}>
                   {c.label}
                 </th>
               ))}
@@ -39,7 +42,7 @@ export function LineasAsiento({ asiento }: { asiento: AsientoVista }) {
             {filas.map((f, r) => (
               <tr key={r} className={cn(f.tipo === "total" && "bg-surface font-semibold text-strong")}>
                 {COLS_LINEA.map((c) => (
-                  <td key={c.key} className={cn("px-3 py-2", c.tipo !== "text" ? "whitespace-nowrap text-right tabular-nums" : c.key === "cuenta" ? "min-w-48" : c.key === "tercero" || c.key === "proyecto" ? "min-w-32" : "whitespace-nowrap")}>
+                  <td key={c.key} className={cn("px-3 py-2", c.tipo !== "text" ? "whitespace-nowrap text-right tabular-nums" : anchoTexto(c.key))}>
                     {f.tipo === "total" && c.key === "cuenta" ? "Total" : mostrarCelda(c.tipo, f.celdas[c.i])}
                   </td>
                 ))}

@@ -1,7 +1,9 @@
 import {
   ArrowLeftRight,
+  BookCopy,
   BookOpen,
   BookText,
+  Calculator,
   Briefcase,
   ChartColumn,
   Building2,
@@ -71,8 +73,12 @@ export const REPORTES_NAV: readonly NavLink[] = [
   { label: "Proforma", href: "/reportes/proforma", icon: FileText },
 ];
 
-/** Contabilidad (Fase 6). CC-F6-03a: solo el Diario; Mayores y Balance se suman en F6-03b (sin links muertos). */
-export const CONTABILIDAD_NAV: readonly NavLink[] = [{ label: "Diario", href: "/contabilidad/diario", icon: BookText }];
+/** Contabilidad (Fase 6): Diario (CC-F6-03a), Mayores y Balance (CC-F6-03b). */
+export const CONTABILIDAD_NAV: readonly NavLink[] = [
+  { label: "Diario", href: "/contabilidad/diario", icon: BookText },
+  { label: "Mayores", href: "/contabilidad/mayores", icon: BookCopy },
+  { label: "Balance", href: "/contabilidad/balance", icon: Calculator },
+];
 
 export const NAV_BY_ROLE: Record<Role, readonly NavItem[]> = {
   Admin: [

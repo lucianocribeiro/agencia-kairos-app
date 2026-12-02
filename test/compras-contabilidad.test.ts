@@ -143,8 +143,32 @@ describe("Plan de cuentas real: lo que una compra puede usar", () => {
     expect(motivoCategoriaCompra(INACTIVA)).toBe(M.categoriaInactiva("5.2.1.98"));
     expect(motivoCategoriaCompra(SOLO_USD)).toBe(M.categoriaSoloUsd("5.2.1.97"));
     expect(motivoCategoriaCompra(porCodigo("1.2.1.99"))).toBe(M.categoriaRegularizadora("1.2.1.99"));
-    // Sin la marca leída (CuentaContable del motor) no se rechaza por regularizadora.
-    expect(motivoCategoriaCompra({ ...porCodigo("1.2.1.99"), regularizadora: undefined })).toBeNull();
+    // CC-F6-05a-FIX: sin la marca leída (undefined o null) se RECHAZA (fail closed), también en una cuenta normal.
+    const sinMarca = (c: CuentaCompra, v: undefined | null) => ({ ...c, regularizadora: v }) as unknown as CuentaCompra;
+    for (const v of [undefined, null]) {
+      expect(motivoCategoriaCompra(sinMarca(porCodigo("1.2.1.99"), v))).toBe(M.categoriaSinMarcaRegularizadora("1.2.1.99"));
+      expect(motivoCategoriaCompra(sinMarca(SOFTWARE, v))).toBe(M.categoriaSinMarcaRegularizadora(SOFTWARE.codigo));
+    }
+    const { regularizadora: _omitida, ...sinCampo } = SOFTWARE;
+    void _omitida;
+    expect(motivoCategoriaCompra(sinCampo as CuentaCompra)).toBe(M.categoriaSinMarcaRegularizadora(SOFTWARE.codigo));
+    expect(cuentasCategoriaCompras([sinMarca(SOFTWARE, undefined), sinMarca(EQUIPOS, null), SOFTWARE])).toEqual([SOFTWARE]);
+    // Un valor que no es booleano tampoco pasa.
+    expect(motivoCategoriaCompra({ ...SOFTWARE, regularizadora: "N" } as unknown as CuentaCompra)).toBe(M.categoriaSinMarcaRegularizadora(SOFTWARE.codigo));
+    expect(motivoCategoriaCompra(SOFTWARE)).toBeNull();
+  });
+
+  it("armarAsientoCompra con la marca Regularizadora: 1.2.1.99 sin marca o marcada → rechazado; una cuenta normal con false → aceptado", () => {
+    const conMarca = (codigo: string, v: unknown) => CUENTAS.map((c) => (c.codigo === codigo ? ({ ...c, regularizadora: v } as unknown as CuentaCompra) : c));
+    const amort = porCodigo("1.2.1.99");
+    const c = compra({ total: 1210, iva: 210, categoria: amort.id });
+    expect(armarAsientoCompra(c, conMarca("1.2.1.99", undefined))).toEqual({ ok: false, error: M.categoriaSinMarcaRegularizadora("1.2.1.99") });
+    expect(armarAsientoCompra(c, conMarca("1.2.1.99", null))).toEqual({ ok: false, error: M.categoriaSinMarcaRegularizadora("1.2.1.99") });
+    expect(armarAsientoCompra(c, conMarca("1.2.1.99", true))).toEqual({ ok: false, error: M.categoriaRegularizadora("1.2.1.99") });
+    // Una cuenta normal sin marca también se rechaza; con false, se arma.
+    expect(armarAsientoCompra(compra({ total: 1210, iva: 210 }), conMarca(SOFTWARE.codigo, undefined))).toEqual({ ok: false, error: M.categoriaSinMarcaRegularizadora(SOFTWARE.codigo) });
+    expect(SOFTWARE.regularizadora).toBe(false);
+    expect(resumen(ok(compra({ total: 1210, iva: 210 })))[0]).toEqual([SOFTWARE.codigo, 100000, 0, "ARS", 100000, 1]);
   });
 
   it("Otros Tributos: exactamente los 8 de CUENTAS_SISTEMA.otrosTributosCompras (1.1.3.xx, nunca 1.1.3.01)", () => {

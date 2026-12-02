@@ -42,6 +42,8 @@ export const COMPRAS_CONTABLE_MESSAGES = {
   categoriaInactiva: (codigo: string) => `La cuenta ${codigo} está inactiva.`,
   categoriaSoloUsd: (codigo: string) => `La cuenta ${codigo} solo acepta USD: la categoría de una compra va en pesos.`,
   categoriaRegularizadora: (codigo: string) => `La cuenta ${codigo} es regularizadora: no sirve como categoría de una compra.`,
+  categoriaSinMarcaRegularizadora: (codigo: string) =>
+    `No se sabe si la cuenta ${codigo} es regularizadora (no se leyó la marca del Plan de cuentas): no se puede usar como categoría de una compra.`,
   otrosTributosNoPermitida: (codigo: string) => `La cuenta ${codigo} no es una cuenta de Otros Tributos de Compras.`,
   otrosTributosInactiva: (codigo: string) => `La cuenta de Otros Tributos ${codigo} no es imputable o está inactiva.`,
   formaDePagoNoPermitida: (codigo: string) => `La cuenta ${codigo} no sirve como forma de pago: elegí Caja y Bancos, Proveedores o Tarjetas de crédito a pagar.`,
@@ -66,8 +68,12 @@ export const COMPRAS_CONTABLE_MESSAGES = {
   usdSinTc: "La compra en USD no tiene un Tipo de cambio mayor a 0: no se puede registrar el asiento.",
 } as const;
 
-/** Una cuenta del Plan con la marca Regularizadora si se leyó (opcional: el motor no la necesita). */
-export type CuentaCompra = CuentaContable & { regularizadora?: boolean };
+/**
+ * Una cuenta del Plan con la marca Regularizadora, OBLIGATORIA (CC-F6-05a-FIX): la lectura del Plan
+ * para Compras tiene que pedir el campo (`cargarCuentasCompras`). Fail closed: una cuenta cuya marca
+ * no es exactamente `false` (true, undefined, null) nunca sirve como Categoría.
+ */
+export type CuentaCompra = CuentaContable & { regularizadora: boolean };
 
 // ── Cuentas que puede usar una compra ────────────────────────────────────────
 
@@ -76,15 +82,16 @@ const esCategoriaPosible = (codigo: string) =>
 
 /**
  * null si la cuenta sirve como Categoría de una compra: rubro 5, Activo No Corriente (1.2.x) o Gastos
- * pagados por adelantado; Activa, imputable, acepta ARS y no regularizadora. Si no, el motivo.
+ * pagados por adelantado; con la marca Regularizadora leída y en false; Activa, imputable, acepta ARS. Si no, el motivo.
  */
 export function motivoCategoriaCompra(c: CuentaCompra): string | null {
   const M = COMPRAS_CONTABLE_MESSAGES;
   if (!esCategoriaPosible(c.codigo)) return M.categoriaRubro(c.codigo);
+  if (c.regularizadora !== true && c.regularizadora !== false) return M.categoriaSinMarcaRegularizadora(c.codigo);
   if (!c.imputable) return M.categoriaNoImputable(c.codigo);
   if (c.estado !== "Activa") return M.categoriaInactiva(c.codigo);
   if (c.moneda === "USD") return M.categoriaSoloUsd(c.codigo);
-  if (c.regularizadora === true) return M.categoriaRegularizadora(c.codigo);
+  if (c.regularizadora !== false) return M.categoriaRegularizadora(c.codigo);
   return null;
 }
 

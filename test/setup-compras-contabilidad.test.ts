@@ -1,8 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TABLES } from "@/lib/airtable/schema";
 
-import { ASIGNACION, COMPRAS_LINKS, setupComprasContabilidad, UPDATE_SCHEMA_MESSAGE } from "../scripts/lib/setup-compras-contabilidad.mjs";
+import { ASIGNACION, COMPRAS_LINKS, MIN_INTERVAL_MS, setupComprasContabilidad, UPDATE_SCHEMA_MESSAGE } from "../scripts/lib/setup-compras-contabilidad.mjs";
 
 /**
  * setup:compras-contabilidad (CC-F6-05a) con una Meta API y una API de registros falsas: dry-run no
@@ -50,20 +50,27 @@ function base(completa: boolean): Table[] {
 
 const paramEgresos = (valor?: string): Rec[] => [{ id: "recPARAMEGRESOS01", fields: { [P.concepto]: EGRESOS, ...(valor ? { [P.valor]: valor } : {}) } }];
 
-function fakeAirtable(tables: Table[], params: Rec[], opts: { compras?: Rec[]; cuentas?: Rec[]; rechazar?: (method: string, url: string, body?: Record<string, unknown>) => boolean } = {}) {
-  const calls: { method: string; url: string; body?: Record<string, unknown> }[] = [];
+function fakeAirtable(tables: Table[], params: Rec[], opts: { compras?: Rec[]; cuentas?: Rec[]; pagina?: number; rechazar?: (method: string, url: string, body?: Record<string, unknown>) => boolean } = {}) {
+  const calls: { method: string; url: string; body?: Record<string, unknown>; at: number }[] = [];
+  /** Lista paginada por offset como la API de registros (páginas de `opts.pagina`, por defecto todo en una). */
+  const paginar = (records: Rec[], url: string) => {
+    const size = opts.pagina ?? Infinity;
+    const desde = Number(new URL(url).searchParams.get("offset") ?? 0);
+    const hasta = desde + size;
+    return Response.json({ records: records.slice(desde, hasta), ...(hasta < records.length ? { offset: String(hasta) } : {}) });
+  };
   const fn = async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const method = init?.method ?? "GET";
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    calls.push({ method, url, body });
+    calls.push({ method, url, body, at: Date.now() });
     if (opts.rechazar?.(method, url, body)) return Response.json({ error: { type: "INVALID_REQUEST_UNKNOWN" } }, { status: 422 });
     if (url.includes(`/v0/${BASE}/${TABLES.parametros.id}`)) {
       if (method === "GET") return Response.json({ records: params });
       throw new Error("el script nunca escribe Parámetros");
     }
-    if (url.includes(`/v0/${BASE}/${C.id}?`)) return Response.json({ records: opts.compras ?? [] });
-    if (url.includes(`/v0/${BASE}/${PC.id}?`)) return Response.json({ records: opts.cuentas ?? [] });
+    if (url.includes(`/v0/${BASE}/${C.id}?`)) return paginar(opts.compras ?? [], url);
+    if (url.includes(`/v0/${BASE}/${PC.id}?`)) return paginar(opts.cuentas ?? [], url);
     if (method === "GET") return Response.json({ tables: structuredClone(tables) });
     const tableId = /tables\/(tbl\w+)\/fields/.exec(url)![1];
     const table = tables.find((t) => t.id === tableId)!;
@@ -82,10 +89,10 @@ function fakeAirtable(tables: Table[], params: Rec[], opts: { compras?: Rec[]; c
   return { fn: fn as unknown as typeof fetch, calls, tables, params };
 }
 
-async function run(fake: ReturnType<typeof fakeAirtable>, mode: "dry-run" | "apply" | "verify") {
+async function run(fake: ReturnType<typeof fakeAirtable>, mode: "dry-run" | "apply" | "verify", sleep: (ms: number) => Promise<void> = async () => {}) {
   const out: string[] = [];
   const err: string[] = [];
-  const code = await setupComprasContabilidad({ token: "patFAKE", baseId: BASE, mode, fetch: fake.fn, sleep: async () => {}, log: (s: string) => out.push(s), error: (s: string) => err.push(s) });
+  const code = await setupComprasContabilidad({ token: "patFAKE", baseId: BASE, mode, fetch: fake.fn, sleep, log: (s: string) => out.push(s), error: (s: string) => err.push(s) });
   return { code, out: out.join("\n"), err: err.join("\n"), writes: fake.calls.filter((c) => c.method !== "GET") };
 }
 
@@ -219,5 +226,52 @@ describe("setup-compras-contabilidad · --verify", () => {
     expect(r.code).toBe(1);
     expect(r.writes).toEqual([]);
     expect(r.err).toContain(`recCOMPRA00000001 (${l.name})`);
+  });
+});
+
+describe("setup-compras-contabilidad · paginación y espaciado (CC-F6-05a-FIX)", () => {
+  afterEach(() => vi.useRealTimers());
+
+  const cuenta = (n: number) => ({ id: `recCTA${String(n).padStart(11, "0")}`, fields: { [PC.fields.codigo]: `5.2.1.${String(n).padStart(2, "0")}`, [PC.fields.imputable]: true, [PC.fields.estado]: "Activa" } });
+  const compra = (n: number, cuentas = 1) => ({ id: `recCOMPRA${String(n).padStart(8, "0")}`, fields: { [C.fields.formaDePago]: Array.from({ length: cuentas }, (_, i) => `recX${String(n * 10 + i).padStart(13, "0")}`) } });
+
+  it("--verify lee todas las páginas: una Compra con dos cuentas en la página 2 (de 3) se detecta; el Parámetro se encuentra en la página 2 del Plan", async () => {
+    const compras = [compra(1), compra(2), compra(3), compra(4, 2), compra(5)];
+    const cuentas = [cuenta(1), cuenta(2), cuenta(6)];
+    const fake = fakeAirtable(base(true), paramEgresos("5.2.1.06"), { compras, cuentas, pagina: 2 });
+    const r = await run(fake, "verify");
+    expect(r.code).toBe(1);
+    expect(r.writes).toEqual([]);
+    expect(r.err).toContain("recCOMPRA00000004 (Forma de pago)");
+    expect(r.out).toContain("✔ Parámetros › «Cuenta de egresos por defecto» = «5.2.1.06»");
+    const pedidos = (tabla: string) => fake.calls.filter((c) => c.url.includes(`/v0/${BASE}/${tabla}?`)).map((c) => new URL(c.url).searchParams.get("offset"));
+    expect(pedidos(C.id)).toEqual([null, "2", "4"]);
+    expect(pedidos(PC.id)).toEqual([null, "2"]);
+  });
+
+  it("sin problemas en ninguna página → 0 y cuenta todas las compras", async () => {
+    const compras = [compra(1), compra(2), compra(3)];
+    const r = await run(fakeAirtable(base(true), paramEgresos(), { compras, pagina: 2 }), "verify");
+    expect(r.err).toBe("");
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("✔ Datos: 3 compras");
+  });
+
+  it(`respeta ${MIN_INTERVAL_MS} ms entre pedidos (reloj observable): duerme lo que falta y nunca pide antes`, async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-02T12:00:00Z") });
+    const sleeps: number[] = [];
+    const sleep = async (ms: number) => {
+      sleeps.push(ms);
+      vi.advanceTimersByTime(ms);
+    };
+    const fake = fakeAirtable(base(false), paramEgresos(), { compras: [compra(1), compra(2), compra(3)], pagina: 1 });
+    const r = await run(fake, "apply", sleep);
+    expect(r.code).toBe(1); // IDs nuevos → «Actualizá schema.ts»
+    expect(fake.calls.length).toBeGreaterThan(5);
+    const gaps = fake.calls.slice(1).map((c, i) => c.at - fake.calls[i].at);
+    for (const g of gaps) expect(g).toBeGreaterThanOrEqual(MIN_INTERVAL_MS);
+    // Sin tiempo propio entre pedidos (el reloj solo avanza al dormir), cada espera es el intervalo completo.
+    expect(sleeps).toHaveLength(fake.calls.length - 1);
+    for (const ms of sleeps) expect(ms).toBe(MIN_INTERVAL_MS);
   });
 });

@@ -24,6 +24,17 @@ export function assertTableId(tableId: string): void {
 }
 
 /** Valida que sean IDs de campo y que pertenezcan a la tabla (si la tabla está en el schema). */
+/**
+ * Campos de una LECTURA (list/get): al menos uno, y todos de la tabla. Una lista vacía haría que
+ * Airtable devuelva todos los campos (incluidos los no declarados): se rechaza con `invalid_input`.
+ * La usan el cliente real y el Airtable falso de los tests (CC-F6-04b-FIX2), así un `fields: []`
+ * falla igual en los tests que en producción.
+ */
+export function assertReadFields(tableId: string, fieldIds: readonly string[]): void {
+  if (fieldIds.length === 0) throw invalid("Indicá al menos un campo en `fields`");
+  assertFieldIds(tableId, fieldIds);
+}
+
 export function assertFieldIds(tableId: string, fieldIds: readonly string[]): void {
   for (const id of fieldIds) {
     if (!FIELD_ID_RE.test(id)) {

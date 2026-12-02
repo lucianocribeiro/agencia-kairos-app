@@ -26,6 +26,10 @@ export interface ResultadoTanda {
   omitidas: { yaImportadas: number; enParalelo: number };
   /** Ventas «Falta asiento» a las que se les registró el asiento (CC-F6-04b-FIX). */
   reparadas?: number;
+  /** Claves pedidas que ya estaban importadas: reintento después de perder la respuesta (CC-F6-04b-FIX2). */
+  yaImportadas?: number;
+  /** «Falta asiento» que otro pedido completó mientras tanto. */
+  yaTeniaAsiento?: number;
   /** Lo que sigue sin importar del archivo después de la tanda (calculado en el servidor). */
   pendientes?: number;
   /** El log de la sincronización no se pudo actualizar (aviso, no error). */
@@ -57,6 +61,8 @@ export interface ResumenTandas {
   /** Lo que falta mandar (desde la tanda que falló, inclusive): para reintentar. */
   pendientes: number;
   reparadas: number;
+  /** Claves que ya estaban en la base al llegar su tanda (reintento idempotente u otro pedido): cuentan como hechas. */
+  yaEstaban: number;
   /** `pendientes` del servidor en la ÚLTIMA tanda que salió bien (lo que sigue sin importar del archivo); null si no vino. */
   pendientesArchivo: number | null;
   /** Avisos no bloqueantes de las tandas (sin repetir). */
@@ -86,6 +92,7 @@ export async function confirmarEnTandas<T>(
     fallo: null,
     pendientes: 0,
     reparadas: 0,
+    yaEstaban: 0,
     pendientesArchivo: null,
     avisos: [],
     restantes: [],
@@ -111,6 +118,7 @@ export async function confirmarEnTandas<T>(
     resumen.yaImportadas += r.data.omitidas.yaImportadas;
     resumen.enParalelo += r.data.omitidas.enParalelo;
     resumen.reparadas += r.data.reparadas ?? 0;
+    resumen.yaEstaban += (r.data.yaImportadas ?? 0) + (r.data.yaTeniaAsiento ?? 0);
     resumen.pendientesArchivo = typeof r.data.pendientes === "number" ? r.data.pendientes : null;
     if (r.data.avisoRegistro && !resumen.avisos.includes(r.data.avisoRegistro)) resumen.avisos.push(r.data.avisoRegistro);
     desde += tanda.length;

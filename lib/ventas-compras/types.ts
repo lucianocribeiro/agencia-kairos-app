@@ -154,6 +154,13 @@ export interface ResultadoImportacion {
   /** Ventas: Ventas existentes («Falta asiento») a las que esta tanda les registró el asiento. */
   reparadas?: number;
   /**
+   * Ventas (CC-F6-04b-FIX2, reintento idempotente): claves pedidas que ya estaban importadas (Venta con
+   * asiento, o una vieja «Ya importada»): se saltearon sin escribir.
+   */
+  yaImportadas?: number;
+  /** Ventas «Falta asiento» a las que otro pedido les registró el asiento mientras tanto (409 del motor): no se tocaron. */
+  yaTeniaAsiento?: number;
+  /**
    * Ventas: comprobantes del archivo que, después de esta tanda, siguen sin importar (no están en la
    * base, o están sin asiento Vigente). Calculado desde la base. Ausente si no se pudo leer.
    */

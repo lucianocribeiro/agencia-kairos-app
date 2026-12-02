@@ -128,15 +128,16 @@ export class Compensation {
    * Borra registros creados por esta transacción y VERIFICA cada uno releyéndolo por ID; los que siguen
    * (o no se pudieron releer) se reintentan una vez y se vuelven a verificar. Nunca traga el resultado:
    * devuelve los IDs que no se pudo confirmar que se borraron. Al volver, ninguno sigue en el rollback.
+   * `campo`: un ID de campo de esa tabla para la relectura (el cliente rechaza `fields: []`).
    */
-  async discardVerified(tableId: string, ids: readonly string[]): Promise<string[]> {
+  async discardVerified(tableId: string, ids: readonly string[], campo: string): Promise<string[]> {
     if (ids.length === 0) return [];
     const client = getAirtableClient();
     const presentes = async (candidatos: readonly string[]) => {
       const out: string[] = [];
       for (const id of candidatos) {
         try {
-          if (await client.get(tableId, id, { fields: [] })) out.push(id);
+          if (await client.get(tableId, id, { fields: [campo] })) out.push(id);
         } catch {
           out.push(id); // no se pudo verificar: cuenta como presente
         }

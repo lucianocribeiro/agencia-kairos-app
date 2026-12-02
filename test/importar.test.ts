@@ -305,11 +305,10 @@ describe("confirmar · escritura", () => {
     expect(bloqueada.json.error).toBe("Revisá la fila 6: Falta cuenta de Otros Tributos");
     expect(fake.calls.slice(antes).some((c) => c.method !== "list")).toBe(false);
 
-    // Re-importar: las Claves ya importadas no son elegibles (CC-F6-04b-FIX, B1) → 400 sin escribir.
+    // Re-importar las mismas claves (reintento idempotente, CC-F6-04b-FIX2) → 200 con yaImportadas, sin escribir.
     const antes2 = fake.calls.length;
     const again = await conf("ventas", ventasFile(), { claves: ok });
-    expect(again.status).toBe(400);
-    expect(again.json.error).toBe(`El comprobante ${ok[0]} no está entre los que se pueden importar de este archivo (no existe, ya está importado, está repetido o tiene un error). Volvé a cargar la vista previa.`);
+    expect(again).toMatchObject({ status: 200, json: { importadas: 0, yaImportadas: 2 } });
     expect(fake.calls.slice(antes2).some((c) => c.method !== "list")).toBe(false);
     expect((await prev("ventas", ventasFile())).json.filas.slice(0, 2).map((f: Fila) => f.estado)).toEqual(["ya_importada", "ya_importada"]);
     expect(fake.rows(T.ventas.id)).toHaveLength(2);
@@ -550,15 +549,12 @@ describe("CC-F6-04b · Ventas en tandas con asiento", () => {
     expect(new Set(asientos.map((a) => a.fields[A.fields.creadoPor]))).toEqual(new Set(["ana@kairos.test"]));
   });
 
-  it("solo se importan las claves pedidas; una clave pedida que ya está importada → 400 sin escribir (B1)", async () => {
+  it("solo se importan las claves pedidas; una pedida que ya está importada se saltea y se cuenta en yaImportadas (CC-F6-04b-FIX2)", async () => {
     expect((await conf("ventas", muchas(5), { claves: [clave(2)] })).json).toMatchObject({ importadas: 1, pendientes: 4 });
-    const antes = fake.calls.length;
     const r = await conf("ventas", muchas(5), { claves: [clave(2), clave(4)] });
-    expect(r.status).toBe(400);
-    expect(r.json.error).toMatch(new RegExp(`^El comprobante ${clave(2).replaceAll("|", "\\|")} no está entre los que se pueden importar`));
-    expect(fake.calls.slice(antes).some((c) => c.method !== "list")).toBe(false);
-    expect((await conf("ventas", muchas(5), { claves: [clave(4)] })).json).toMatchObject({ importadas: 1, pendientes: 3 });
+    expect(r).toMatchObject({ status: 200, json: { importadas: 1, yaImportadas: 1, pendientes: 3 } });
     expect(fake.rows(T.ventas.id).map((v) => v.fields[V.numeroDesde]).sort()).toEqual([2, 4]);
+    expect(ventasSinUnAsiento(fake)).toEqual([]);
   });
 
   it("cuentas elegidas: se escriben «Categoría cuenta» y «Cuenta Otros Tributos»; el asiento lleva la línea de Otros Tributos", async () => {
@@ -694,18 +690,48 @@ describe("CC-F6-04b-FIX · claves elegibles, «Falta asiento» y rollback verifi
       expect(((await prev("ventas", muchas(2))).json.filas as Fila[]).map((f) => f.estado)).toEqual(["ya_importada", "ya_importada"]);
     });
 
-    it("cambiar la cuenta de una «Falta asiento» actualiza la Venta; si la tanda falla, la cuenta vuelve a la anterior", async () => {
+    it("usa SOLO las cuentas guardadas: pedir otra → 400 sin escribir; la misma o ninguna → OK; la Venta queda idéntica (también tras una reparación revertida)", async () => {
       vi.spyOn(console, "warn").mockImplementation(() => {});
       vi.stubEnv("NODE_ENV", "development");
-      const venta = ventaSinAsiento(1, { [V.proyecto]: [ids.proyecto] }); // 4.1.1.02 pide Proyecto
+      const venta = ventaSinAsiento(1, { [V.proyecto]: [ids.proyecto], [V.observaciones]: "QA" });
+      // Todo menos el link inverso «Asientos» (lo mantiene Airtable al crear el asiento).
+      const campos = () => JSON.stringify(Object.entries(fake.rows(T.ventas.id).find((v) => v.id === venta)!.fields).filter(([k]) => k !== V.asientos));
+      const original = campos();
+      const antes = fake.calls.length;
+      const otra = await conf("ventas", muchas(2), { claves: [clave(1), clave(2)], ediciones: { [clave(1)]: { cuenta: cuentas["4.1.1.02"] } } });
+      expect(otra).toEqual({ status: 400, json: { error: "La fila 4 es una venta ya creada («Falta asiento»): su asiento usa las cuentas que tiene guardadas y no se pueden cambiar desde la importación." } });
+      expect(fake.calls.slice(antes).some((c) => c.method !== "list")).toBe(false);
+      // Reparación revertida (falla el asiento de la fila nueva): la Venta, idéntica.
       vi.stubEnv("KAIROS_FAULT_INJECTION", "import:ventas:asiento:1");
-      const falla = await conf("ventas", muchas(2), { claves: [clave(1), clave(2)], ediciones: { [clave(1)]: { cuenta: cuentas["4.1.1.02"] } } });
-      expect(falla.status).toBe(503);
-      expect(fake.rows(T.ventas.id).find((v) => v.id === venta)!.fields[V.categoriaCuenta]).toEqual([cuentas["4.2.1.03"]]);
+      expect((await conf("ventas", muchas(2), { claves: [clave(1), clave(2)], ediciones: { [clave(1)]: { cuenta: cuentas["4.2.1.03"] } } })).status).toBe(503);
+      expect(campos()).toBe(original);
+      expect(vigentesDeVenta(fake, venta)).toHaveLength(0);
       vi.stubEnv("KAIROS_FAULT_INJECTION", "");
-      expect((await conf("ventas", muchas(2), { claves: [clave(1), clave(2)], ediciones: { [clave(1)]: { cuenta: cuentas["4.1.1.02"] } } })).status).toBe(200);
-      expect(fake.rows(T.ventas.id).find((v) => v.id === venta)!.fields[V.categoriaCuenta]).toEqual([cuentas["4.1.1.02"]]);
+      // Reparación buena: solo se crea el asiento, con la cuenta guardada; la Venta nunca se escribe.
+      expect((await conf("ventas", muchas(2), { claves: [clave(1), clave(2)] })).json).toMatchObject({ importadas: 1, reparadas: 1 });
+      expect(campos()).toBe(original);
+      expect(fake.calls.some((c) => c.method === "update" && c.tableId === T.ventas.id)).toBe(false);
+      const lineas = lineasDe(fake, vigentesDeVenta(fake, venta)[0].id);
+      expect(lineas.map((l) => (l.fields[T.lineasAsiento.fields.cuenta] as string[])[0])).toContain(cuentas["4.2.1.03"]);
       expect(ventasSinUnAsiento(fake)).toEqual([]);
+    });
+
+    it.each<[string, string, boolean, string]>([
+      ["la cuenta guardada pide Proyecto y la Venta no tiene", "4.1.1.01", false, "La cuenta requiere Proyecto"],
+      ["la cuenta guardada no es de ventas", "5.1.1.01", false, "La cuenta elegida no se puede usar en una venta"],
+      ["la cuenta guardada quedó inactiva", "4.2.1.03", true, "La cuenta elegida no se puede usar en una venta"],
+    ])("cuenta guardada inválida (%s) → la fila queda bloqueada con el Control de cuenta guardada; 400 sin escribir", async (_n, codigo, inactivar, motivo) => {
+      const venta = ventaSinAsiento(1, { [V.categoriaCuenta]: [cuentas[codigo]] });
+      if (inactivar) {
+        const PC = T.planDeCuentas;
+        fake.rows(PC.id).find((r) => r.id === cuentas[codigo])!.fields[PC.fields.estado] = "Inactiva";
+      }
+      const antes = fake.calls.length;
+      const r = await conf("ventas", muchas(1), { claves: [clave(1)] });
+      const { CONTROL_VENTA_MESSAGES } = await import("@/lib/contabilidad/ventas-importacion");
+      expect(r).toEqual({ status: 400, json: { error: `Revisá la fila 4: ${CONTROL_VENTA_MESSAGES.cuentaGuardadaInvalida(motivo)}` } });
+      expect(fake.calls.slice(antes).some((c) => c.method !== "list")).toBe(false);
+      expect(vigentesDeVenta(fake, venta)).toHaveLength(0);
     });
 
     it("una tanda de reparación que falla saca SOLO los asientos nuevos y nunca borra una Venta que ya existía", async () => {
@@ -735,10 +761,10 @@ describe("CC-F6-04b-FIX · claves elegibles, «Falta asiento» y rollback verifi
       expect(r.json).toMatchObject({ importadas: 15, reparadas: 5, pendientes: 1 });
     });
 
-    it("una Venta vieja (sin «Categoría cuenta» ni asiento) sigue «ya importada» y no se puede pedir", async () => {
+    it("una Venta vieja (sin «Categoría cuenta» ni asiento) sigue «ya importada»: pedirla se saltea (yaImportadas) y no recibe asiento", async () => {
       fake.seed(T.ventas.id, { [V.claveArca]: clave(1), [V.numeroDesde]: 1 });
       expect(((await prev("ventas", muchas(1))).json.filas as Fila[])[0].estado).toBe("ya_importada");
-      expect((await conf("ventas", muchas(1), { claves: [clave(1)] })).status).toBe(400);
+      expect((await conf("ventas", muchas(1), { claves: [clave(1)] })).json).toMatchObject({ importadas: 0, reparadas: 0, yaImportadas: 1 });
       expect(fake.rows(A.id)).toHaveLength(0);
     });
 
@@ -830,4 +856,129 @@ describe("CC-F6-04b-FIX · claves elegibles, «Falta asiento» y rollback verifi
       expect(((await prev("ventas", muchas(4))).json.filas as Fila[]).map((f) => f.estado)).toEqual(["ya_importada", "ya_importada", "falta_asiento", "falta_asiento"]);
     });
   });
+});
+
+describe("CC-F6-04b-FIX2 · rollback con el falso estricto, asientos ajenos, reintento idempotente", () => {
+  beforeEach(() => loginAs(ids.admin));
+  const muchas = (n: number) => arcaXlsx("ventas", Array.from({ length: n }, (_, i) => factura({ numeroDesde: i + 1, nroDocReceptor: CUIT_CLIENTE })));
+  const clave = (n: number) => `11|2|${n}|${CUIT_CLIENTE}`;
+  const A = T.asientos;
+  const escrituras = () => fake.calls.filter((c) => c.method !== "list");
+  const ventaSinAsiento = (n: number) => fake.seed(T.ventas.id, { [V.claveArca]: clave(n), [V.numeroDesde]: n, [V.cliente]: [ids.cliente], [V.categoriaCuenta]: [cuentas["4.2.1.03"]] });
+  const porNumero = (n: number) => fake.rows(T.ventas.id).find((v) => v.fields[V.numeroDesde] === n)?.id;
+  /** Un asiento Vigente «de otro pedido» para una Venta (con dos líneas balanceadas). */
+  function asientoAjeno(ventaId: string) {
+    const id = fake.seed(A.id, { [A.fields.estado]: "Vigente", [A.fields.origen]: "Venta", [A.fields.venta]: [ventaId], [A.fields.fecha]: "2026-10-15" });
+    const L = T.lineasAsiento.fields;
+    fake.seed(T.lineasAsiento.id, { [L.asiento]: [id], [L.cuenta]: [cuentas["1.1.3.01"] ?? Object.values(cuentas)[0]], [L.debe]: 1000, [L.haber]: 0, [L.orden]: 1 });
+    fake.seed(T.lineasAsiento.id, { [L.asiento]: [id], [L.cuenta]: [cuentas["4.2.1.03"]], [L.debe]: 0, [L.haber]: 1000, [L.orden]: 2 });
+    return id;
+  }
+
+  it("4 Ventas, falla el asiento de la 4.ª → 503; reversiones y borrados verificados por ID con un campo real; nada queda", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.stubEnv("NODE_ENV", "development");
+    vi.stubEnv("KAIROS_FAULT_INJECTION", "import:ventas:asiento:3");
+    const r = await conf("ventas", muchas(4), { claves: [1, 2, 3, 4].map(clave) });
+    expect(r.status).toBe(503);
+    expect(fake.rows(T.ventas.id)).toHaveLength(0);
+    expect(fake.rows(A.id)).toHaveLength(0);
+    expect(fake.rows(T.lineasAsiento.id)).toHaveLength(0);
+    // Toda relectura de Ventas lleva al menos un campo (el falso estricto rechaza `fields: []`).
+    expect(fake.calls.filter((c) => c.method === "list" && c.tableId === T.ventas.id).every((c) => (c.options as { fields: string[] }).fields.length > 0)).toBe(true);
+  });
+
+  it("dos reparaciones de la misma Venta a la vez → exactamente un asiento; la 2.ª cuenta «ya tenía asiento»; ningún 500 ni borrado", async () => {
+    const venta = ventaSinAsiento(1);
+    // Cada pedido repara la 1 y crea una nueva (2 o 3). La barrera en el create de Ventas hace que los dos
+    // pasen la vista previa (los dos ven la 1 «Falta asiento») antes de que alguno llegue al motor.
+    fake.barrier("create", T.ventas.id, 2);
+    const [a, b] = await Promise.all([conf("ventas", muchas(3), { claves: [clave(1), clave(2)] }), conf("ventas", muchas(3), { claves: [clave(1), clave(3)] })]);
+    expect([a.status, b.status]).toEqual([200, 200]);
+    expect([a.json.reparadas, b.json.reparadas].sort()).toEqual([0, 1]);
+    expect([a.json.yaTeniaAsiento, b.json.yaTeniaAsiento].sort()).toEqual([0, 1]);
+    expect([a.json.importadas, b.json.importadas]).toEqual([1, 1]);
+    expect(vigentesDeVenta(fake, venta)).toHaveLength(1);
+    expect(fake.rows(A.id)).toHaveLength(3); // 1 de la reparación + 2 de las nuevas
+    expect(fake.calls.some((c) => c.method === "delete" && c.tableId === A.id)).toBe(false); // el del primero nunca se borró
+    expect(ventasSinUnAsiento(fake)).toEqual([]);
+  });
+
+  it("una tanda que falla con asientos propios y uno ajeno revierte SOLO los propios (por ID); el ajeno queda", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.stubEnv("NODE_ENV", "development");
+    const v2 = ventaSinAsiento(2);
+    // El asiento «ajeno» de la 2 aparece después de la vista previa/parse, justo cuando se crean las Ventas nuevas.
+    let ajeno: string | null = null;
+    fake.failWhen((call) => {
+      if (!ajeno && call.method === "create" && call.tableId === T.ventas.id) ajeno = asientoAjeno(v2);
+      return false;
+    });
+    vi.stubEnv("KAIROS_FAULT_INJECTION", "import:ventas:asiento:2"); // orden por fila: 1 (nueva, propio), 2 (reparación → 409 ajeno), 3 (nueva, falla)
+    const r = await conf("ventas", muchas(3), { claves: [1, 2, 3].map(clave) });
+    expect(r.status).toBe(503);
+    expect(ajeno).not.toBeNull();
+    expect(fake.rows(A.id).map((a) => a.id)).toEqual([ajeno]); // el propio (de la 1) se sacó; el ajeno sigue
+    expect(vigentesDeVenta(fake, v2).map((a) => a.id)).toEqual([ajeno]);
+    expect(fake.rows(T.ventas.id).map((v) => v.id)).toEqual([v2]); // las nuevas se borraron; la 2 (ya existía) intacta
+  });
+
+  it("revertirAsientosPropios: si el Vigente actual no es el que creó este pedido, no lo toca (lo informa como ajeno)", async () => {
+    const { revertirAsientosPropios } = await import("@/lib/contabilidad/server/ventas-importacion");
+    const v = ventaSinAsiento(1);
+    const otro = asientoAjeno(v);
+    const r = await revertirAsientosPropios([{ ventaId: v, asientoId: "recPROPIOINEXIST1" }], { sleep: async () => {} });
+    expect(r).toEqual({ fallidas: [], ajenas: [v] });
+    expect(vigentesDeVenta(fake, v).map((a) => a.id)).toEqual([otro]);
+    expect(fake.calls.some((c) => (c.method === "delete" || c.method === "update") && c.tableId === A.id)).toBe(false);
+  });
+
+  it("clasificación vieja: la vista previa decía «Falta asiento» pero ya tiene un Vigente → la confirmación lo saltea como ya importada", async () => {
+    const v = ventaSinAsiento(1);
+    expect(((await prev("ventas", muchas(1))).json.filas as Fila[])[0].estado).toBe("falta_asiento");
+    asientoAjeno(v);
+    const antes = escrituras().length;
+    const r = await conf("ventas", muchas(1), { claves: [clave(1)] });
+    expect(r).toMatchObject({ status: 200, json: { importadas: 0, reparadas: 0, yaImportadas: 1, pendientes: 0 } });
+    expect(escrituras().length).toBe(antes);
+    expect(vigentesDeVenta(fake, v)).toHaveLength(1);
+  });
+
+  it("reintento idempotente: repetir una tanda completa → 200 con yaImportadas; mezclada con una clave inventada → 400 sin escribir nada", async () => {
+    const claves = [1, 2, 3].map(clave);
+    expect((await conf("ventas", muchas(4), { claves })).json).toMatchObject({ importadas: 3, pendientes: 1 });
+    const antes = escrituras().length;
+    expect(await conf("ventas", muchas(4), { claves })).toMatchObject({ status: 200, json: { importadas: 0, reparadas: 0, yaImportadas: 3, pendientes: 1 } });
+    expect(escrituras().length).toBe(antes);
+    const mezcla = await conf("ventas", muchas(4), { claves: [clave(1), clave(4), clave(999)] });
+    expect(mezcla.status).toBe(400);
+    expect(mezcla.json.error).toMatch(/no está entre los que se pueden importar/);
+    expect(escrituras().length).toBe(antes);
+    expect(porNumero(4)).toBeUndefined();
+  });
+
+  it("createMany ambiguo y la relectura falla 3 veces → 500 con las Claves ARCA de la tanda; la próxima vista previa muestra «Falta asiento»", async () => {
+    let caido = false;
+    let relecturas = 0;
+    // El lote se aplica y DESPUÉS falla (ambiguo); desde ahí toda lectura de Ventas falla.
+    fake.failAfter((call) => call.method === "create" && call.tableId === T.ventas.id && (caido = true), "todo", new Error("ambiguo"));
+    fake.failWhen((call) => {
+      if (caido && call.method === "list" && call.tableId === T.ventas.id) {
+        relecturas++;
+        return true;
+      }
+      return false;
+    }, new Error("caída"));
+    const claves = [1, 2].map(clave);
+    const r = await conf("ventas", muchas(2), { claves });
+    expect(r.status).toBe(500);
+    expect(r.json.error).toBe(
+      `El cambio quedó incompleto y no pudimos verificar qué se guardó. Avisá a un administrador. Volvé a cargar la vista previa del archivo: los comprobantes afectados aparecen «Falta asiento» o «Nueva». Claves ARCA de la tanda: ${claves.join(", ")}.`,
+    );
+    expect(relecturas).toBe(3);
+    expect(vi.mocked(console.error).mock.calls.some((c) => String(c[0]).includes("3 intentos") && JSON.stringify(c[1]).includes(claves[0]))).toBe(true);
+    expect(fake.rows(T.ventas.id)).toHaveLength(2); // nunca se borra a ciegas
+    caido = false;
+    expect(((await prev("ventas", muchas(2))).json.filas as Fila[]).map((f) => f.estado)).toEqual(["falta_asiento", "falta_asiento"]);
+  }, 20_000);
 });

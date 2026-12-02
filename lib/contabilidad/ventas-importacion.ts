@@ -24,6 +24,9 @@ export const CONTROL_VENTA_MESSAGES = {
   requiereProyecto: "La cuenta requiere Proyecto",
   requiereUn: "La cuenta requiere UN",
   tcDecimales: "Tipo de cambio con más de 4 decimales",
+  /** «Falta asiento» (CC-F6-04b-FIX2): la cuenta guardada en la Venta ya no pasa los Controles. */
+  cuentaGuardadaInvalida: (motivo: string) =>
+    `La cuenta guardada en la venta ya no es válida (${motivo}). Hay que corregirla desde la edición del comprobante en Comprobantes (disponible en un paso posterior).`,
 } as const;
 
 /** Una cuenta del Plan con su nombre (para los selectores «código nombre»). */
@@ -46,8 +49,9 @@ export const etiquetaCuenta = (c: Pick<CuentaOpcion, "codigo" | "nombre">) => `$
 const has = (v: string | undefined): v is string => typeof v === "string" && v !== "";
 
 /**
- * Ediciones efectivas de una fila. En una fila «Falta asiento» (CC-F6-04b-FIX) la Venta ya existe y no se
- * toca: el asiento sale de lo que tiene guardado (Proyecto y UN); del usuario solo cuentan las cuentas.
+ * Ediciones efectivas de una fila. En una fila «Falta asiento» (CC-F6-04b-FIX2) la Venta ya existe y no se
+ * toca NADA de ella: el asiento sale solo de lo que tiene guardado (Proyecto, UN, Cliente y cuentas); lo que
+ * mande el usuario no cuenta.
  */
 export function edicionesEfectivas(fila: Pick<FilaBase, "ventaExistente">, ed: Ediciones): Ediciones {
   const ve = fila.ventaExistente;
@@ -55,20 +59,19 @@ export function edicionesEfectivas(fila: Pick<FilaBase, "ventaExistente">, ed: E
   return {
     ...(ve.proyecto ? { proyecto: ve.proyecto } : {}),
     ...(ve.unidadNegocio ? { unidadNegocio: ve.unidadNegocio } : {}),
-    ...(has(ed.cuenta) ? { cuenta: ed.cuenta } : {}),
-    ...(has(ed.cuentaOt) ? { cuentaOt: ed.cuentaOt } : {}),
   };
 }
 
 /**
- * Cuentas efectivas de la fila: la elegida, la ya guardada en la Venta («Falta asiento») o la por defecto
- * (Categoría); la de Otros Tributos solo si hay Otros Tributos.
+ * Cuentas efectivas de la fila. «Falta asiento»: SOLO las guardadas en la Venta. Nueva: la elegida o la por
+ * defecto (Categoría); la de Otros Tributos solo si hay Otros Tributos.
  */
 export function cuentasDeFila(fila: Pick<FilaBase, "importes" | "ventaExistente">, ed: Ediciones, contable: ContextoContableVentas): { categoria: string | null; otrosTributos: string | null } {
   const ve = fila.ventaExistente;
+  if (ve) return { categoria: ve.cuenta, otrosTributos: fila.importes.otros !== 0 ? ve.cuentaOt : null };
   return {
-    categoria: has(ed.cuenta) ? ed.cuenta : (ve?.cuenta ?? contable.cuentaPorDefecto),
-    otrosTributos: fila.importes.otros !== 0 ? (has(ed.cuentaOt) ? ed.cuentaOt : (ve?.cuentaOt ?? null)) : null,
+    categoria: has(ed.cuenta) ? ed.cuenta : contable.cuentaPorDefecto,
+    otrosTributos: fila.importes.otros !== 0 && has(ed.cuentaOt) ? ed.cuentaOt : null,
   };
 }
 
@@ -84,6 +87,8 @@ export function controlVenta(fila: FilaBase, ed: Ediciones, evaluada: Evaluacion
   const ve = fila.ventaExistente;
   const ev: Evaluacion = ve ? { ...evaluada, cliente: ve.cliente ? { id: ve.cliente, nombre: evaluada.cliente?.id === ve.cliente ? evaluada.cliente.nombre : "" } : null } : evaluada;
   const no = (control: string): ControlVenta => ({ ok: false, control });
+  // «Falta asiento»: un problema de la cuenta guardada se informa como tal (se corrige editando la Venta).
+  const noCuenta = (motivo: string): ControlVenta => no(ve ? M.cuentaGuardadaInvalida(motivo) : motivo);
   if (fila.signo === 0) return no(MENSAJES.tipoNoReconocido);
   if (has(ed.proyecto) && !ev.proyecto) return no(MENSAJES.proyectoInexistente);
 
@@ -92,17 +97,17 @@ export function controlVenta(fila: FilaBase, ed: Ediciones, evaluada: Evaluacion
   if (monedaTc.moneda === "USD" && !esTcValido(monedaTc.tc)) return no(M.tcDecimales);
 
   const { categoria, otrosTributos } = cuentasDeFila(fila, ed, contable);
-  if (!categoria) return no(M.faltaCuenta);
+  if (!categoria) return noCuenta(M.faltaCuenta);
   const cuenta = cuentasCategoriaVentas(contable.plan).find((c) => c.id === categoria);
-  if (!cuenta) return no(M.cuentaNoPermitida);
+  if (!cuenta) return noCuenta(M.cuentaNoPermitida);
   if (fila.importes.otros !== 0) {
-    if (!otrosTributos) return no(M.faltaCuentaOt);
-    if (!cuentasOtrosTributosVentas(contable.plan).some((c) => c.id === otrosTributos)) return no(M.cuentaOtNoPermitida);
+    if (!otrosTributos) return noCuenta(M.faltaCuentaOt);
+    if (!cuentasOtrosTributosVentas(contable.plan).some((c) => c.id === otrosTributos)) return noCuenta(M.cuentaOtNoPermitida);
   }
   // La línea de la Categoría va solo si el Neto no es 0 (ahí se exigen Proyecto y UN).
   if (fila.importes.neto !== 0) {
-    if (cuenta.requiereProyecto && !ev.proyecto) return no(M.requiereProyecto);
-    if (cuenta.requiereUN && !ev.unidadNegocio) return no(M.requiereUn);
+    if (cuenta.requiereProyecto && !ev.proyecto) return noCuenta(M.requiereProyecto);
+    if (cuenta.requiereUN && !ev.unidadNegocio) return noCuenta(M.requiereUn);
   }
   if (!ev.cliente) return no(MENSAJES.sinCliente);
 

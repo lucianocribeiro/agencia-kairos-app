@@ -1,6 +1,5 @@
 import "server-only";
 
-import type { PlannedUpdate } from "@/lib/abm/server/compensation";
 import { getAirtableClient, type Fields } from "@/lib/airtable/client";
 import { TABLES } from "@/lib/airtable/schema";
 import type { VentaReparable } from "@/lib/ventas-compras/types";
@@ -57,57 +56,106 @@ export function camposContablesVenta(categoria: string, otrosTributos: string | 
   return { [V.fields.categoriaCuenta]: [categoria], ...(otrosTributos ? { [V.fields.cuentaOtrosTributos]: [otrosTributos] } : {}) };
 }
 
+/** Un asiento que ESTE pedido creó y el motor confirmó (ID devuelto por `guardarAsiento`). */
+export interface AsientoPropio {
+  ventaId: string;
+  asientoId: string;
+}
+
 export type ResultadoAsientosVentas =
-  | { ok: true; asientos: string[] }
-  /** `aRevertir`: las Ventas que llegaron a tener asiento (más la que falló en el motor, por si quedó algo). */
-  | { ok: false; indice: number; fallo: FalloAsiento | { error: string }; aRevertir: string[] };
+  /** `yaTenian`: Ventas que ya tenían un asiento Vigente de otro pedido (409 `yaTieneAsiento`): no se tocan. */
+  | { ok: true; propios: AsientoPropio[]; yaTenian: string[] }
+  /** `propios`: los confirmados antes de la falla (los únicos que se pueden revertir); `fallida`: la Venta del asiento que falló. */
+  | { ok: false; indice: number; fallo: FalloAsiento | { error: string }; propios: AsientoPropio[]; yaTenian: string[]; fallida: string };
 
 /**
  * Guarda el asiento de cada Venta, EN SECUENCIA (cada uno pasa por el protocolo completo del motor:
  * borrador, verificación línea por línea, activación, relectura). Corta en el primero que falla.
  * `antes(i)` corre justo antes del asiento i (puntos de falla «import:ventas:asiento:<i>»).
+ *
+ * CC-F6-04b-FIX2: se anota el ID de cada asiento propio. Un 409 `yaTieneAsiento` (otro pedido le
+ * registró el asiento a esa Venta, p. ej. dos reparaciones a la vez) NO es una falla: esa Venta ya está
+ * completa, va a `yaTenian`, no se toca y se sigue con la siguiente.
  */
 export async function guardarAsientosDeVentas(
   items: readonly { ventaId: string; asiento: AsientoVenta }[],
   actor: Actor,
   opciones: { antes?: (indice: number) => void; deps?: Deps } = {},
 ): Promise<ResultadoAsientosVentas> {
-  const asientos: string[] = [];
+  const propios: AsientoPropio[] = [];
+  const yaTenian: string[] = [];
   for (const [i, { ventaId, asiento }] of items.entries()) {
-    const anteriores = items.slice(0, i).map((x) => x.ventaId);
+    const corte = (fallo: FalloAsiento | { error: string }) => ({ ok: false as const, indice: i, fallo, propios, yaTenian, fallida: ventaId });
     try {
       opciones.antes?.(i);
     } catch {
-      return { ok: false, indice: i, fallo: { error: "falla inyectada" }, aRevertir: anteriores };
+      return corte({ error: "falla inyectada" });
     }
     let r: Awaited<ReturnType<typeof guardarAsiento>>;
     try {
       r = await guardarAsiento({ ...asiento, vinculos: { venta: [ventaId], compra: [], tesoreria: [] } }, actor, opciones.deps);
     } catch {
-      return { ok: false, indice: i, fallo: { error: "error inesperado" }, aRevertir: [...anteriores, ventaId] };
+      return corte({ error: "error inesperado" });
     }
-    if (!r.ok) return { ok: false, indice: i, fallo: r, aRevertir: [...anteriores, ventaId] };
-    asientos.push(r.data.id);
+    if (!r.ok && r.codigo === "yaTieneAsiento") {
+      yaTenian.push(ventaId);
+      continue;
+    }
+    if (!r.ok) return corte(r);
+    propios.push({ ventaId, asientoId: r.data.id });
   }
-  return { ok: true, asientos };
+  return { ok: true, propios, yaTenian };
 }
 
 /**
- * Saca el asiento de cada Venta por el camino del motor (`borrarAsientoDeOrigen`: desvincula, relee y
- * borra solo lo confirmado como Anulado y sin vincular). En orden inverso. Devuelve las Ventas cuyo
- * asiento NO se pudo sacar (no se deben borrar: quedarían asientos colgando). Nunca lanza.
+ * Revierte SOLO asientos propios (CC-F6-04b-FIX2), en orden inverso: relee los asientos de la Venta y
+ * llama a `borrarAsientoDeOrigen` únicamente si su único Vigente es el que creó este pedido. Si el
+ * Vigente es otro (o hay más de uno), no lo toca y lo informa: un asiento sano de otro pedido nunca se
+ * borra. `fallidas`: Ventas cuyo asiento propio no se pudo sacar (o no se pudo leer): no se deben borrar.
+ * `ajenas`: Ventas con un Vigente que no es el propio (se dejan como están). Nunca lanza.
  */
-export async function revertirAsientosDeVentas(ventaIds: readonly string[], deps?: Deps): Promise<{ fallidas: string[] }> {
+export async function revertirAsientosPropios(propios: readonly AsientoPropio[], deps?: Deps): Promise<{ fallidas: string[]; ajenas: string[] }> {
   const fallidas: string[] = [];
-  for (const id of [...ventaIds].reverse()) {
+  const ajenas: string[] = [];
+  for (const { ventaId, asientoId } of [...propios].reverse()) {
     try {
-      const r = await borrarAsientoDeOrigen({ tabla: "ventas", id }, deps);
-      if (!r.ok) fallidas.push(id);
+      const asientos = await leerAsientosDeOrigen({ tabla: "ventas", id: ventaId });
+      const vigentes = (asientos ?? []).filter((a) => a.estado === "Vigente").map((a) => a.id);
+      if (vigentes.length !== 1 || vigentes[0] !== asientoId) {
+        if (vigentes.includes(asientoId)) fallidas.push(ventaId); // el propio convive con otro: no se toca a ciegas
+        else ajenas.push(ventaId);
+        console.error("[importar] ventas: no se revierte un asiento que no es (solo) el propio", { venta: ventaId, propio: asientoId, vigentes });
+        continue;
+      }
+      const r = await borrarAsientoDeOrigen({ tabla: "ventas", id: ventaId }, deps);
+      if (!r.ok) fallidas.push(ventaId);
     } catch {
-      fallidas.push(id);
+      fallidas.push(ventaId);
     }
   }
-  return { fallidas: fallidas.reverse() };
+  return { fallidas: fallidas.reverse(), ajenas: ajenas.reverse() };
+}
+
+/**
+ * Antes de borrar Ventas creadas por este pedido (rollback): se relee cada una. Con un asiento Vigente
+ * (p. ej. uno que este pedido no confirmó, o de otro pedido) NO se borra (está completa); sin Vigente se
+ * sacan los restos no Vigentes (borradores) por el motor y queda borrable; si no se puede leer o limpiar,
+ * no se borra. Nunca lanza.
+ */
+export async function clasificarParaBorrar(ventaIds: readonly string[], deps?: Deps): Promise<{ borrables: string[]; conAsiento: string[]; inciertas: string[] }> {
+  const out = { borrables: [] as string[], conAsiento: [] as string[], inciertas: [] as string[] };
+  for (const id of ventaIds) {
+    try {
+      const asientos = await leerAsientosDeOrigen({ tabla: "ventas", id });
+      if (asientos === null) continue; // ya no existe
+      if (asientos.some((a) => a.estado === "Vigente")) out.conAsiento.push(id);
+      else if (asientos.length === 0 || (await borrarAsientoDeOrigen({ tabla: "ventas", id }, deps)).ok) out.borrables.push(id);
+      else out.inciertas.push(id);
+    } catch {
+      out.inciertas.push(id);
+    }
+  }
+  return out;
 }
 
 /**
@@ -190,20 +238,6 @@ export async function estadoDeClavesVentas(claves: ReadonlySet<string>): Promise
     if (v?.conVigente) conAsiento++;
   }
   return { conAsiento, pendientes };
-}
-
-/**
- * Reparación de una Venta «Falta asiento»: si el usuario eligió otras cuentas que las guardadas, el cambio
- * de los links (con los valores anteriores, para el rollback). null si no cambia nada.
- */
-export function actualizacionCuentasVenta(venta: VentaReparable, categoria: string, otrosTributos: string | null): PlannedUpdate | null {
-  if (venta.cuenta === categoria && venta.cuentaOt === otrosTributos) return null;
-  const F = V.fields;
-  return {
-    id: venta.id,
-    fields: { [F.categoriaCuenta]: [categoria], [F.cuentaOtrosTributos]: otrosTributos ? [otrosTributos] : [] },
-    previous: { [F.categoriaCuenta]: venta.cuenta ? [venta.cuenta] : [], [F.cuentaOtrosTributos]: venta.cuentaOt ? [venta.cuentaOt] : [] },
-  };
 }
 
 /** Los asientos (cualquier Estado) que todavía vinculan a cada Venta, para el log. Nunca lanza. */

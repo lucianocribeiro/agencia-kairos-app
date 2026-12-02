@@ -67,6 +67,9 @@ export const TANDAS_UI_MESSAGES = {
   terminar: "Terminar",
   bloqueadasResultado: "Bloqueadas por el Control (no se importaron)",
   reparadas: "Ventas existentes a las que se les registró el asiento («Falta asiento»)",
+  yaEstaban: "Ya estaban importadas (pedidas de nuevo, p. ej. al reintentar)",
+  totalConfirmado: "Total confirmado en la base",
+  cuentaGuardada: "Cuenta guardada en la venta (no se cambia desde acá)",
   pendientes: (n: number, sync: boolean) =>
     `${n === 1 ? "Queda 1 comprobante" : `Quedan ${n} comprobantes`} de este ${sync ? "período" : "archivo"} sin importar (bloqueados por el Control o sin asiento).${sync ? " La sincronización sigue abierta: podés volver a importarlos." : " Podés volver a cargar el archivo para importarlos."}`,
   faltaAsientoInfo:
@@ -169,7 +172,7 @@ export function ImportManager({
   /** Ventas: progreso de la confirmación en tandas. */
   const [progreso, setProgreso] = useState<ProgresoTanda | null>(null);
   /** Ventas: una tanda falló (las anteriores quedaron importadas). */
-  const [parcial, setParcial] = useState<{ importadas: number; reparadas: number; yaImportadas: number; enParalelo: number; error: string; desde: number; hasta: number; total: number; restantes: string[] } | null>(null);
+  const [parcial, setParcial] = useState<{ importadas: number; reparadas: number; yaEstaban: number; yaImportadas: number; enParalelo: number; error: string; desde: number; hasta: number; total: number; restantes: string[] } | null>(null);
   /** Ventas: filas bloqueadas por el Control al confirmar (para el informe). */
   const [bloqueadasAlConfirmar, setBloqueadasAlConfirmar] = useState<{ fila: number; motivo: string }[]>([]);
 
@@ -258,7 +261,7 @@ export function ImportManager({
     if (source === "excel" && !file) return;
     if (source === "arca" && !sync) return;
     if (mesIncompleto.size > 0) return setError(MES_ANIO_MESSAGES.incompletoFilas);
-    if (kind === "ventas") return confirmarVentas(confirmables.map((r) => r.f.clave!), { importadas: 0, reparadas: 0, yaImportadas: 0, enParalelo: 0 });
+    if (kind === "ventas") return confirmarVentas(confirmables.map((r) => r.f.clave!), { importadas: 0, reparadas: 0, yaEstaban: 0, yaImportadas: 0, enParalelo: 0 });
     setError(null);
     setBusy("confirm");
     const res =
@@ -276,14 +279,19 @@ export function ImportManager({
    * Ventas (CC-F6-04b): manda las filas confirmables en tandas de `tandaTamano`, en secuencia. Cada tanda
    * es todo o nada en el servidor. Corta en la primera que falla y ofrece reintentar lo que falta.
    */
-  async function confirmarVentas(claves: string[], previo: { importadas: number; reparadas: number; yaImportadas: number; enParalelo: number }) {
+  async function confirmarVentas(claves: string[], previo: { importadas: number; reparadas: number; yaEstaban: number; yaImportadas: number; enParalelo: number }) {
     if (!preview || !ctx) return;
     setError(null);
     setParcial(null);
     setBusy("confirm");
     // Se mandan las cuentas efectivas (también la por defecto) para que el servidor use exactamente lo que se ve.
+    // «Falta asiento» (CC-F6-04b-FIX2): no se manda nada; el servidor usa solo lo guardado en la Venta.
     const ediciones: Record<string, Ediciones> = { ...edits };
     for (const r of rows) {
+      if (r.f.clave && r.f.estado === "falta_asiento") {
+        delete ediciones[r.f.clave];
+        continue;
+      }
       if (!r.f.clave || !claves.includes(r.f.clave) || !ctx.contable) continue;
       const c = cuentasDeFila(r.f, r.ed, ctx.contable);
       ediciones[r.f.clave] = { ...r.ed, ...(c.categoria ? { cuenta: c.categoria } : {}), ...(c.otrosTributos ? { cuentaOt: c.otrosTributos } : {}) };
@@ -301,6 +309,7 @@ export function ImportManager({
     const acumulado = {
       importadas: previo.importadas + r.importadas,
       reparadas: previo.reparadas + r.reparadas,
+      yaEstaban: previo.yaEstaban + r.yaEstaban,
       yaImportadas: previo.yaImportadas + r.yaImportadas,
       enParalelo: previo.enParalelo + r.enParalelo,
     };
@@ -312,6 +321,7 @@ export function ImportManager({
     setResult({
       importadas: acumulado.importadas,
       reparadas: acumulado.reparadas,
+      yaImportadas: acumulado.yaEstaban,
       omitidas: { yaImportadas: preview.resumen.yaImportadas + acumulado.yaImportadas, duplicadasEnArchivo: preview.resumen.duplicadas, enParalelo: acumulado.enParalelo },
       conError: preview.filas.filter((f) => f.estado === "error").map((f) => ({ fila: f.fila, motivo: f.error ?? "" })),
       proveedoresCreados: [],
@@ -359,6 +369,12 @@ export function ImportManager({
   const bloqueadas = kind === "ventas" ? nuevasFilas.filter((r) => r.control !== MENSAJES.ok) : [];
   const aImportar = kind === "ventas" ? confirmables.length : nuevas;
   const faltaAsiento = preview?.resumen.faltaAsiento ?? 0;
+  /** «código nombre» de una cuenta del Plan (incluidas las inactivas), para mostrar la guardada en una Venta. */
+  const cuentaGuardadaLabel = (id: string | null) => {
+    if (!id) return "Sin cuenta guardada";
+    const c = ctx?.contable?.plan.find((x) => x.id === id);
+    return c ? etiquetaCuenta(c) : "Cuenta inexistente";
+  };
   const cuentaOpts = ctx?.contable ? cuentasCategoriaVentas(ctx.contable.plan).map((c) => ({ value: c.id, label: etiquetaCuenta(c) })) : [];
   const cuentaOtOpts = ctx?.contable ? cuentasOtrosTributosVentas(ctx.contable.plan).map((c) => ({ value: c.id, label: etiquetaCuenta(c) })) : [];
 
@@ -396,6 +412,17 @@ export function ImportManager({
                 <li>
                   {TANDAS_UI_MESSAGES.reparadas}: <strong className="text-strong tabular-nums">{result.reparadas}</strong>
                 </li>
+              )}
+              {(result.yaImportadas ?? 0) > 0 && (
+                <>
+                  <li>
+                    {TANDAS_UI_MESSAGES.yaEstaban}: <strong className="text-strong tabular-nums">{result.yaImportadas}</strong>
+                  </li>
+                  <li>
+                    {TANDAS_UI_MESSAGES.totalConfirmado}:{" "}
+                    <strong className="text-strong tabular-nums">{result.importadas + (result.reparadas ?? 0) + (result.yaImportadas ?? 0)}</strong>
+                  </li>
+                </>
               )}
               <li>
                 Omitidas por duplicado:{" "}
@@ -578,7 +605,7 @@ export function ImportManager({
                 <CardTitle>{TANDAS_UI_MESSAGES.incompletaTitulo}</CardTitle>
               </CardHeader>
               <CardContent className="flex flex-col gap-3 text-sm">
-                <p className="text-strong">{TANDAS_UI_MESSAGES.importadas(parcial.importadas + parcial.reparadas)}</p>
+                <p className="text-strong">{TANDAS_UI_MESSAGES.importadas(parcial.importadas + parcial.reparadas + parcial.yaEstaban)}</p>
                 <InlineMessage tone="danger">{TANDAS_UI_MESSAGES.tandaFallida(parcial.desde, parcial.hasta, parcial.total, parcial.error)}</InlineMessage>
                 <p className="text-muted">{TANDAS_UI_MESSAGES.reintentoSeguro}</p>
                 <div className="flex flex-wrap gap-3">
@@ -678,23 +705,17 @@ export function ImportManager({
                             {ev.unidadNegocio ? ` · UN ${nombreDe(ctx.unidades, ev.unidadNegocio)}` : ""}
                           </TableCell>
                           <TableCell className="min-w-40">
-                            <div className="flex min-w-64 flex-col gap-2">
-                              <Select
-                                aria-label={`Categoría, ${filaLabel(f.fila)}`}
-                                value={ed.cuenta ?? f.ventaExistente?.cuenta ?? ctx.contable?.cuentaPorDefecto ?? ""}
-                                onChange={(e) => sel("cuenta")(e.target.value)}
-                                placeholder="Elegí una cuenta"
-                                options={cuentaOpts}
-                              />
+                            {/* CC-F6-04b-FIX2: solo lectura. La Venta ya existe y su asiento usa las cuentas guardadas. */}
+                            <div className="flex min-w-64 flex-col gap-1 text-sm" title={TANDAS_UI_MESSAGES.cuentaGuardada}>
+                              <span data-cuenta-guardada={`Categoría, ${filaLabel(f.fila)}`} className="text-strong">
+                                {cuentaGuardadaLabel(f.ventaExistente?.cuenta ?? null)}
+                              </span>
                               {f.importes.otros !== 0 && (
-                                <Select
-                                  aria-label={`Cuenta Otros Tributos, ${filaLabel(f.fila)}`}
-                                  value={ed.cuentaOt ?? f.ventaExistente?.cuentaOt ?? ""}
-                                  onChange={(e) => sel("cuentaOt")(e.target.value)}
-                                  placeholder="Elegí la cuenta de Otros Tributos"
-                                  options={cuentaOtOpts}
-                                />
+                                <span data-cuenta-guardada={`Cuenta Otros Tributos, ${filaLabel(f.fila)}`} className="text-strong">
+                                  {cuentaGuardadaLabel(f.ventaExistente?.cuentaOt ?? null)}
+                                </span>
                               )}
+                              <span className="text-xs text-muted">{TANDAS_UI_MESSAGES.cuentaGuardada}</span>
                             </div>
                           </TableCell>
                           <TableCell className="min-w-48 text-sm text-muted">{TANDAS_UI_MESSAGES.guardadoEnVenta}</TableCell>

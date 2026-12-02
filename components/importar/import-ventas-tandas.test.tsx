@@ -233,24 +233,52 @@ describe("Ventas · «Falta asiento» y lo que queda pendiente (CC-F6-04b-FIX)",
   const conPendientes = (importadas: number, extra: Record<string, unknown>) =>
     json(200, { ok: true, importadas, omitidas: { yaImportadas: 0, duplicadasEnArchivo: 0, enParalelo: 0 }, conError: [], proveedoresCreados: [], ...extra });
 
-  it("una fila «Falta asiento» se muestra con lo guardado, precarga la cuenta de la Venta, se confirma y se informa como reparada", async () => {
+  it("una fila «Falta asiento» muestra la cuenta guardada en SOLO LECTURA («código nombre»), se confirma sin mandar cuentas y se informa como reparada", async () => {
     const ventaExistente = { id: "recVENTA00000001", cuenta: id("4.2.1.01"), cuentaOt: null, proyecto: null, unidadNegocio: null, cliente: CLIENTE.id };
     const p = preview([fila(1, { estado: "falta_asiento", ventaExistente } as Partial<FilaBase>), fila(2)]);
     await abrir(p);
     expect(container.textContent).toContain("Falta asiento");
     expect(container.textContent).toContain(TANDAS_UI_MESSAGES.faltaAsientoInfo);
     expect(container.textContent).toContain("1 falta asiento");
-    expect(select("Categoría, fila 1")!.value).toBe(id("4.2.1.01")); // la de la Venta, no la por defecto
-    expect(select("Proyecto, fila 1")).toBeNull(); // Proyecto y UN no se editan
+    expect(select("Categoría, fila 1")).toBeNull(); // sin selector: no se puede cambiar
+    expect(select("Proyecto, fila 1")).toBeNull();
+    const guardada = container.querySelector('[data-cuenta-guardada="Categoría, fila 1"]');
+    const c = PLAN.find((x) => x.id === id("4.2.1.01"))!;
+    expect(guardada?.textContent).toBe(`${c.codigo} ${c.nombre}`);
+    expect(container.textContent).toContain(TANDAS_UI_MESSAGES.cuentaGuardada);
     expect(select("Categoría, fila 2")!.value).toBe(id("4.2.1.03"));
     fetchMock.mockReturnValueOnce(conPendientes(1, { reparadas: 1, pendientes: 0 }));
     await act(async () => button(/Importar 2 comprobantes/)!.click());
     await flush();
     expect(claves(1)).toEqual(["11|2|1|30111111118", "11|2|2|30111111118"]);
-    expect(ediciones(1)["11|2|1|30111111118"]).toEqual({ cuenta: id("4.2.1.01") });
+    expect(ediciones(1)["11|2|1|30111111118"]).toBeUndefined(); // el servidor usa solo lo guardado
     expect(container.textContent).toMatch(/Importadas: 1/);
     expect(container.textContent).toContain(`${TANDAS_UI_MESSAGES.reparadas}: 1`);
     expect(container.textContent).not.toContain("Quedan");
+  });
+
+  it("cuenta guardada inválida → la fila «Falta asiento» queda bloqueada con el Control de cuenta guardada", async () => {
+    const ventaExistente = { id: "recVENTA00000001", cuenta: id("5.1.1.01"), cuentaOt: null, proyecto: null, unidadNegocio: null, cliente: CLIENTE.id };
+    await abrir(preview([fila(1, { estado: "falta_asiento", ventaExistente } as Partial<FilaBase>), fila(2)]));
+    expect(container.textContent).toContain(CONTROL_VENTA_MESSAGES.cuentaGuardadaInvalida(CONTROL_VENTA_MESSAGES.cuentaNoPermitida));
+    expect(button(/Importar 1 comprobante/)).toBeDefined();
+  });
+
+  it("respuesta perdida: la tanda falla por red, Reintentar recibe «ya importadas» y la pantalla suma bien (importadas ahora + ya importadas)", async () => {
+    await abrir(preview([1, 2, 3, 4].map((n) => fila(n))), 2);
+    fetchMock.mockReturnValueOnce(ok(2));
+    fetchMock.mockReturnValueOnce(Promise.reject(new TypeError("Failed to fetch"))); // el servidor importó, la respuesta se perdió
+    await act(async () => button(/Importar 4 comprobantes/)!.click());
+    await flush();
+    expect(container.textContent).toContain(TANDAS_UI_MESSAGES.incompletaTitulo);
+    fetchMock.mockReturnValueOnce(conPendientes(0, { yaImportadas: 2, pendientes: 0 }));
+    await act(async () => button(/Reintentar 2 comprobantes/)!.click());
+    await flush();
+    expect(claves(3)).toEqual(["11|2|3|30111111118", "11|2|4|30111111118"]);
+    expect(container.textContent).toContain("Importación terminada");
+    expect(container.textContent).toMatch(/Importadas: 2/);
+    expect(container.textContent).toContain(`${TANDAS_UI_MESSAGES.yaEstaban}: 2`);
+    expect(container.textContent).toContain(`${TANDAS_UI_MESSAGES.totalConfirmado}: 4`);
   });
 
   it("la última tanda informa `pendientes` > 0 → aviso de que quedan comprobantes (no se da por terminada la sincronización)", async () => {

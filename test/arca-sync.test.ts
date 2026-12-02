@@ -179,10 +179,14 @@ describe("flujo Ventas: sincronizar → vista previa → importar", () => {
     expect(ventas.find((r) => r.fields[T.ventas.fields.numeroDesde] === 1)!.fields).toMatchObject({ [T.ventas.fields.impTotal]: 1210, [T.ventas.fields.totalIva]: 210, [T.ventas.fields.cliente]: [ids.cliente] });
     expect(log(s.json.syncId)).toMatchObject({ [S.estado]: "Importada", [S.importadas]: 2 });
 
-    // Replay: la misma confirmación otra vez → 409 sin escribir.
+    // Replay (CC-F6-04b-FIX2: reintento idempotente tras perder la respuesta): la misma confirmación otra
+    // vez → 200 con yaImportadas, sin escribir nada (ni el log, que ya está «Importada»).
+    const escriturasAntes = fake.calls.filter((c) => c.method !== "list").length;
     const again = await conf("ventas", { syncId: s.json.syncId, payload: p.json.payload, ediciones: {} });
-    expect(again).toMatchObject({ status: 409, json: { error: SYNC_MESSAGES.importada } });
+    expect(again).toMatchObject({ status: 200, json: { importadas: 0, reparadas: 0, yaImportadas: 2 } });
+    expect(fake.calls.filter((c) => c.method !== "list").length).toBe(escriturasAntes);
     expect(fake.rows(T.ventas.id)).toHaveLength(2);
+    expect(log(s.json.syncId)).toMatchObject({ [S.estado]: "Importada", [S.importadas]: 2 });
 
     // Re-sincronizar el mismo período → todo «Ya importada».
     afip.reset();
@@ -581,7 +585,7 @@ describe("CC-F5-04 · F-07: limpieza del inicio que pierde la carrera", () => {
 describe("CC-F5-04: el log no se puede marcar «Importada» después de importar", () => {
   beforeEach(() => loginAs(ids.admin));
 
-  it("la respuesta informa la importación (200 con aviso); el log se registra solo por ID; repetir la confirmación → 400 sin escribir nada", async () => {
+  it("la respuesta informa la importación (200 con aviso); el log se registra solo por ID; repetir la confirmación → 200 con yaImportadas sin escribir nada", async () => {
     const { syncId, payload } = await syncToPreview("ventas", ventasRows());
     fake.failWhen((call) => call.method === "update" && call.tableId === T.sincronizacionesArca.id && (call.payload as { fields: Record<string, unknown> }[])[0].fields[S.estado] === "Importada", new Error(`falla con ${CLAVE}`));
     consoleLines.length = 0;
@@ -592,10 +596,9 @@ describe("CC-F5-04: el log no se puede marcar «Importada» después de importar
     expect(line).toBe(`[arca] No se pudo actualizar el log de la sincronización {"id":"${syncId}"}`);
     expect(consoleLines.join("\n")).not.toContain(CLAVE);
     const before = fake.rows(T.ventas.id).length;
-    // Las Claves ya están importadas: no son elegibles (CC-F6-04b-FIX, B1).
+    // Las Claves ya están importadas: reintento idempotente (CC-F6-04b-FIX2) → 200, se saltean.
     const again = await conf("ventas", { syncId, payload, ediciones: {}, claves: [...nuevasPorSync.get(syncId)!] });
-    expect(again.status).toBe(400);
-    expect(again.json.error).toMatch(/no está entre los que se pueden importar/);
+    expect(again).toMatchObject({ status: 200, json: { importadas: 0, yaImportadas: 2 } });
     expect(fake.rows(T.ventas.id)).toHaveLength(before);
   });
 });
@@ -877,3 +880,30 @@ describe("CC-F6-04b-FIX: el log se cierra según la base, no según `final`", ()
   });
 });
 
+describe("CC-F6-04b-FIX2: reintento idempotente en la sincronización", () => {
+  beforeEach(() => loginAs(ids.admin));
+  const filas = (n: number) => Array.from({ length: n }, (_, i) => afipRow("ventas", { "Número Desde": String(i + 1), "Nro. Doc. Receptor": CUIT_CLIENTE }));
+  const clave = (n: number) => `11|2|${n}|${CUIT_CLIENTE}`;
+
+  it("se pierde la respuesta de la última tanda (log ya «Importada») → reenviarla da 200 con yaImportadas; si alguna clave todavía se importaría → 409", async () => {
+    const { syncId, payload } = await syncToPreview("ventas", filas(2));
+    expect((await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1), clave(2)] })).json).toMatchObject({ importadas: 2, pendientes: 0 });
+    expect(log(syncId)[S.estado]).toBe("Importada");
+    const antes = fake.calls.filter((c) => c.method !== "list").length;
+    expect(await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1), clave(2)] })).toMatchObject({ status: 200, json: { importadas: 0, yaImportadas: 2 } });
+    expect(fake.calls.filter((c) => c.method !== "list").length).toBe(antes);
+    // Una Venta se borró por fuera: ya no está «ya importada» → el log cerrado no acepta importarla.
+    fake.rows(T.ventas.id).splice(fake.rows(T.ventas.id).findIndex((v) => v.fields[T.ventas.fields.numeroDesde] === 2), 1);
+    expect(await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1), clave(2)] })).toMatchObject({ status: 409, json: { error: SYNC_MESSAGES.importada } });
+    expect(fake.calls.filter((c) => c.method !== "list").length).toBe(antes);
+  });
+
+  it("claves mezcladas (ya importada + inventada) → 400 sin escribir nada", async () => {
+    const { syncId, payload } = await syncToPreview("ventas", filas(2));
+    expect((await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1)] })).status).toBe(200);
+    const antes = fake.calls.filter((c) => c.method !== "list").length;
+    const r = await conf("ventas", { syncId, payload, ediciones: {}, claves: [clave(1), clave(99)] });
+    expect(r.status).toBe(400);
+    expect(fake.calls.filter((c) => c.method !== "list").length).toBe(antes);
+  });
+});

@@ -269,18 +269,27 @@ export async function confirmSync(kind: Kind, user: SessionUser, body: Record<st
   if (owner) return owner;
   const sync = rec!;
   if (sync.tipo !== kind) return fail(400, PAYLOAD_MESSAGES.otraSincronizacion);
-  if (sync.estado === "Importada") return fail(409, SYNC_MESSAGES.importada);
-  if (sync.estado !== "Lista para revisar") return fail(409, SYNC_MESSAGES.noLista);
+  // Ventas (CC-F6-04b-FIX2): un reintento después de perder la respuesta de la última tanda llega con el
+  // log ya «Importada»: se acepta si TODAS sus claves ya están en la base (200 con `yaImportadas`, sin
+  // escribir nada, ni el log); si alguna se importaría, 409 como siempre.
+  const reintentoCerrada = kind === "ventas" && sync.estado === "Importada";
+  if (sync.estado === "Importada" && !reintentoCerrada) return fail(409, SYNC_MESSAGES.importada);
+  if (sync.estado !== "Lista para revisar" && !reintentoCerrada) return fail(409, SYNC_MESSAGES.noLista);
 
   const verified = verifyPayload(getEnv().SESSION_SECRET, payload, { syncId, tabla: kind, userId: user.id }, now.getTime());
   if (!verified.ok) return fail(verified.status, verified.error);
 
   const adapted = adaptArcaRows(kind, verified.rows);
   if (!adapted.ok) return fail(400, adapted.error);
-  const result = await confirmSheet(kind, adapted.sheet, ediciones, "arca", adapted.invalidas, { actor: { email: user.email }, claves });
+  const result = await confirmSheet(kind, adapted.sheet, ediciones, "arca", adapted.invalidas, {
+    actor: { email: user.email },
+    claves,
+    ...(reintentoCerrada ? { soloYaImportadas: SYNC_MESSAGES.importada } : {}),
+  });
   if (!result.ok) return result;
 
   const { clavesArchivo, ...r } = result.data;
+  if (reintentoCerrada) return { ok: true, data: r };
   if (kind === "ventas") return { ok: true, data: await registrarTandaVentas(syncId, r, clavesArchivo) };
   await updateSyncQuiet(syncId, {
     estado: "Importada",

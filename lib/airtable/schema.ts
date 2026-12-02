@@ -406,6 +406,25 @@ export const TABLES = {
       asientos: "fldMRf1mzlH1WxOL2",
       /** Link inverso «Aplicaciones» (Aplicaciones.Compra, CC-F6-02a). Contable: solo Admin; nunca se lee, muestra ni escribe fuera de lib/contabilidad. */
       aplicaciones: "fldP0d0SCyfI7jdHb",
+      /**
+       * «Categoría cuenta» (CC-F6-05a, `setup:compras-contabilidad`): link → Plan de cuentas (rubro 5, 1.2.x o
+       * 1.1.4.02). Multi-link en Airtable: una o ninguna cuenta por regla de la app. Contable
+       * (CONTABLE_LINK_FIELDS): solo Admin; hoy nadie lo lee ni lo escribe fuera de lib/contabilidad (05b/05c).
+       */
+      categoriaCuenta: "fldSyxmBhB3qUwHH3",
+      /** «Forma de pago» (CC-F6-05a): link → Plan de cuentas (1.1.1.xx, 2.1.1.01 o 2.1.1.03). Igual que «Categoría cuenta». */
+      formaDePago: "fldTsK2hm64mNVwxt",
+      /** «Cuenta Otros Tributos» (CC-F6-05a): link → Plan de cuentas (1.1.3.xx). Igual que «Categoría cuenta». */
+      cuentaOtrosTributos: "fldmjar1XDraah8sG",
+      /**
+       * «Asignación» (CC-F6-05a): singleSelect, ver `choices.asignacion`. A quién se asigna la compra; nunca
+       * cambia el asiento. Sin valor en los registros existentes; reemplazará a «Imputar a socio» (F6-10).
+       * Solo Admin (RESTRICTED_FIELDS). Todavía no lo lee ni lo escribe ningún flujo.
+       */
+      asignacion: "fldBol0oq0Xak89IV",
+    },
+    choices: {
+      asignacion: ["Corporativo", "SK", "LR"],
     },
   },
 
@@ -702,6 +721,12 @@ export const TABLES = {
       ventasCategoria: "fldmR2WSVa16Ehcey",
       /** Link inverso de Ventas › «Cuenta Otros Tributos» (CC-F6-04a; lo creó Airtable). Contable, solo lectura; nunca se lee, muestra ni escribe fuera de lib/contabilidad. */
       ventasOtrosTributos: "fldiuf1Ro4RKMSape",
+      /** Link inverso de Compras › «Categoría cuenta» (CC-F6-05a; lo creó Airtable, se llama «Compras»). Contable, solo lectura; nunca se lee, muestra ni escribe fuera de lib/contabilidad. */
+      comprasCategoria: "fld2aXeqDJh94uSHE",
+      /** Link inverso de Compras › «Forma de pago» (CC-F6-05a; lo creó Airtable, se llama «Compras 2»). Igual que `comprasCategoria`. */
+      comprasFormaDePago: "fldVAl7RbyFs6XaMC",
+      /** Link inverso de Compras › «Cuenta Otros Tributos» (CC-F6-05a; lo creó Airtable, se llama «Compras 3»). Igual que `comprasCategoria`. */
+      comprasOtrosTributos: "fldL6tFATiyAs69ji",
     },
     choices: {
       tipo: ["Activo", "Pasivo", "PN", "Ingreso", "Egreso"],
@@ -948,6 +973,10 @@ export const CONTABLE_INVERSE_FIELDS = [
   // CC-F6-04a: los inversos en Plan de cuentas de los links contables de Ventas.
   TABLES.planDeCuentas.fields.ventasCategoria,
   TABLES.planDeCuentas.fields.ventasOtrosTributos,
+  // CC-F6-05a: los inversos en Plan de cuentas de los links contables de Compras.
+  TABLES.planDeCuentas.fields.comprasCategoria,
+  TABLES.planDeCuentas.fields.comprasFormaDePago,
+  TABLES.planDeCuentas.fields.comprasOtrosTributos,
 ] as const satisfies readonly FieldId[];
 
 /**
@@ -956,7 +985,14 @@ export const CONTABLE_INVERSE_FIELDS = [
  * RESTRICTED_FIELDS) y, como los inversos, ninguna pantalla, lista, exportación ni reporte existente los
  * lee ni los muestra (test/tablas-contables.test.ts).
  */
-export const CONTABLE_LINK_FIELDS = [TABLES.ventas.fields.categoriaCuenta, TABLES.ventas.fields.cuentaOtrosTributos] as const satisfies readonly FieldId[];
+export const CONTABLE_LINK_FIELDS = [
+  TABLES.ventas.fields.categoriaCuenta,
+  TABLES.ventas.fields.cuentaOtrosTributos,
+  // CC-F6-05a: los links contables de Compras (los escribirán F6-05b/05c).
+  TABLES.compras.fields.categoriaCuenta,
+  TABLES.compras.fields.formaDePago,
+  TABLES.compras.fields.cuentaOtrosTributos,
+] as const satisfies readonly FieldId[];
 
 /** Tablas contables de Fase 6: todos sus campos son solo Admin (CONTABLE_FIELDS). */
 export const CONTABLE_TABLES = ["planDeCuentas", "asientos", "lineasAsiento", "aplicaciones", "cierresMensuales"] as const satisfies readonly TableKey[];
@@ -994,6 +1030,8 @@ export const RESTRICTED_FIELDS: ReadonlySet<string> = new Set<FieldId>([
   ...CONTABLE_TABLES.flatMap((t) => Object.values(TABLES[t].fields) as FieldId[]),
   ...CONTABLE_INVERSE_FIELDS,
   ...CONTABLE_LINK_FIELDS,
+  /** Compras › «Asignación» (CC-F6-05a): solo Admin. */
+  TABLES.compras.fields.asignacion,
 ]);
 
 /**

@@ -22,6 +22,8 @@ export const CUENTAS_SISTEMA = {
   cajaB: "6.1.1.01",
   /** Caja y Bancos: todo el grupo, por prefijo (no protege cada cuenta del grupo). */
   cajaYBancosPrefijo: "1.1.1.",
+  /** Activo No Corriente (bienes de uso e intangibles): todo el grupo, por prefijo. Categoría posible de una Compra (CC-F6-05a). */
+  activoNoCorrientePrefijo: "1.2.",
   /** Diferencia de cambio (CC-F6-02b, lib/contabilidad/moneda.ts): ganancia y pérdida. */
   diferenciaDeCambioGanancia: "4.2.1.02",
   diferenciaDeCambioPerdida: "5.4.1.03",
@@ -46,7 +48,7 @@ function codigosDe(value: unknown): string[] {
 }
 
 /** Prefijos de grupo (terminan en punto): se buscan por «empieza con», no por código exacto. */
-export const PREFIJOS_SISTEMA: readonly string[] = [CUENTAS_SISTEMA.cajaYBancosPrefijo];
+export const PREFIJOS_SISTEMA: readonly string[] = [CUENTAS_SISTEMA.cajaYBancosPrefijo, CUENTAS_SISTEMA.activoNoCorrientePrefijo];
 
 /** Los códigos exactos del sistema, sin repetir y en orden de aparición. Son los protegidos en Maestros. */
 export const CODIGOS_SISTEMA: readonly string[] = [...new Set(codigosDe(CUENTAS_SISTEMA).filter((c) => !PREFIJOS_SISTEMA.includes(c)))];

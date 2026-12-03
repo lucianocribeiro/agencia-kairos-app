@@ -31,7 +31,7 @@ const confirmar = await import("@/app/api/admin/importar/[tabla]/confirmar/route
 const itemRoute = await import("@/app/api/admin/comprobantes/[tabla]/[id]/route");
 const { CONTROL_COMPRA_MESSAGES } = await import("@/lib/contabilidad/compras-importacion");
 const { COMPRAS_IMPORTACION_MESSAGES } = await import("@/lib/contabilidad/server/compras-importacion");
-const { GUARDA_ASIENTO_COMPRAS_05B, listComprobantes } = await import("@/lib/ventas-compras/server/comprobantes");
+const { listComprobantes } = await import("@/lib/ventas-compras/server/comprobantes");
 const { aComprobanteR } = await import("@/lib/reportes/normalizar");
 
 const T = TABLES;
@@ -490,7 +490,7 @@ describe("CC-F6-05b · «Imputar a socio» para los reportes viejos", () => {
   });
 });
 
-describe("CC-F6-05b · guardas temporales (GUARDA_ASIENTO_COMPRAS_05B, se sacan en CC-F6-05c)", () => {
+describe("CC-F6-05c · una Compra importada se edita y se borra (sin las guardas de CC-F6-05b)", () => {
   beforeEach(() => loginAs(ids.admin));
   const req = (method: string, id: string, body?: unknown) => {
     const cookie = cookieJar.get(SESSION_COOKIE)!;
@@ -509,23 +509,25 @@ describe("CC-F6-05b · guardas temporales (GUARDA_ASIENTO_COMPRAS_05B, se sacan 
     return porNumero(1)!.id;
   }
 
-  it("la guarda nombra exactamente las claves del asiento", () => {
-    expect(GUARDA_ASIENTO_COMPRAS_05B).toEqual({ clavesDelAsiento: ["cuenta", "cuentaOt", "formaDePago", "proveedor"], vinculosDelAsiento: ["proyecto", "unidadNegocio"] });
-  });
-
   it.each<[string, (id: string) => Record<string, unknown>]>([
     ["Categoría cuenta", () => ({ cuenta: cuentas["5.2.1.07"] })],
-    ["Cuenta OT", () => ({ cuentaOt: cuentas["1.1.3.81"] })],
     ["Forma de pago", () => ({ formaDePago: cuentas["2.1.1.03"] })],
-    ["Proveedor", () => ({ proveedor: ids.proveedor })],
     ["Proyecto", () => ({ proyecto: ids.proyecto })],
     ["UN", () => ({ unidadNegocio: ids.un })],
-  ])("PATCH de %s con asiento Vigente → 409 sin escribir", async (_n, body) => {
+  ])("PATCH de %s → 200 y el asiento se regenera (un solo Vigente)", async (_n, body) => {
     const id = await importada();
-    const antes = escrituras();
-    const r = await patch(id, body(id));
-    expect(r).toEqual({ status: 409, json: { error: COMPRAS_IMPORTACION_MESSAGES.edicionConAsiento } });
-    expect(escrituras()).toBe(antes);
+    const antes = vigentesDeCompra(fake, id)[0].id;
+    expect((await patch(id, body(id))).status).toBe(200);
+    expect(vigentesDeCompra(fake, id)).toHaveLength(1);
+    expect(vigentesDeCompra(fake, id)[0].id).not.toBe(antes);
+  });
+
+  it("el mismo Proveedor que ya tiene no es un cambio; una Cuenta OT sin Otros Tributos → 400", async () => {
+    const id = await importada();
+    const antes = vigentesDeCompra(fake, id)[0].id;
+    expect((await patch(id, { proveedor: ids.proveedor })).status).toBe(200);
+    expect((await patch(id, { cuentaOt: cuentas["1.1.3.81"] })).status).toBe(400);
+    expect(vigentesDeCompra(fake, id)[0].id).toBe(antes);
   });
 
   it("Asignación, Mes devengado y Observaciones siguen editables con asiento; la Asignación mantiene «Imputar a socio» coherente", async () => {
@@ -546,15 +548,14 @@ describe("CC-F6-05b · guardas temporales (GUARDA_ASIENTO_COMPRAS_05B, se sacan 
     expect((await patch(id, { proyecto: "" })).status).toBe(200);
   });
 
-  it("DELETE con asiento Vigente → 409; sin asiento → 200; sin poder leer → 503", async () => {
+  it("DELETE → 200: se borran el asiento y la Compra; sin poder leer → no se borra nada", async () => {
     const id = await importada();
-    expect(await del(id)).toEqual({ status: 409, json: { error: COMPRAS_IMPORTACION_MESSAGES.borradoConAsiento } });
-    expect(fake.rows(T.compras.id).map((c) => c.id)).toContain(id);
-    const vieja = fake.seed(T.compras.id, { [C.claveArca]: clave(50), [C.numeroDesde]: 50 });
-    expect((await del(vieja)).status).toBe(200);
+    expect((await del(id)).status).toBe(200);
+    expect(fake.rows(T.compras.id).map((c) => c.id)).not.toContain(id);
+    expect(fake.rows(A.id)).toHaveLength(0);
     const otra = fake.seed(T.compras.id, { [C.claveArca]: clave(51), [C.numeroDesde]: 51 });
-    fake.failWhen((call) => call.method === "list" && call.tableId === T.compras.id && ((call.options as { fields?: string[] } | undefined)?.fields ?? []).includes(C.asientos), new Error("caída"));
-    expect((await del(otra)).status).toBe(503);
+    fake.failWhen((call) => call.method === "list" && call.tableId === T.compras.id, new Error("caída"));
+    expect((await del(otra)).status).toBeGreaterThanOrEqual(500);
     expect(fake.rows(T.compras.id).map((c) => c.id)).toContain(otra);
   });
 

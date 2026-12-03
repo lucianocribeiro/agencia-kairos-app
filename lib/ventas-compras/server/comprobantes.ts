@@ -17,6 +17,7 @@ import {
   evaluarComprobante,
   filtrar,
   ordenar,
+  SIN_ASIGNACION,
   SIN_PROYECTO,
   totalizar,
   type ComprobanteGuardado,
@@ -29,7 +30,9 @@ import { evaluar } from "../rules";
 import { GUARD_MESSAGES, ventaDeFacturaEmitida } from "@/lib/factura/server/guards";
 import { enExclusivaDeOrigen, type Actor } from "@/lib/contabilidad/server/asientos";
 import { asientosVigentesDeVentas, borrarAsientosDeVenta, CAMPOS_CONTABLES_VENTA, contableDeVenta, editarVentaConAsiento, VENTAS_EDICION_MESSAGES } from "@/lib/contabilidad/server/ventas-edicion";
-import { camposAsignacionCompra, compraConAsientoVigente, COMPRAS_IMPORTACION_MESSAGES } from "@/lib/contabilidad/server/compras-importacion";
+import { esAsignacion } from "@/lib/contabilidad/compras-importacion";
+import { asientosVigentesDeCompras, borrarAsientosDeCompra, CAMPOS_CONTABLES_COMPRA, COMPRAS_EDICION_MESSAGES, contableDeCompra, editarCompraConAsiento } from "@/lib/contabilidad/server/compras-edicion";
+import { camposAsignacionCompra, cargarContextoContableCompras } from "@/lib/contabilidad/server/compras-importacion";
 import { cargarContextoContableVentas } from "@/lib/contabilidad/server/ventas-importacion";
 import { EDICION_KEYS, type Contexto, type Dato, type Ediciones, type Ref } from "../types";
 import { loadImportContext } from "./context";
@@ -51,6 +54,7 @@ export const COMPROBANTE_MESSAGES = {
   facturaEmitida: "Esta venta es de una factura emitida desde la app: no se puede borrar.",
   demasiados: "El período tiene más de 5.000 comprobantes. Elegí un rango de fechas más corto.",
   filtro: "El filtro no es válido.",
+  proveedor: "elegí un proveedor válido.",
   validacion: (motivo: string) => `Revisá los datos: ${motivo}`,
   formato: "Los datos no tienen el formato esperado.",
   error: "Ocurrió un error. Probá de nuevo.",
@@ -60,13 +64,12 @@ export const COMPROBANTE_MESSAGES = {
  * Claves que acepta la edición (allowlist de toRawValues: una clave que no está se IGNORA, como siempre).
  * Ventas no tiene socio; desde CC-F6-04c sí las cuentas (`cuenta` = «Categoría cuenta», `cuentaOt`):
  * cambiarlas regenera el asiento. Desde CC-F6-04d Ventas tampoco acepta `categoria`: la Categoría vieja
- * es de solo lectura en Ventas (también por la API). Compras, sin cuentas y con su Categoría.
+ * es de solo lectura en Ventas (también por la API). Compras (CC-F6-05c): las cuentas, la Forma de pago y el
+ * Proveedor regeneran el asiento; sigue aceptando Asignación, `socio` y la Categoría vieja (no van en el asiento).
  */
 export const COMPROBANTE_INPUT_KEYS: Record<Kind, readonly string[]> = {
   ventas: EDICION_KEYS.filter((k) => k !== "socio" && k !== "categoria" && k !== "formaDePago" && k !== "asignacion"),
-  // CC-F6-05b: Compras acepta «asignacion» (escribe Asignación e Imputar a socio, coherentes). Las cuentas, la
-  // Forma de pago, el Proyecto y la UN de una Compra con asiento son de CC-F6-05c (ver GUARDA_ASIENTO_COMPRAS_05B).
-  compras: EDICION_KEYS.filter((k) => k !== "cuenta" && k !== "cuentaOt" && k !== "formaDePago"),
+  compras: [...EDICION_KEYS, "proveedor"],
 };
 
 const fail = (status: 400 | 404 | 409 | 500 | 503, error: string): ServiceResult<never> => ({ ok: false, status, error });
@@ -75,8 +78,8 @@ const first = (v: unknown): string | null => (Array.isArray(v) && typeof v[0] ==
 function readFieldIds(kind: Kind): string[] {
   const F = TABLES[kind].fields as Record<string, string>;
   const extra = ["claveArca", "tipoComprobante", "mesDevengado", "proyecto", "unidadNegocio", "categoria", "observaciones", ...(kind === "compras" ? ["socio", "proveedor"] : ["cliente", "comprobantesEmitidos"])];
-  // Ventas (CC-F6-04c): también lo contable (cuentas y asientos), por el módulo de contabilidad.
-  return [...new Set([...COLUMNS[kind].map((c) => F[c.key]), ...extra.map((k) => F[k]), ...(kind === "ventas" ? CAMPOS_CONTABLES_VENTA : [])])];
+  // También lo contable (cuentas y asientos; Ventas CC-F6-04c, Compras CC-F6-05c), por los módulos de contabilidad.
+  return [...new Set([...COLUMNS[kind].map((c) => F[c.key]), ...extra.map((k) => F[k]), ...(kind === "ventas" ? CAMPOS_CONTABLES_VENTA : CAMPOS_CONTABLES_COMPRA)])];
 }
 
 /** Registro de Airtable (por ID de campo) → ComprobanteGuardado (por clave). */
@@ -100,6 +103,7 @@ export function toGuardado(kind: Kind, rec: { id: string; fields: Fields }): Com
     socio: kind === "compras" ? first(f[F.socio]) : null,
     observaciones: typeof f[F.observaciones] === "string" ? (f[F.observaciones] as string) : "",
     proveedor: kind === "compras" ? first(f[F.proveedor]) : null,
+    ...(kind === "compras" ? { asignacion: contableDeCompra(f).asignacion } : {}),
   };
 }
 
@@ -155,11 +159,12 @@ function parseQuery(kind: Kind, q: ListadoQuery, now: Date): { range: DateRange;
   for (const id of [q.contraparte, q.categoria]) if (id && !RECORD_ID_RE.test(id)) return { error: COMPROBANTE_MESSAGES.filtro };
   if (q.proyecto && q.proyecto !== SIN_PROYECTO && !RECORD_ID_RE.test(q.proyecto)) return { error: COMPROBANTE_MESSAGES.filtro };
   if (q.control && !CONTROL_FILTROS[kind].some((c) => c.value === q.control)) return { error: COMPROBANTE_MESSAGES.filtro };
+  if (q.asignacion && (kind !== "compras" || (q.asignacion !== SIN_ASIGNACION && !esAsignacion(q.asignacion)))) return { error: COMPROBANTE_MESSAGES.filtro };
   const pagina = q.pagina ?? 1;
   if (!Number.isInteger(pagina) || pagina < 1) return { error: COMPROBANTE_MESSAGES.filtro };
   return {
     range: resolved.range,
-    filtros: { mesDesde: q.mesDesde, mesHasta: q.mesHasta, contraparte: q.contraparte, proyecto: q.proyecto, categoria: q.categoria, control: q.control },
+    filtros: { mesDesde: q.mesDesde, mesHasta: q.mesHasta, contraparte: q.contraparte, proyecto: q.proyecto, categoria: q.categoria, control: q.control, asignacion: q.asignacion },
     pagina,
   };
 }
@@ -172,12 +177,14 @@ export async function listComprobantes(kind: Kind, q: ListadoQuery, now = new Da
   const parsed = parseQuery(kind, q, now);
   if ("error" in parsed) return fail(400, parsed.error);
   const { range, filtros, pagina } = parsed;
-  const [loaded, records, contable] = await Promise.all([
+  const [loaded, records, contable, contableCompras] = await Promise.all([
     loadRefs(kind),
     getAirtableClient().list(TABLES[kind].id, { fields: readFieldIds(kind), filterByFormula: fechaFormula(kind, range) }),
     kind === "ventas" ? cargarContextoContableVentas() : null,
+    kind === "compras" ? cargarContextoContableCompras() : null,
   ]);
   if (contable) loaded.ctx.contable = contable;
+  if (contableCompras) loaded.ctx.contableCompras = contableCompras;
   const enRango = records
     .map((r) => toGuardado(kind, r))
     .filter((c) => typeof c.datos.fecha === "string" && c.datos.fecha >= range.desde && c.datos.fecha <= range.hasta);
@@ -187,6 +194,7 @@ export async function listComprobantes(kind: Kind, q: ListadoQuery, now = new Da
   const page = Math.min(pagina, paginas);
   const enPagina = filas.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
   if (kind === "ventas") await agregarContable(enPagina, records, enRango, loaded);
+  else await agregarContableCompras(enPagina, records, enRango, loaded);
   return {
     ok: true,
     data: {
@@ -220,42 +228,40 @@ async function agregarContable(filas: FilaListado[], records: readonly { id: str
   }
 }
 
+/** Compras (CC-F6-05c, Admin): lo mismo que en Ventas, con la Forma de pago y la Asignación. */
+async function agregarContableCompras(filas: FilaListado[], records: readonly { id: string; fields: Fields }[], guardados: readonly ComprobanteGuardado[], loaded: Loaded): Promise<void> {
+  const porId = new Map(records.map((r) => [r.id, contableDeCompra(r.fields)]));
+  const vigentes = await asientosVigentesDeCompras(filas.map((f) => ({ id: f.id, vinculados: porId.get(f.id)?.vinculados ?? [] })));
+  const guardadoPorId = new Map(guardados.map((g) => [g.id, g]));
+  for (const f of filas) {
+    const c = porId.get(f.id);
+    const g = guardadoPorId.get(f.id);
+    if (!c || !g) continue;
+    const { fila } = aFila("compras", g, loaded.refs);
+    f.contableCompra = { cuenta: c.cuenta, cuentaOt: c.cuentaOt, formaDePago: c.formaDePago, asignacion: c.asignacion, asiento: vigentes.get(f.id) ?? null, signo: fila.signo, importes: fila.importes };
+  }
+}
+
 // ── Edición ─────────────────────────────────────────────────────────────────
 
 /**
- * Edita los campos editables (Mes devengado, Proyecto, UN, Categoría, Observaciones;
- * Compras también Imputar a socio; Ventas también las cuentas). Se escriben SOLO las claves que
+ * Edita los campos editables (Mes devengado, Proyecto, UN, Observaciones y las cuentas; Compras también
+ * Forma de pago, Proveedor, Asignación, Imputar a socio y la Categoría vieja). Se escriben SOLO las claves que
  * vinieron ("" vacía el campo y vuelve el valor por defecto); las demás quedan como están en la base.
  * Ventas: además se recalcula y escribe el link de Cliente con la regla efectiva,
- * sobre lo guardado con lo enviado encima; y si cambia algo del asiento (cuentas, Proyecto, UN o
- * Cliente) se regenera, bajo el candado del origen (CC-F6-04c, `editarVentaConAsiento`). Nunca se
- * escriben columnas ARCA ni campos calculados. Compras: dos ediciones del mismo campo a la vez, gana la última.
+ * sobre lo guardado con lo enviado encima. En las dos, si cambia algo del asiento se regenera, bajo el
+ * candado del origen (CC-F6-04c `editarVentaConAsiento`, CC-F6-05c `editarCompraConAsiento`). Nunca se
+ * escriben columnas ARCA ni campos calculados.
  * `actor`: quien edita («Creado por» del asiento nuevo).
  */
 export async function updateComprobante(kind: Kind, id: string, raw: RawValues, actor: Actor): Promise<ServiceResult<{ id: string; fila: FilaListado }>> {
   if (!RECORD_ID_RE.test(id)) return fail(404, COMPROBANTE_MESSAGES.noEncontrado);
-  // Ventas (CC-F6-04c) y Compras (CC-F6-05b): bajo el candado del origen del motor, así una edición no se
-  // cruza con la reparación de su asiento en esta instancia.
+  // Bajo el candado del origen del motor: edición, borrado y reparación del asiento van en fila en esta instancia.
   return enExclusivaDeOrigen({ tabla: kind, id }, () => actualizar(kind, id, raw, actor));
 }
 
-/**
- * Guarda TEMPORAL de CC-F6-05b — remove in CC-F6-05c (edición y borrado de Compras con regeneración del
- * asiento). Con un asiento Vigente, una Compra no cambia lo que va en su asiento: estas claves (si vienen) y
- * un Proyecto o UN distintos de los guardados → 409; borrarla → 409. La Asignación, el Mes devengado y las
- * Observaciones siguen editables (no van en el asiento). Sin poder leer el asiento → 503 (fail-closed).
- */
-export const GUARDA_ASIENTO_COMPRAS_05B = Object.freeze({
-  clavesDelAsiento: Object.freeze(["cuenta", "cuentaOt", "formaDePago", "proveedor"] as const),
-  vinculosDelAsiento: Object.freeze(["proyecto", "unidadNegocio"] as const),
-});
-
-/**
- * Las claves que el PATCH le pasa al servicio: las editables y, en Compras, las de la guarda temporal (que
- * nunca se escriben: con asiento Vigente → 409; sin asiento se ignoran, como siempre). Remove in CC-F6-05c.
- */
-export const clavesDePatch = (kind: Kind): readonly string[] =>
-  kind === "compras" ? [...COMPROBANTE_INPUT_KEYS.compras, ...GUARDA_ASIENTO_COMPRAS_05B.clavesDelAsiento] : COMPROBANTE_INPUT_KEYS.ventas;
+/** Lo que acepta la edición: las ediciones de la importación y, en Compras, el Proveedor. */
+type Pedido = Ediciones & { proveedor?: string };
 
 async function actualizar(kind: Kind, id: string, raw: RawValues, actor: Actor): Promise<ServiceResult<{ id: string; fila: FilaListado }>> {
   const F = TABLES[kind].fields as Record<string, string>;
@@ -263,42 +269,42 @@ async function actualizar(kind: Kind, id: string, raw: RawValues, actor: Actor):
   if (!record) return fail(404, COMPROBANTE_MESSAGES.noEncontrado);
   const stored = toGuardado(kind, record);
   const antes = kind === "ventas" ? contableDeVenta(record.fields) : null;
+  const antesCompra = kind === "compras" ? contableDeCompra(record.fields) : null;
 
-  const submitted: Ediciones = {};
+  const submitted: Pedido = {};
   for (const key of COMPROBANTE_INPUT_KEYS[kind]) {
     if (!(key in raw)) continue;
     const v = raw[key];
     if (typeof v !== "string") return fail(400, COMPROBANTE_MESSAGES.formato);
-    submitted[key as keyof Ediciones] = v.trim();
+    submitted[key as keyof Pedido] = v.trim();
   }
   // Una cuenta igual a la guardada no es un cambio (así guardar solo Observaciones no exige que la cuenta
   // guardada siga siendo válida; si cambia otra cosa del asiento, el Control la revisa igual).
   if (antes && submitted.cuenta === (antes.cuenta ?? "")) delete submitted.cuenta;
   if (antes && submitted.cuentaOt === (antes.cuentaOt ?? "")) delete submitted.cuentaOt;
-  if (kind === "compras") {
-    // GUARDA_ASIENTO_COMPRAS_05B (remove in CC-F6-05c).
-    const G = GUARDA_ASIENTO_COMPRAS_05B;
-    const tocaAsiento =
-      G.clavesDelAsiento.some((k) => k in raw) || G.vinculosDelAsiento.some((k) => k in submitted && (submitted[k] || null) !== (stored[k] ?? null));
-    if (tocaAsiento) {
-      const vigente = await compraConAsientoVigente(id);
-      if (vigente === null) return fail(503, COMPRAS_IMPORTACION_MESSAGES.asientoNoVerificado);
-      if (vigente) return fail(409, COMPRAS_IMPORTACION_MESSAGES.edicionConAsiento);
-    }
+  if (antesCompra) {
+    // Lo mismo en Compras (CC-F6-05c), también para la Forma de pago y el Proveedor.
+    if (submitted.cuenta === (antesCompra.cuenta ?? "")) delete submitted.cuenta;
+    if (submitted.cuentaOt === (antesCompra.cuentaOt ?? "")) delete submitted.cuentaOt;
+    if (submitted.formaDePago === (antesCompra.formaDePago ?? "")) delete submitted.formaDePago;
+    if (submitted.proveedor === (stored.proveedor ?? "")) delete submitted.proveedor;
   }
 
   const loaded = await loadRefs(kind);
   if (antes && (antes.cuenta || submitted.cuenta)) loaded.ctx.contable = await cargarContextoContableVentas();
+  if (antesCompra && (antesCompra.cuenta || submitted.cuenta || submitted.cuentaOt || submitted.formaDePago)) loaded.ctx.contableCompras = await cargarContextoContableCompras();
   const motivo = validarEdicion(kind, submitted, loaded.ctx, stored.proyecto);
   if (motivo) return fail(400, COMPROBANTE_MESSAGES.validacion(motivo));
+  if (submitted.proveedor && !loaded.refs.proveedores.has(submitted.proveedor)) return fail(400, COMPROBANTE_MESSAGES.validacion(COMPROBANTE_MESSAGES.proveedor));
 
-  const has = (k: keyof Ediciones) => k in submitted;
+  const has = (k: keyof Pedido) => k in submitted;
   const fields: Fields = {};
   if (has("mesDevengado")) fields[F.mesDevengado] = submitted.mesDevengado ? `${submitted.mesDevengado}-01` : null;
   if (has("proyecto")) fields[F.proyecto] = submitted.proyecto ? [submitted.proyecto] : [];
   if (has("unidadNegocio")) fields[F.unidadNegocio] = submitted.unidadNegocio ? [submitted.unidadNegocio] : [];
   if (has("categoria")) fields[F.categoria] = submitted.categoria ? [submitted.categoria] : [];
   if (has("observaciones")) fields[F.observaciones] = submitted.observaciones ? submitted.observaciones : null;
+  if (kind === "compras" && has("proveedor")) fields[F.proveedor] = submitted.proveedor ? [submitted.proveedor] : [];
   // Compras (CC-F6-05b): Asignación e «Imputar a socio» (legado) siempre coherentes.
   let socioNuevo: string | null | undefined;
   if (kind === "compras" && (has("asignacion") || has("socio"))) {
@@ -318,6 +324,8 @@ async function actualizar(kind: Kind, id: string, raw: RawValues, actor: Actor):
     ...(has("categoria") ? { categoria: submitted.categoria || null } : {}),
     ...(has("observaciones") ? { observaciones: submitted.observaciones ?? "" } : {}),
     ...(socioNuevo !== undefined ? { socio: socioNuevo } : {}),
+    ...(has("proveedor") ? { proveedor: submitted.proveedor || null } : {}),
+    ...(antesCompra && F.asignacion && typeof fields[F.asignacion] === "string" ? { asignacion: fields[F.asignacion] as string } : {}),
   };
   if (kind === "ventas") {
     // Cliente: regla efectiva (proyecto → CUIT único → ninguno), recalculada al guardar.
@@ -351,23 +359,46 @@ async function actualizar(kind: Kind, id: string, raw: RawValues, actor: Actor):
     if (!r.ok) return fail(r.status, r.error);
     return { ok: true, data: { id, fila: evaluarComprobante(kind, next, loaded.refs, loaded.ctx) } };
   }
-  if (Object.keys(fields).length === 0) return { ok: true, data: { id, fila: evaluarComprobante(kind, next, loaded.refs, loaded.ctx) } };
   const bad = invalidFieldIds(TABLES[kind].id, fields);
   if (bad.length > 0) {
     console.error("[comprobantes] Payload inválido (bug del servidor)", { tabla: kind, campos: bad });
     return fail(500, COMPROBANTE_MESSAGES.error);
   }
-  await getAirtableClient().update(TABLES[kind].id, [{ id, fields }], { returnFields: [] });
+  // Compras (CC-F6-05c). ¿Cambia algo que va en el asiento? Proyecto y UN efectivos (los de `evaluar`) y Proveedor.
+  const previo = aFila(kind, stored, loaded.refs);
+  const evAntes = evaluar(kind, previo.fila, previo.ed, loaded.ctx);
+  const despues = aFila(kind, next, loaded.refs);
+  const ev = evaluar(kind, despues.fila, despues.ed, loaded.ctx);
+  const cambiaVinculos = (evAntes.proyecto?.id ?? null) !== (ev.proyecto?.id ?? null) || evAntes.unidadNegocio !== ev.unidadNegocio || (stored.proveedor ?? null) !== (next.proveedor ?? null);
+  const r = await editarCompraConAsiento({
+    compraId: id,
+    campos: fields,
+    previos: previousOf(fields, record.fields),
+    antes: antesCompra!,
+    cuenta: submitted.cuenta,
+    cuentaOt: submitted.cuentaOt,
+    formaDePago: submitted.formaDePago,
+    cambiaVinculos,
+    datos: despues.fila.datos,
+    signo: despues.fila.signo,
+    importes: despues.fila.importes,
+    proyecto: next.proyecto ?? "",
+    unidadNegocio: next.unidadNegocio ?? "",
+    proveedor: next.proveedor ?? "",
+    ctx: loaded.ctx,
+    actor,
+  });
+  if (!r.ok) return fail(r.status, r.error);
   return { ok: true, data: { id, fila: evaluarComprobante(kind, next, loaded.refs, loaded.ctx) } };
 }
 
 // ── Borrado ─────────────────────────────────────────────────────────────────
 
 /**
- * Borra un comprobante. Un proveedor creado por una importación queda. Ventas (CC-F6-04c), bajo el
- * candado del origen: primero las guardas de factura emitida (sin tocar nada), después el asiento por el
- * motor (`borrarAsientosDeVenta`; si no se confirma, la Venta no se borra) y recién entonces la Venta,
- * verificada por ID. Nunca la Venta primero.
+ * Borra un comprobante. Un proveedor creado por una importación queda. Bajo el candado del origen: primero las
+ * guardas (Ventas: factura emitida, sin tocar nada), después el asiento por el motor
+ * (`borrarAsientosDeVenta` CC-F6-04c / `borrarAsientosDeCompra` CC-F6-05c; si no se confirma, el comprobante
+ * no se borra) y recién entonces el comprobante, verificado por ID. Nunca el comprobante primero.
  */
 export async function deleteComprobante(kind: Kind, id: string): Promise<ServiceResult<{ id: string }>> {
   if (!RECORD_ID_RE.test(id)) return fail(404, COMPROBANTE_MESSAGES.noEncontrado);
@@ -391,26 +422,21 @@ async function borrarComprobante(kind: Kind, id: string): Promise<ServiceResult<
       console.error("[comprobantes] No se pudo verificar Comprobantes emitidos antes de borrar", { id });
       return fail(503, GUARD_MESSAGES.noVerificado);
     }
-    // CC-F6-04c: el asiento primero, por el motor. Si no se confirma, la Venta queda como estaba.
-    const asientos = await borrarAsientosDeVenta(id);
-    if (!asientos.ok) return fail(asientos.status, asientos.error);
-    let quedan: string[];
-    try {
-      injectFault("borrar:ventas:venta");
-      quedan = await new Compensation().discardVerified(TABLES.ventas.id, [id], TABLES.ventas.fields.claveArca);
-    } catch {
-      quedan = [id];
-    }
-    if (quedan.length > 0) {
-      console.error("[comprobantes] ventas: no se pudo borrar la venta", { venta: id, asientosBorrados: asientos.borrados });
-      return fail(500, asientos.borrados.length > 0 ? VENTAS_EDICION_MESSAGES.ventaNoBorrada : COMPROBANTE_MESSAGES.error);
-    }
-    return { ok: true, data: { id } };
   }
-  // GUARDA_ASIENTO_COMPRAS_05B (remove in CC-F6-05c): una Compra con asiento Vigente no se borra.
-  const vigente = await compraConAsientoVigente(id);
-  if (vigente === null) return fail(503, COMPRAS_IMPORTACION_MESSAGES.asientoNoVerificado);
-  if (vigente) return fail(409, COMPRAS_IMPORTACION_MESSAGES.borradoConAsiento);
-  await getAirtableClient().delete(TABLES[kind].id, [id]);
+  // El asiento primero, por el motor. Si no se confirma, el comprobante queda como estaba.
+  const asientos = kind === "ventas" ? await borrarAsientosDeVenta(id) : await borrarAsientosDeCompra(id);
+  if (!asientos.ok) return fail(asientos.status, asientos.error);
+  let quedan: string[];
+  try {
+    injectFault(`borrar:${kind}:${kind === "ventas" ? "venta" : "compra"}`);
+    quedan = await new Compensation().discardVerified(TABLES[kind].id, [id], TABLES[kind].fields.claveArca);
+  } catch {
+    quedan = [id];
+  }
+  if (quedan.length > 0) {
+    console.error(`[comprobantes] ${kind}: no se pudo borrar la ${kind === "ventas" ? "venta" : "compra"}`, { [kind === "ventas" ? "venta" : "compra"]: id, asientosBorrados: asientos.borrados });
+    const noBorrado = kind === "ventas" ? VENTAS_EDICION_MESSAGES.ventaNoBorrada : COMPRAS_EDICION_MESSAGES.compraNoBorrada;
+    return fail(500, asientos.borrados.length > 0 ? noBorrado : COMPROBANTE_MESSAGES.error);
+  }
   return { ok: true, data: { id } };
 }

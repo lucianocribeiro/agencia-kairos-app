@@ -38,7 +38,18 @@ export interface ResultadoTanda {
   proveedoresCreados?: { nombre: string; cuit: string }[];
 }
 
-export type RespuestaTanda = { ok: true; data: ResultadoTanda } | { ok: false; error: string };
+/** `revertida`: el servidor respondió que la tanda quedó sin cambios o se revirtió entera (CC-F6-05c, `tandaRevertida`). */
+export type RespuestaTanda = { ok: true; data: ResultadoTanda } | { ok: false; error: string; revertida?: boolean };
+
+/** Comienzo del texto de un 503 de una reversión PARCIAL (quedaron comprobantes con un asiento ajeno). */
+export const REVERSION_PARCIAL = "Se deshizo la tanda salvo";
+
+/**
+ * ¿Se puede afirmar que no quedó nada de la tanda? Solo con un 503 del servidor (con su mensaje: «no se
+ * escribió nada» / «se revirtió») que no sea una reversión parcial. Un 500 («quedó incompleto»), un corte de
+ * red o cualquier otra respuesta no lo prueban: se muestra el mensaje tal cual.
+ */
+export const tandaRevertida = (status: number | undefined, error: string | undefined): boolean => status === 503 && typeof error === "string" && !error.includes(REVERSION_PARCIAL);
 
 export interface ProgresoTanda {
   /** 0-based. */
@@ -59,7 +70,7 @@ export interface ResumenTandas {
   yaImportadas: number;
   enParalelo: number;
   /** La primera tanda que falló (las siguientes no se mandaron); null si salieron todas. */
-  fallo: (ProgresoTanda & { error: string }) | null;
+  fallo: (ProgresoTanda & { error: string; revertida: boolean }) | null;
   /** Lo que falta mandar (desde la tanda que falló, inclusive): para reintentar. */
   pendientes: number;
   reparadas: number;
@@ -113,7 +124,7 @@ export async function confirmarEnTandas<T>(
       r = { ok: false, error: "No pudimos conectarnos. Revisá tu conexión y probá de nuevo." };
     }
     if (!r.ok) {
-      resumen.fallo = { ...progreso, error: r.error };
+      resumen.fallo = { ...progreso, error: r.error, revertida: r.revertida === true };
       resumen.restantes = tandas.slice(i).flat();
       resumen.pendientes = resumen.restantes.length;
       return resumen;

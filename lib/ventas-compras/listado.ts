@@ -4,6 +4,7 @@
  * `calcularImportes`), así la vista previa y las listas nunca difieren. Puro y
  * client-safe; el servidor arma los `ComprobanteGuardado` desde Airtable.
  */
+import type { ContableFilaCompra } from "@/lib/contabilidad/compras-importacion";
 import type { ContableFilaVenta } from "@/lib/contabilidad/ventas-importacion";
 
 import type { Kind } from "./columns";
@@ -27,6 +28,8 @@ export interface ComprobanteGuardado {
   observaciones: string;
   /** Solo Compras. */
   proveedor: string | null;
+  /** Solo Compras (CC-F6-05c): «Asignación» guardada. */
+  asignacion?: string | null;
 }
 
 export interface RefsListado {
@@ -89,8 +92,12 @@ export interface FilaListado {
   /** Lo guardado (para el formulario; "" = vacío → valor por defecto). */
   guardado: Required<Pick<Ediciones, "mesDevengado" | "proyecto" | "unidadNegocio" | "categoria" | "socio" | "observaciones">>;
   control: string;
+  /** Solo Compras: «Asignación» guardada, o null (CC-F6-05c). */
+  asignacion?: string | null;
   /** Solo Ventas, en la lista (Admin): cuentas, asiento Vigente y datos para el Control de la edición (CC-F6-04c). */
   contable?: ContableFilaVenta;
+  /** Solo Compras, en la lista (Admin): lo mismo, con la Forma de pago (CC-F6-05c). */
+  contableCompra?: ContableFilaCompra;
 }
 
 const refOf = (list: readonly Ref[] | readonly { id: string; nombre: string }[], id: string | null): Ref | null => {
@@ -116,6 +123,7 @@ export function evaluarComprobante(kind: Kind, c: ComprobanteGuardado, refs: Ref
     categoria: refOf(ctx.categorias, ev.categoria),
     socio: refOf(ctx.socios, ev.socio),
     observaciones: c.observaciones,
+    ...(kind === "compras" ? { asignacion: c.asignacion ?? null } : {}),
     guardado: {
       mesDevengado: ed.mesDevengado ?? "",
       proyecto: ed.proyecto ?? "",
@@ -131,6 +139,8 @@ export function evaluarComprobante(kind: Kind, c: ComprobanteGuardado, refs: Ref
 // ── Filtros y totales ───────────────────────────────────────────────────────
 
 export const SIN_PROYECTO = "sin";
+/** Filtro de Asignación (Compras, CC-F6-05c): las que no tienen ninguna guardada. */
+export const SIN_ASIGNACION = "sin";
 
 /** Filtro de Control: OK, «con observaciones» (cualquiera ≠ OK) o un mensaje puntual (clave de MENSAJES). */
 export const CONTROL_FILTROS: Record<Kind, { value: string; label: string }[]> = {
@@ -161,6 +171,8 @@ export interface FiltrosListado {
   categoria?: string | null;
   /** Valor de CONTROL_FILTROS. */
   control?: string | null;
+  /** Solo Compras: «Corporativo», «SK», «LR» o SIN_ASIGNACION (la guardada). */
+  asignacion?: string | null;
 }
 
 /** Filtros por valores efectivos (se aplican en código). La Fecha se filtra antes, en el servidor. */
@@ -174,6 +186,8 @@ export function filtrar(rows: readonly FilaListado[], f: FiltrosListado): FilaLi
     if (f.proyecto === SIN_PROYECTO && r.proyecto) return false;
     if (f.proyecto && f.proyecto !== SIN_PROYECTO && r.proyecto?.id !== f.proyecto) return false;
     if (f.categoria && r.categoria?.id !== f.categoria) return false;
+    if (f.asignacion === SIN_ASIGNACION && r.asignacion) return false;
+    if (f.asignacion && f.asignacion !== SIN_ASIGNACION && r.asignacion !== f.asignacion) return false;
     if (f.control === "ok" && r.control !== MENSAJES.ok) return false;
     if (f.control === "observaciones" && r.control === MENSAJES.ok) return false;
     if (controlMessage && r.control !== controlMessage) return false;

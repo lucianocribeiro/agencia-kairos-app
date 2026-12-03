@@ -12,8 +12,8 @@
  * Las cuentas salen SOLO de `cargarCuentasCompras` (lib/contabilidad/server/cuentas-compras.ts), el único
  * constructor de `CuentaCompra`: trae la marca Regularizadora (fail closed) y el nombre.
  */
-import { MENSAJES, type Evaluacion } from "@/lib/ventas-compras/rules";
-import type { Ediciones, FilaBase } from "@/lib/ventas-compras/types";
+import { evaluar, MENSAJES, type Evaluacion } from "@/lib/ventas-compras/rules";
+import type { Contexto, Dato, Ediciones, FilaBase, Importes } from "@/lib/ventas-compras/types";
 
 import {
   armarAsientoCompra,
@@ -46,7 +46,7 @@ export const CONTROL_COMPRA_MESSAGES = {
   socioDeAsignacion: (sigla: string) => `No hay un único socio con la sigla ${sigla} en Maestros › Socios`,
   /** «Falta asiento»: la cuenta guardada en la Compra ya no pasa los Controles. */
   cuentaGuardadaInvalida: (motivo: string) =>
-    `La cuenta guardada en la compra ya no es válida (${motivo}). Hay que corregirla desde la edición del comprobante en Comprobantes (disponible en un paso posterior).`,
+    `La cuenta guardada en la compra ya no es válida (${motivo}). Hay que corregirla desde la edición del comprobante en Comprobantes.`,
 } as const;
 
 /** Las opciones de «Asignación» (`TABLES.compras.choices.asignacion`), en el orden de la pantalla. */
@@ -183,4 +183,58 @@ export function controlCompra(fila: FilaBase, ed: Ediciones, ev: Evaluacion, con
   const r = armarAsientoCompra({ fila, ev, proveedor, categoria, otrosTributos, formaDePago }, contable.plan);
   if (!r.ok) return no(r.error);
   return { ok: true, asiento: r.asiento, categoria, otrosTributos, formaDePago, asignacion, socio: socio.socio };
+}
+
+// ── Edición desde Comprobantes (CC-F6-05c) ───────────────────────────────────
+
+/** Lo contable de una Compra en la lista de Comprobantes (solo Admin: la lista y su API son de Admin). */
+export interface ContableFilaCompra {
+  /** «Categoría cuenta» guardada (ID del Plan de cuentas), o null (Compra vieja: Categoría legado). */
+  cuenta: string | null;
+  cuentaOt: string | null;
+  formaDePago: string | null;
+  /** «Asignación» guardada, o null. */
+  asignacion: string | null;
+  /** ID del asiento Vigente (para «Ver asiento»), o null. */
+  asiento: string | null;
+  /** Para correr en el formulario el MISMO Control que el servidor: signo e importes. */
+  signo: number;
+  importes: Importes;
+}
+
+/** Lo que una edición deja en la Compra y va en su asiento ("" o null = vacío). */
+export interface EdicionContableCompra {
+  proyecto: string;
+  unidadNegocio: string;
+  cuenta: string;
+  cuentaOt: string;
+  formaDePago: string;
+  proveedor: string;
+}
+
+/**
+ * El Control de la edición de una Compra, el mismo en el formulario y en el servidor: `controlCompra` (los
+ * Controles y mensajes de la importación) sobre lo guardado con lo editado, SIN cuentas por defecto (lo vacío
+ * es vacío) y con el Proveedor elegido. La Asignación no se revisa: no va en el asiento. null = no hay asiento
+ * en juego (sin Categoría cuenta) o falta el contexto contable.
+ */
+export function controlEdicionCompra(datos: Record<string, Dato>, base: Pick<ContableFilaCompra, "signo" | "importes">, e: EdicionContableCompra, ctx: Contexto): ControlCompra | null {
+  const contable = ctx.contableCompras;
+  if (!has(e.cuenta) || !contable) return null;
+  const fila: FilaBase = {
+    fila: 0,
+    clave: null,
+    estado: "nueva",
+    error: null,
+    datos,
+    codigo: null,
+    signo: base.signo,
+    tipoComprobanteId: null,
+    importes: base.importes,
+    mesFecha: null,
+    clientePorCuit: null,
+    proveedor: null,
+  };
+  const ed: Ediciones = { proyecto: e.proyecto, unidadNegocio: e.unidadNegocio, cuenta: e.cuenta, cuentaOt: e.cuentaOt, formaDePago: e.formaDePago };
+  return controlCompra(fila, ed, evaluar("compras", fila, ed, ctx), { ...contable, cuentaPorDefecto: null, formaDePagoPorDefecto: null }, e.proveedor || null);
 }

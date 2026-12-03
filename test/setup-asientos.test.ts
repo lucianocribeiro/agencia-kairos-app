@@ -262,15 +262,86 @@ describe("setup-asientos · --verify", () => {
         expect(r.err).toContain("Compras con «Categoría cuenta» y sin asiento Vigente");
         expect(r.err).toContain("  - recCSIN0000000001 · Clave ARCA 11|2|1|30333333338");
         expect(r.err).toContain("  - recCANU0000000002 · Clave ARCA 11|2|2|30333333338");
-        expect(r.err).not.toContain("recCOK00000000003");
+        expect(r.err).not.toContain("  - recCOK00000000003");
         expect(r.err).not.toContain("recCVIEJA00000004");
       });
 
       it("todas con su Vigente o viejas sin cuenta → 0 y lo dice", async () => {
-        const compras = [compra("recCOK00000000003", "11|2|3|30333333338", true), compra("recCVIEJA00000004", "11|2|4|30333333338", false)];
-        const r = await run(fakeAirtable(fullBase(), fullParams(), { compras, asientos: [deCompra("recAOK", "Vigente", "recCOK00000000003")], lineas: lineas("recAOK") }), true);
+        const ok = compraConsistente();
+        const r = await run(fakeAirtable(fullBase(), fullParams(), { compras: [ok.compra, compra("recCVIEJA00000004", "11|2|4|30333333338", false)], asientos: [ok.asiento], lineas: ok.lineas, ...contextoCompra }), true);
+        expect(r.err).toBe("");
         expect(r.code).toBe(0);
-        expect(r.out).toContain("ninguna Compra con «Categoría cuenta» sin asiento Vigente");
+        expect(r.out).toContain("ninguna Compra con «Categoría cuenta» sin asiento Vigente y todas las que lo tienen coinciden con su asiento");
+      });
+
+      // CC-F6-05c: una Compra con su asiento COHERENTE (escrito a mano: Total 1.210, IVA 210, Neto 1.000).
+      const LF = TABLES.lineasAsiento.fields;
+      const PC = TABLES.planDeCuentas.fields;
+      const cuenta = (id: string, codigo: string, moneda = "ARS") => ({ id, createdTime: "2026-07-01T10:00:00.000Z", fields: { [PC.codigo]: codigo, [PC.imputable]: true, [PC.estado]: "Activa", [PC.moneda]: moneda } });
+      const contextoCompra = {
+        tipos: [
+          { id: "recTIPOFACTURA001", createdTime: "2026-07-01T10:00:00.000Z", fields: { [TABLES.tiposComprobante.fields.signo]: 1 } },
+          { id: "recTIPONOTACRED01", createdTime: "2026-07-01T10:00:00.000Z", fields: { [TABLES.tiposComprobante.fields.signo]: -1 } },
+        ],
+        proyectos: [{ id: "recPROYECTO000001", createdTime: "2026-07-01T10:00:00.000Z", fields: { [TABLES.proyectos.fields.unidadNegocio]: ["recUNDELPROYECT1"] } }],
+        plan: [cuenta("recCPROV000000001", "2.1.1.01", "Ambas"), cuenta("recCIVACRED000001", "1.1.3.01"), cuenta("recCGASTO00000001", "5.2.1.04"), cuenta("recCOTRA00000001", "5.2.1.07"), cuenta("recCCAJA00000001", "1.1.1.01")],
+      };
+      function compraConsistente(over: { compra?: Record<string, unknown>; lineas?: Record<number, Record<string, unknown>> } = {}) {
+        const c = {
+          id: "recCOK00000000003",
+          createdTime: "2026-07-01T10:00:00.000Z",
+          fields: {
+            [CF.claveArca]: "11|2|3|30333333338",
+            [CF.categoriaCuenta]: ["recCGASTO00000001"],
+            [CF.formaDePago]: ["recCPROV000000001"],
+            [CF.tipoComprobante]: ["recTIPOFACTURA001"],
+            [CF.fecha]: "2026-07-01",
+            [CF.moneda]: "$",
+            [CF.impTotal]: 1210,
+            [CF.totalIva]: 210,
+            [CF.proyecto]: ["recPROYECTO000001"],
+            [CF.proveedor]: ["recPROVEEDOR00001"],
+            ...over.compra,
+          },
+        };
+        const linea = (orden: number, cuentaId: string, debe: number, haber: number, extra: Record<string, unknown> = {}) => ({
+          id: `recLCOK${orden}`,
+          createdTime: "2026-07-01T10:00:00.000Z",
+          fields: { [LF.asiento]: ["recAOK"], [LF.orden]: orden, [LF.cuenta]: [cuentaId], [LF.debe]: debe, [LF.haber]: haber, [LF.monedaOriginal]: "ARS", [LF.importeMonedaOriginal]: debe || haber, [LF.tc]: 1, ...extra, ...(over.lineas?.[orden] ?? {}) },
+        });
+        return {
+          compra: c,
+          asiento: deCompra("recAOK", "Vigente", "recCOK00000000003"),
+          lineas: [
+            linea(1, "recCGASTO00000001", 1000, 0, { [LF.unidadNegocio]: ["recUNDELPROYECT1"], [LF.proyecto]: ["recPROYECTO000001"] }),
+            linea(2, "recCIVACRED000001", 210, 0),
+            linea(3, "recCPROV000000001", 0, 1210, { [LF.proveedor]: ["recPROVEEDOR00001"] }),
+          ],
+        };
+      }
+      const verificarCompra = (c: ReturnType<typeof compraConsistente>, plan = contextoCompra.plan) =>
+        run(fakeAirtable(fullBase(), fullParams(), { compras: [c.compra], asientos: [c.asiento], lineas: c.lineas, ...contextoCompra, plan }), true);
+
+      it.each<[string, Parameters<typeof compraConsistente>[0], string]>([
+        ["la compra cambió de cuenta y el asiento no", { compra: { [CF.categoriaCuenta]: ["recCOTRA00000001"] } }, "línea 1: Cuenta recCGASTO00000001 (la compra pide recCOTRA00000001)"],
+        ["cambió la Forma de pago (a Caja: sin Proveedor)", { compra: { [CF.formaDePago]: ["recCCAJA00000001"] } }, "línea 3: Cuenta recCPROV000000001 (la compra pide recCCAJA00000001); línea 3: Proveedor recPROVEEDOR00001 (la compra pide (vacío))"],
+        ["cambió el Proveedor", { compra: { [CF.proveedor]: ["recPROVEEDOR00002"] } }, "línea 3: Proveedor recPROVEEDOR00001 (la compra pide recPROVEEDOR00002)"],
+        ["cambió el Proyecto (y su UN)", { compra: { [CF.proyecto]: [] } }, "línea 1: UN recUNDELPROYECT1 (la compra pide (vacío)); línea 1: Proyecto recPROYECTO000001 (la compra pide (vacío))"],
+        ["un Debe alterado", { lineas: { 2: { [LF.debe]: 200 } } }, "línea 2: Debe 20000 (la compra pide 21000)"],
+        ["sin Forma de pago guardada", { compra: { [CF.formaDePago]: [] } }, "no se puede armar el asiento que corresponde a la compra: Falta forma de pago: elegí con qué se paga la compra."],
+      ])("CC-F6-05c: asiento que no coincide con su compra (%s) → 1 con los IDs; solo GET", async (_n, over, detalle) => {
+        const r = await verificarCompra(compraConsistente(over));
+        expect(r.code).toBe(1);
+        expect(r.writes).toEqual([]);
+        expect(r.err).toContain("Compras cuyo asiento Vigente no coincide con la compra");
+        expect(r.err).toContain(`  - compra recCOK00000000003 · Clave ARCA 11|2|3|30333333338 · asiento recAOK: ${detalle}`);
+      });
+
+      it("CC-F6-05c: una cuenta que después pasó a Inactiva o a pedir UN no es diferencia; una Nota de crédito con las líneas invertidas coincide", async () => {
+        const plan = contextoCompra.plan.map((p) => (p.id === "recCGASTO00000001" ? { ...p, fields: { ...p.fields, [PC.estado]: "Inactiva", [PC.requiereUn]: true, [PC.requiereProyecto]: true, [PC.imputable]: false } } : p));
+        expect((await verificarCompra(compraConsistente(), plan)).code).toBe(0);
+        const nc = compraConsistente({ compra: { [CF.tipoComprobante]: ["recTIPONOTACRED01"] }, lineas: { 1: { [LF.debe]: 0, [LF.haber]: 1000 }, 2: { [LF.debe]: 0, [LF.haber]: 210 }, 3: { [LF.debe]: 1210, [LF.haber]: 0 } } });
+        expect((await verificarCompra(nc)).code).toBe(0);
       });
     });
 
@@ -494,6 +565,12 @@ describe("CC-F6-04c · scripts/lib/ts-paths.mjs (Node real, como `npm run setup:
     ].join("\n");
     const salida = execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--import", "./scripts/lib/ts-paths.mjs", "--input-type=module", "-e", codigo], { cwd: ROOT, encoding: "utf8" });
     expect(salida.trim()).toBe('function ["tiene 0 líneas y la venta pide 1"]');
+  });
+
+  it("CC-F6-05c: Node real también carga el comparador de Compras", () => {
+    const codigo = 'const m = await import("./lib/contabilidad/verificar-compras.ts"); console.log(typeof m.diferenciasAsientoCompra, typeof m.lineasEsperadasCompra);';
+    const salida = execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--import", "./scripts/lib/ts-paths.mjs", "--input-type=module", "-e", codigo], { cwd: ROOT, encoding: "utf8" });
+    expect(salida.trim()).toBe("function function");
   });
 
   it("package.json corre setup:asientos con el hook", () => {

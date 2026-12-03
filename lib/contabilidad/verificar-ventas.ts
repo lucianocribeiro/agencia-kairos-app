@@ -87,9 +87,9 @@ export function diferenciasAsientoVenta(v: VentaGuardadaContable, guardadas: rea
  * Las diferencias entre las líneas esperadas (centavos, de `armarAsientoVenta`) y las guardadas (pesos),
  * por Orden. Vacío = coinciden. La usan `--verify` y la edición (para saber si el asiento está al día).
  */
-export function compararLineas(esperadas: readonly Linea[], guardadas: readonly LineaGuardada[]): string[] {
+export function compararLineas(esperadas: readonly Linea[], guardadas: readonly LineaGuardada[], comprobante: "venta" | "compra" = "venta"): string[] {
   const ordenadas = [...guardadas].sort((a, b) => (a.orden ?? Number.MAX_SAFE_INTEGER) - (b.orden ?? Number.MAX_SAFE_INTEGER));
-  if (ordenadas.length !== esperadas.length) return [`tiene ${ordenadas.length} líneas y la venta pide ${esperadas.length}`];
+  if (ordenadas.length !== esperadas.length) return [`tiene ${ordenadas.length} líneas y la ${comprobante} pide ${esperadas.length}`];
   const out: string[] = [];
   esperadas.forEach((e, i) => {
     const g = ordenadas[i];
@@ -106,7 +106,7 @@ export function compararLineas(esperadas: readonly Linea[], guardadas: readonly 
       ["Cliente", g.cliente, e.cliente],
       ["Proveedor", g.proveedor, e.proveedor],
     ];
-    for (const [campo, tiene, pide] of pares) if (texto(tiene) !== texto(pide)) out.push(`línea ${i + 1}: ${campo} ${texto(tiene)} (la venta pide ${texto(pide)})`);
+    for (const [campo, tiene, pide] of pares) if (texto(tiene) !== texto(pide)) out.push(`línea ${i + 1}: ${campo} ${texto(tiene)} (la ${comprobante} pide ${texto(pide)})`);
   });
   return out;
 }

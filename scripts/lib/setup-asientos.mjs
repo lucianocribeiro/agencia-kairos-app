@@ -18,6 +18,8 @@
  *   con algún Debe/Haber vacío o no numérico (nunca se toma como 0); un Vigente con Origen vacío o
  *   desconocido (CC-F6-02b-FIX3: fail-closed para todo registro activo).
  *   ✖ también: un Vigente con una línea que no cumple `lineaActivaValida` (CC-F6-02b-FIX4).
+ *   ✖ también: una Venta o Compra con «Categoría cuenta» sin Vigente (CC-F6-04b / 05b) o cuyo Vigente no
+ *   coincide con lo guardado en ella (CC-F6-04c / 05c).
  *   ⚠ aviso (→ 0): borradores huérfanos = todo asiento no Vigente y sin vincular de más de 10 minutos
  *   (Anulado, o con Estado vacío/inválido; ahí aparecen también los asientos anulados y CONSERVADOS
  *   para revisión manual), líneas sin asiento y
@@ -29,6 +31,8 @@
 import { detectarInconsistencias, hayErrores, ventasSinAsientoVigente } from "../../lib/contabilidad/integridad.ts";
 // CC-F6-04c: importa `armarAsientoVenta` (alias `@/` y sin extensión): lo resuelve scripts/lib/ts-paths.mjs (`--import`).
 import { diferenciasAsientoVenta } from "../../lib/contabilidad/verificar-ventas.ts";
+// CC-F6-05c: lo mismo para Compras (`armarAsientoCompra`).
+import { diferenciasAsientoCompra } from "../../lib/contabilidad/verificar-compras.ts";
 import { schemaTable } from "./schema-ids.mjs";
 
 export const UPDATE_SCHEMA_MESSAGE = "Actualizá schema.ts con estos IDs antes de usar la app.";
@@ -406,12 +410,25 @@ export async function revisarDatos(request, baseId, schemaSource, ahora) {
     .filter((r) => idsOf(r.fields?.[VF.comprobantesEmitidos]).length > 0 && idsOf(r.fields?.[VF.categoriaCuenta]).length === 0)
     .map((r) => ({ id: r.id, clave: typeof r.fields?.[VF.claveArca] === "string" ? r.fields[VF.claveArca] : "", conCuenta: true, facturas: idsOf(r.fields?.[VF.comprobantesEmitidos]) }));
   const facturasSinAsiento = ventasSinAsientoVigente(deFactura, asientos).map((v) => ({ id: v.id, clave: v.clave, facturas: v.facturas }));
-  const ventasDescuadradas = await ventasQueNoCoinciden(request, baseId, schemaSource, registrosVentas, asientos, lineas, DATOS);
+  const referencias = referenciasContables(request, baseId, schemaSource);
+  const ventasDescuadradas = await ventasQueNoCoinciden(referencias, schemaSource, registrosVentas, asientos, lineas, DATOS);
   // CC-F6-05b: Compras de la importación con asiento («Categoría cuenta») sin asiento Vigente. Las viejas
   // (sin «Categoría cuenta») nunca cuentan. Misma regla que Ventas, con el link «Compra» del asiento.
   const CT = schemaTable("compras", schemaSource);
   const CF = CT.fields;
-  const compras = (await readRecords(request, baseId, CT.id, [CF.claveArca, CF.categoriaCuenta])).map((r) => ({
+  const DATOS_COMPRA = ["fecha", "tipo", "puntoVenta", "numeroDesde", "denominacionEmisor", "moneda", "tipoCambio", "impTotal", "totalIva", "otrosTributos"];
+  const registrosCompras = await readRecords(request, baseId, CT.id, [
+    CF.claveArca,
+    CF.categoriaCuenta,
+    CF.formaDePago,
+    CF.cuentaOtrosTributos,
+    CF.tipoComprobante,
+    CF.proyecto,
+    CF.unidadNegocio,
+    CF.proveedor,
+    ...DATOS_COMPRA.map((k) => CF[k]),
+  ]);
+  const compras = registrosCompras.map((r) => ({
     id: r.id,
     clave: typeof r.fields?.[CF.claveArca] === "string" ? r.fields[CF.claveArca] : "",
     conCuenta: idsOf(r.fields?.[CF.categoriaCuenta]).length > 0,
@@ -420,7 +437,35 @@ export async function revisarDatos(request, baseId, schemaSource, ahora) {
     compras,
     asientos.map((a) => ({ estado: a.estado, venta: a.compra })),
   ).map((c) => ({ id: c.id, clave: c.clave }));
-  return { ...detectarInconsistencias(asientos, lineas, ahora), ventasSinAsiento, facturasSinAsiento, ventasDescuadradas, comprasSinAsiento, asientos: asientos.length, lineas: lineas.length };
+  const comprasDescuadradas = await comprasQueNoCoinciden(referencias, schemaSource, registrosCompras, asientos, lineas, DATOS_COMPRA);
+  return { ...detectarInconsistencias(asientos, lineas, ahora), ventasSinAsiento, facturasSinAsiento, ventasDescuadradas, comprasSinAsiento, comprasDescuadradas, asientos: asientos.length, lineas: lineas.length };
+}
+
+/**
+ * Lo que se necesita para volver a armar un asiento desde su comprobante: signo por Tipo, UN por Proyecto y el
+ * Plan de cuentas. Se lee una sola vez (y solo si algún comprobante tiene «Categoría cuenta»).
+ */
+function referenciasContables(request, baseId, schemaSource) {
+  let leidas;
+  return () =>
+    (leidas ??= (async () => {
+      const TC = schemaTable("tiposComprobante", schemaSource);
+      const PR = schemaTable("proyectos", schemaSource);
+      const PC = schemaTable("planDeCuentas", schemaSource);
+      const signos = new Map((await readRecords(request, baseId, TC.id, [TC.fields.signo])).map((r) => [r.id, typeof r.fields?.[TC.fields.signo] === "number" ? r.fields[TC.fields.signo] : 0]));
+      const unDeProyecto = new Map((await readRecords(request, baseId, PR.id, [PR.fields.unidadNegocio])).map((r) => [r.id, idsOf(r.fields?.[PR.fields.unidadNegocio])[0] ?? null]));
+      const P = PC.fields;
+      const cuentas = (await readRecords(request, baseId, PC.id, [P.codigo, P.imputable, P.estado, P.moneda, P.requiereUn, P.requiereProyecto])).map((r) => ({
+        id: r.id,
+        codigo: typeof r.fields?.[P.codigo] === "string" ? r.fields[P.codigo].trim() : "",
+        imputable: r.fields?.[P.imputable] === true,
+        estado: r.fields?.[P.estado] === "Activa" ? "Activa" : "Inactiva",
+        moneda: typeof r.fields?.[P.moneda] === "string" ? r.fields[P.moneda] : "ARS",
+        requiereUN: r.fields?.[P.requiereUn] === true,
+        requiereProyecto: r.fields?.[P.requiereProyecto] === true,
+      }));
+      return { signos, unDeProyecto, cuentas };
+    })());
 }
 
 /**
@@ -429,25 +474,11 @@ export async function revisarDatos(request, baseId, schemaSource, ahora) {
  * detecta una edición a medias. Las que tienen 0 o más de un Vigente ya las marcan los otros chequeos.
  * Solo lee (Tipos de comprobante, Proyectos y Plan de cuentas, con el mismo ritmo de pedidos).
  */
-async function ventasQueNoCoinciden(request, baseId, schemaSource, registrosVentas, asientos, lineas, DATOS) {
+async function ventasQueNoCoinciden(referencias, schemaSource, registrosVentas, asientos, lineas, DATOS) {
   const VF = schemaTable("ventas", schemaSource).fields;
   const conCuenta = registrosVentas.filter((r) => idsOf(r.fields?.[VF.categoriaCuenta]).length > 0);
   if (conCuenta.length === 0) return [];
-  const TC = schemaTable("tiposComprobante", schemaSource);
-  const PR = schemaTable("proyectos", schemaSource);
-  const PC = schemaTable("planDeCuentas", schemaSource);
-  const signos = new Map((await readRecords(request, baseId, TC.id, [TC.fields.signo])).map((r) => [r.id, typeof r.fields?.[TC.fields.signo] === "number" ? r.fields[TC.fields.signo] : 0]));
-  const unDeProyecto = new Map((await readRecords(request, baseId, PR.id, [PR.fields.unidadNegocio])).map((r) => [r.id, idsOf(r.fields?.[PR.fields.unidadNegocio])[0] ?? null]));
-  const P = PC.fields;
-  const cuentas = (await readRecords(request, baseId, PC.id, [P.codigo, P.imputable, P.estado, P.moneda, P.requiereUn, P.requiereProyecto])).map((r) => ({
-    id: r.id,
-    codigo: typeof r.fields?.[P.codigo] === "string" ? r.fields[P.codigo].trim() : "",
-    imputable: r.fields?.[P.imputable] === true,
-    estado: r.fields?.[P.estado] === "Activa" ? "Activa" : "Inactiva",
-    moneda: typeof r.fields?.[P.moneda] === "string" ? r.fields[P.moneda] : "ARS",
-    requiereUN: r.fields?.[P.requiereUn] === true,
-    requiereProyecto: r.fields?.[P.requiereProyecto] === true,
-  }));
+  const { signos, unDeProyecto, cuentas } = await referencias();
   const porAsiento = new Map();
   for (const l of lineas) for (const a of l.asiento) porAsiento.set(a, [...(porAsiento.get(a) ?? []), l]);
   const out = [];
@@ -469,6 +500,41 @@ async function ventasQueNoCoinciden(request, baseId, schemaSource, registrosVent
     };
     const diferencias = diferenciasAsientoVenta(venta, porAsiento.get(vigentes[0].id) ?? [], cuentas);
     if (diferencias.length > 0) out.push({ id: r.id, clave: typeof f[VF.claveArca] === "string" ? f[VF.claveArca] : "", asiento: vigentes[0].id, diferencias });
+  }
+  return out;
+}
+
+/**
+ * CC-F6-05c: lo mismo para Compras (`diferenciasAsientoCompra`, `armarAsientoCompra`). Las Compras viejas
+ * (sin «Categoría cuenta») se saltean. Solo lee.
+ */
+async function comprasQueNoCoinciden(referencias, schemaSource, registrosCompras, asientos, lineas, DATOS) {
+  const CF = schemaTable("compras", schemaSource).fields;
+  const conCuenta = registrosCompras.filter((r) => idsOf(r.fields?.[CF.categoriaCuenta]).length > 0);
+  if (conCuenta.length === 0) return [];
+  const { signos, unDeProyecto, cuentas } = await referencias();
+  const porAsiento = new Map();
+  for (const l of lineas) for (const a of l.asiento) porAsiento.set(a, [...(porAsiento.get(a) ?? []), l]);
+  const out = [];
+  for (const r of conCuenta) {
+    const vigentes = asientos.filter((a) => a.estado === "Vigente" && a.compra.includes(r.id));
+    if (vigentes.length !== 1) continue;
+    const f = r.fields ?? {};
+    const proyecto = idsOf(f[CF.proyecto])[0] ?? null;
+    const datos = Object.fromEntries(DATOS.map((k) => [k, typeof f[CF[k]] === "string" || typeof f[CF[k]] === "number" ? f[CF[k]] : null]));
+    const compra = {
+      id: r.id,
+      datos,
+      signo: signos.get(idsOf(f[CF.tipoComprobante])[0]) ?? 0,
+      cuenta: idsOf(f[CF.categoriaCuenta])[0],
+      cuentaOt: idsOf(f[CF.cuentaOtrosTributos])[0] ?? null,
+      formaDePago: idsOf(f[CF.formaDePago])[0] ?? null,
+      proyecto,
+      unidadNegocio: idsOf(f[CF.unidadNegocio])[0] ?? (proyecto ? (unDeProyecto.get(proyecto) ?? null) : null),
+      proveedor: idsOf(f[CF.proveedor])[0] ?? null,
+    };
+    const diferencias = diferenciasAsientoCompra(compra, porAsiento.get(vigentes[0].id) ?? [], cuentas);
+    if (diferencias.length > 0) out.push({ id: r.id, clave: typeof f[CF.claveArca] === "string" ? f[CF.claveArca] : "", asiento: vigentes[0].id, diferencias });
   }
   return out;
 }
@@ -596,7 +662,7 @@ export async function setupAsientos({
   for (const id of datos.lineasSueltas) log(`⚠ Línea de asiento sin asiento: ${id}`);
   for (const id of datos.lineasColgadas) log(`⚠ Línea de asiento que apunta a un asiento que no existe: ${id}`);
   const comprasSinAsiento = datos.comprasSinAsiento ?? [];
-  if (hayErrores(datos) || datos.ventasSinAsiento.length > 0 || datos.facturasSinAsiento.length > 0 || datos.ventasDescuadradas.length > 0 || comprasSinAsiento.length > 0) {
+  if (hayErrores(datos) || datos.ventasSinAsiento.length > 0 || datos.facturasSinAsiento.length > 0 || datos.ventasDescuadradas.length > 0 || datos.comprasDescuadradas.length > 0 || comprasSinAsiento.length > 0) {
     if (datos.facturasSinAsiento.length > 0) {
       error(`✖ Ventas de una Factura A emitida sin asiento Vigente (falta la cuenta; un Admin la elige en Ventas › editar, o «Completar registro» con la «Cuenta de ingresos por defecto»):`);
       for (const v of datos.facturasSinAsiento) error(`  - ${v.id} · Clave ARCA ${v.clave || "(vacía)"} · factura ${v.facturas.join(", ")}`);
@@ -605,12 +671,16 @@ export async function setupAsientos({
       error(`✖ Ventas cuyo asiento Vigente no coincide con la venta (una edición que quedó a medias o un cambio a mano; guardar de nuevo la venta en Comprobantes regenera el asiento):`);
       for (const v of datos.ventasDescuadradas) error(`  - venta ${v.id} · Clave ARCA ${v.clave || "(vacía)"} · asiento ${v.asiento}: ${v.diferencias.join("; ")}`);
     }
+    if (datos.comprasDescuadradas.length > 0) {
+      error(`✖ Compras cuyo asiento Vigente no coincide con la compra (una edición que quedó a medias o un cambio a mano; guardar de nuevo la compra en Comprobantes regenera el asiento):`);
+      for (const c of datos.comprasDescuadradas) error(`  - compra ${c.id} · Clave ARCA ${c.clave || "(vacía)"} · asiento ${c.asiento}: ${c.diferencias.join("; ")}`);
+    }
     if (datos.ventasSinAsiento.length > 0) {
       error(`✖ Ventas con «Categoría cuenta» y sin asiento Vigente (una importación que no terminó; reimportar el archivo las muestra «Falta asiento» y las repara):`);
       for (const v of datos.ventasSinAsiento) error(`  - ${v.id} · Clave ARCA ${v.clave || "(vacía)"}`);
     }
     if (comprasSinAsiento.length > 0) {
-      error(`✖ Compras con «Categoría cuenta» y sin asiento Vigente (una importación que no terminó; reimportar el archivo las muestra «Falta asiento» y las repara):`);
+      error(`✖ Compras con «Categoría cuenta» y sin asiento Vigente (una importación o un borrado que no terminó; reimportar el archivo las muestra «Falta asiento» y las repara, o se guardan en Comprobantes):`);
       for (const c of comprasSinAsiento) error(`  - ${c.id} · Clave ARCA ${c.clave || "(vacía)"}`);
     }
     if (datos.duplicados.length > 0) {
@@ -626,6 +696,6 @@ export async function setupAsientos({
     return 1;
   }
   const avisos = datos.borradores.length + datos.lineasSueltas.length + datos.lineasColgadas.length;
-  log(`✔ Datos: ${datos.asientos} asientos y ${datos.lineas} líneas; ningún origen con más de un asiento Vigente, todos los Vigentes con origen, 2 o más líneas y Debe = Haber, ninguna Venta con «Categoría cuenta» o de una Factura A sin asiento Vigente y todas las que lo tienen coinciden con su asiento; ninguna Compra con «Categoría cuenta» sin asiento Vigente${avisos > 0 ? " (hay avisos arriba)" : ""}.`);
+  log(`✔ Datos: ${datos.asientos} asientos y ${datos.lineas} líneas; ningún origen con más de un asiento Vigente, todos los Vigentes con origen, 2 o más líneas y Debe = Haber, ninguna Venta con «Categoría cuenta» o de una Factura A sin asiento Vigente y todas las que lo tienen coinciden con su asiento; ninguna Compra con «Categoría cuenta» sin asiento Vigente y todas las que lo tienen coinciden con su asiento${avisos > 0 ? " (hay avisos arriba)" : ""}.`);
   return 0;
 }

@@ -13,7 +13,7 @@ export const maxDuration = 300;
 /**
  * GET /api/admin/comprobantes/:tabla (ventas | compras) · lista filtrada con totales.
  * Query: desde, hasta (AAAA-MM-DD; sin fechas = año actual), mesDesde, mesHasta (AAAA-MM),
- * contraparte, proyecto (ID o "sin"), categoria, control, pagina.
+ * contraparte, proyecto (ID o "sin"), categoria, control, asignacion (solo Compras; "sin" = sin Asignación), pagina.
  */
 export const GET = adminRoute<Context>(async (request, _user, { params }) => {
   const { tabla } = await params;
@@ -31,6 +31,7 @@ export const GET = adminRoute<Context>(async (request, _user, { params }) => {
       proyecto: get("proyecto"),
       categoria: get("categoria"),
       control: get("control"),
+      asignacion: get("asignacion"),
       pagina: pagina === null ? null : /^\d{1,6}$/.test(pagina) ? Number(pagina) : -1,
     }),
   );

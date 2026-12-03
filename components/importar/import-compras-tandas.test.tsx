@@ -247,12 +247,26 @@ describe("Compras · candado por CUIT ocupado (CC-F6-05b-FIX2)", () => {
     fetchMock.mockReturnValueOnce(json(503, { error: ocupado }));
     await act(async () => button(/Importar 1 comprobante/)!.click());
     await flush();
-    expect(container.textContent).toContain(ocupado);
+    expect(container.textContent).toContain(`se revirtió entera (ninguno de esos quedó importado): ${ocupado}`);
     fetchMock.mockReturnValueOnce(ok(1, { pendientes: 0 }));
     await act(async () => button(/Reintentar 1 comprobante/)!.click());
     await flush();
     expect(claves(2)).toEqual([CLAVE(1)]);
     expect(container.textContent).toContain("Importación terminada");
+  });
+});
+
+describe("Compras · la tarjeta de la tanda fallida con un 500 de compensación (CC-F6-05c)", () => {
+  it("no afirma que se revirtió: muestra el mensaje del servidor tal cual y ofrece Reintentar", async () => {
+    const incompleto = "El cambio quedó incompleto. Avisá a un administrador. Proveedores nuevos que no se pudieron borrar: recPROV0000000000Z (CUIT 27444444448).";
+    await abrir(preview([fila(1)]));
+    fetchMock.mockReturnValueOnce(json(500, { error: incompleto }));
+    await act(async () => button(/Importar 1 comprobante/)!.click());
+    await flush();
+    expect(container.textContent).toContain(TANDAS_UI_MESSAGES.tandaConError(1, 1, 1));
+    expect(container.textContent).toContain(incompleto);
+    expect(container.textContent).not.toContain("se revirtió entera");
+    expect(button(/Reintentar 1 comprobante/)).toBeDefined();
   });
 });
 

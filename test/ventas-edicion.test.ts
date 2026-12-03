@@ -178,13 +178,12 @@ async function conAsiento(over: Record<string, unknown> = {}, cuenta = "4.2.1.03
 }
 
 describe("CC-F6-04c · las guardas temporales ya no están", () => {
-  it("ni la constante ni sus mensajes; Ventas acepta las cuentas en la edición y Compras no", async () => {
+  it("ni la constante ni sus mensajes; Ventas acepta las cuentas en la edición", async () => {
     const mod = await import("@/lib/ventas-compras/server/comprobantes");
     expect("GUARDA_ASIENTO_VENTAS_04B" in mod).toBe(false);
     expect(Object.keys(COMPROBANTE_MESSAGES)).not.toContain("asientoEdicion");
     expect(Object.keys(COMPROBANTE_MESSAGES)).not.toContain("asientoBorrado");
     expect(COMPROBANTE_INPUT_KEYS.ventas).toEqual(expect.arrayContaining(["cuenta", "cuentaOt"]));
-    expect(COMPROBANTE_INPUT_KEYS.compras).not.toContain("cuenta");
   });
 });
 

@@ -214,7 +214,7 @@ describe("Ventas · confirmación en tandas (CC-F6-04b)", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3); // la tanda 3 no se mandó
     expect(container.textContent).toContain(TANDAS_UI_MESSAGES.incompletaTitulo);
     expect(container.textContent).toContain(TANDAS_UI_MESSAGES.importadas(2));
-    expect(container.textContent).toContain("La tanda de los comprobantes 3 a 4 de 5 falló");
+    expect(container.textContent).toContain("La tanda de los comprobantes 3 a 4 de 5 falló y se revirtió entera (ninguno de esos quedó importado): No se pudo registrar el asiento de la fila 3");
     expect(container.textContent).toContain(TANDAS_UI_MESSAGES.reintentoSeguro);
     expect(button(/Importar 5 comprobantes/)).toBeUndefined();
     expect(select("Categoría, fila 1")).toBeNull(); // ya no se edita
@@ -226,6 +226,27 @@ describe("Ventas · confirmación en tandas (CC-F6-04b)", () => {
     expect([3, 4].map(claves)).toEqual([["11|2|3|30111111118", "11|2|4|30111111118"], ["11|2|5|30111111118"]]);
     expect(container.textContent).toContain("Importación terminada");
     expect(container.textContent).toMatch(/Importadas: 5/);
+  });
+});
+
+describe("Ventas · la tarjeta de la tanda fallida depende de la respuesta (CC-F6-05c)", () => {
+  const incompleto = "El cambio quedó incompleto. Avisá a un administrador. Ventas sin asiento (aparecen «Falta asiento» al volver a cargar el archivo): recVENTA00000001.";
+  const parcial = "No se pudo registrar el asiento de la fila 1: falla. Se deshizo la tanda salvo estas ventas, no revertidas (apareció un asiento ajeno; quedan importadas con ese asiento): recVENTA00000001. Podés reintentar.";
+
+  it.each<[string, () => Promise<Response>, string]>([
+    ["500 «quedó incompleto»", () => json(500, { error: incompleto }), incompleto],
+    ["503 de una reversión parcial", () => json(503, { error: parcial }), parcial],
+    ["corte de red", () => Promise.reject(new TypeError("Failed to fetch")), "No pudimos conectarnos. Revisá tu conexión y probá de nuevo."],
+    ["503 sin mensaje del servidor", () => json(503, {}), "Ocurrió un error. Probá de nuevo."],
+  ])("%s → sin afirmar que se revirtió: el mensaje tal cual, con Reintentar", async (_n, respuesta, mensaje) => {
+    await abrir(preview([fila(1)]));
+    fetchMock.mockImplementationOnce(respuesta);
+    await act(async () => button(/Importar 1 comprobante/)!.click());
+    await flush();
+    expect(container.textContent).toContain(TANDAS_UI_MESSAGES.tandaConError(1, 1, 1));
+    expect(container.textContent).toContain(mensaje);
+    expect(container.textContent).not.toContain("se revirtió entera");
+    expect(button(/Reintentar 1 comprobante/)).toBeDefined();
   });
 });
 

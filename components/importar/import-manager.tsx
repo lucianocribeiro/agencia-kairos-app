@@ -31,7 +31,7 @@ import { formatNumber } from "@/lib/format";
 import { displayDate, todayInBuenosAires } from "@/lib/horas/dates";
 import { KIND_LABEL, type Kind } from "@/lib/ventas-compras/columns";
 import { evaluar, MENSAJES } from "@/lib/ventas-compras/rules";
-import { confirmarEnTandas, progresoTexto, TANDA_MAX, type ProgresoTanda, type ResultadoTanda } from "@/lib/ventas-compras/tandas";
+import { confirmarEnTandas, progresoTexto, TANDA_MAX, tandaRevertida, type ProgresoTanda, type ResultadoTanda } from "@/lib/ventas-compras/tandas";
 import { ESTADO_LABEL, OBSERVACIONES_MAX, type Ediciones, type FilaBase, type Preview, type ResultadoImportacion } from "@/lib/ventas-compras/types";
 import { ArcaSyncDialog } from "./arca-sync-dialog";
 
@@ -40,7 +40,8 @@ export const MAX_FILE_BYTES = 4 * 1024 * 1024;
 export const MUY_GRANDE = "El archivo supera los 4 MB. Exportá un período más corto desde ARCA.";
 
 type ApiOk<T> = { ok: true; data: T };
-type ApiErr = { ok: false; error: string; status?: number };
+/** `revertida`: ver `tandaRevertida` (solo importa al confirmar una tanda). */
+type ApiErr = { ok: false; error: string; status?: number; revertida?: boolean };
 
 export const ARCA_UI_MESSAGES = {
   titulo: "Sincronizar con ARCA",
@@ -65,6 +66,8 @@ export const TANDAS_UI_MESSAGES = {
   importadas: (n: number) => (n === 1 ? "Se importó 1 comprobante con su asiento." : `Se importaron ${n} comprobantes con su asiento.`),
   tandaFallida: (desde: number, hasta: number, total: number, error: string) =>
     `La tanda de los comprobantes ${desde} a ${hasta} de ${total} falló y se revirtió entera (ninguno de esos quedó importado): ${error}`,
+  /** CC-F6-05c: cualquier otra falla (500 «quedó incompleto», corte de red…): sin afirmar que se revirtió; el mensaje va tal cual. */
+  tandaConError: (desde: number, hasta: number, total: number) => `Falló la tanda de los comprobantes ${desde} a ${hasta} de ${total}`,
   reintentoSeguro: "Reintentar es seguro: los comprobantes ya importados no se duplican (vuelven como «Ya importada»).",
   reintentar: (n: number) => (n === 1 ? "Reintentar 1 comprobante" : `Reintentar ${n} comprobantes`),
   terminar: "Terminar",
@@ -104,7 +107,8 @@ async function requestJson<T>(url: string, body?: unknown): Promise<ApiOk<T> | A
       cache: "no-store",
     });
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!res.ok) return { ok: false, status: res.status, error: typeof data.error === "string" ? data.error : "Ocurrió un error. Probá de nuevo." };
+    if (!res.ok)
+      return { ok: false, status: res.status, revertida: tandaRevertida(res.status, data.error as string | undefined), error: typeof data.error === "string" ? data.error : "Ocurrió un error. Probá de nuevo." };
     return { ok: true, data: data as T };
   } catch {
     return { ok: false, error: "No pudimos conectarnos. Revisá tu conexión y probá de nuevo." };
@@ -119,7 +123,7 @@ async function postForm<T>(url: string, form: FormData): Promise<ApiOk<T> | ApiE
     const res = await fetch(url, { method: "POST", body: form, credentials: "same-origin" });
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (res.status === 413) return { ok: false, error: MUY_GRANDE };
-    if (!res.ok) return { ok: false, error: typeof data.error === "string" ? data.error : "Ocurrió un error. Probá de nuevo." };
+    if (!res.ok) return { ok: false, revertida: tandaRevertida(res.status, data.error as string | undefined), error: typeof data.error === "string" ? data.error : "Ocurrió un error. Probá de nuevo." };
     return { ok: true, data: data as T };
   } catch {
     return { ok: false, error: "No pudimos conectarnos. Revisá tu conexión y probá de nuevo." };
@@ -183,7 +187,7 @@ export function ImportManager({
   /** Ventas: progreso de la confirmación en tandas. */
   const [progreso, setProgreso] = useState<ProgresoTanda | null>(null);
   /** Ventas: una tanda falló (las anteriores quedaron importadas). */
-  const [parcial, setParcial] = useState<(Acumulado & { error: string; desde: number; hasta: number; total: number; restantes: string[] }) | null>(null);
+  const [parcial, setParcial] = useState<(Acumulado & { error: string; revertida: boolean; desde: number; hasta: number; total: number; restantes: string[] }) | null>(null);
   /** Ventas: filas bloqueadas por el Control al confirmar (para el informe). */
   const [bloqueadasAlConfirmar, setBloqueadasAlConfirmar] = useState<{ fila: number; motivo: string }[]>([]);
 
@@ -317,7 +321,7 @@ export function ImportManager({
         source === "arca"
           ? await requestJson<ResultadoTanda>(`/api/admin/arca/${kind}/confirmar`, { syncId: sync!.id, payload: sync!.payload, ediciones, claves: tanda, final: p.ultima })
           : await postForm<ResultadoTanda>(`/api/admin/importar/${kind}/confirmar`, form(ediciones, tanda));
-      return res.ok ? { ok: true as const, data: res.data } : { ok: false as const, error: res.error };
+      return res.ok ? { ok: true as const, data: res.data } : { ok: false as const, error: res.error, revertida: res.revertida };
     };
     const r = await confirmarEnTandas(claves, enviar, { tamano: tandaTamano, onProgreso: setProgreso });
     setBusy(null);
@@ -331,7 +335,7 @@ export function ImportManager({
       proveedoresCreados: [...previo.proveedoresCreados, ...r.proveedoresCreados],
     };
     if (r.fallo) {
-      setParcial({ ...acumulado, error: r.fallo.error, desde: r.fallo.desde, hasta: r.fallo.hasta, total: r.fallo.total, restantes: r.restantes });
+      setParcial({ ...acumulado, error: r.fallo.error, revertida: r.fallo.revertida, desde: r.fallo.desde, hasta: r.fallo.hasta, total: r.fallo.total, restantes: r.restantes });
       return;
     }
     setBloqueadasAlConfirmar(bloqueadas.map((b) => ({ fila: b.f.fila, motivo: b.control })));
@@ -645,7 +649,13 @@ export function ImportManager({
               </CardHeader>
               <CardContent className="flex flex-col gap-3 text-sm">
                 <p className="text-strong">{TANDAS_UI_MESSAGES.importadas(parcial.importadas + parcial.reparadas + parcial.yaEstaban)}</p>
-                <InlineMessage tone="danger">{TANDAS_UI_MESSAGES.tandaFallida(parcial.desde, parcial.hasta, parcial.total, parcial.error)}</InlineMessage>
+                {parcial.revertida ? (
+                  <InlineMessage tone="danger">{TANDAS_UI_MESSAGES.tandaFallida(parcial.desde, parcial.hasta, parcial.total, parcial.error)}</InlineMessage>
+                ) : (
+                  <InlineMessage tone="danger" title={TANDAS_UI_MESSAGES.tandaConError(parcial.desde, parcial.hasta, parcial.total)}>
+                    {parcial.error}
+                  </InlineMessage>
+                )}
                 <p className="text-muted">{TANDAS_UI_MESSAGES.reintentoSeguro}</p>
                 <div className="flex flex-wrap gap-3">
                   <Button onClick={() => confirmarTandas(parcial.restantes, parcial)} disabled={busy !== null}>

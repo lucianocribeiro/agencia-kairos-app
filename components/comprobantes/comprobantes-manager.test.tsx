@@ -217,3 +217,143 @@ describe("CC-F6-04c · Ventas: cuenta contable en la edición y columnas de la l
     expect(container.textContent).toContain("Cuenta Otros Tributos");
   });
 });
+
+// ── Compras (CC-F6-05c) ──────────────────────────────────────────────────────
+
+describe("Compras · lista y edición con cuentas (CC-F6-05c)", () => {
+  const cuentaC = (id: string, codigo: string, nombre: string, extra: Record<string, unknown> = {}) => ({ id, codigo, nombre, imputable: true, estado: "Activa" as const, moneda: "ARS" as const, requiereUN: false, requiereProyecto: false, regularizadora: false, ...extra });
+  const plan = [
+    cuentaC("recC52104", "5.2.1.04", "Alquileres"),
+    cuentaC("recC51101", "5.1.1.01", "Honorarios de consultores", { requiereUN: true, requiereProyecto: true }),
+    cuentaC("recC11301", "1.1.3.01", "IVA Crédito Fiscal"),
+    cuentaC("recC11381", "1.1.3.81", "Otros tributos a imputar"),
+    cuentaC("recC21101", "2.1.1.01", "Proveedores", { moneda: "Ambas" }),
+    cuentaC("recC11101", "1.1.1.01", "Caja $"),
+    cuentaC("recC42103", "4.2.1.03", "Otros ingresos"),
+  ];
+  const PROV = "recPROVEEDOR00001";
+  const contableCompra = (over: Record<string, unknown> = {}) => ({ cuenta: "recC52104", cuentaOt: null, formaDePago: "recC21101", asignacion: "SK", asiento: "recASIENTO0000009", signo: 1, importes: { total: 121000, iva: 21000, otros: 0, neto: 100000 }, ...over });
+  const compra = (over: Partial<FilaListado>): FilaListado =>
+    fila({
+      datos: { fecha: "2026-10-15", tipo: "11 - Factura C", puntoVenta: 2, numeroDesde: 7, denominacionEmisor: "QA Proveedor", nroDocEmisor: "30733333331", moneda: "$", impTotal: 1210, totalIva: 210 },
+      contraparte: { id: PROV, nombre: "QA Proveedor" },
+      asignacion: "SK",
+      contableCompra: contableCompra(),
+      ...over,
+    });
+  const inicial: ListadoInicial = {
+    ...INITIAL,
+    filas: [
+      compra({}),
+      compra({ id: "recCOMPROBANTE002", clave: "11|2|8|30733333331", asignacion: null, categoria: { id: "recCATEGORIA00001", nombre: "Gastos varios" }, contableCompra: contableCompra({ cuenta: null, formaDePago: null, asignacion: null, asiento: null }) }),
+      compra({ id: "recCOMPROBANTE003", clave: "11|2|9|30733333331", contableCompra: contableCompra({ asiento: null }) }),
+    ],
+    opciones: {
+      contrapartes: [{ id: PROV, nombre: "QA Proveedor" }, { id: "recPROVEEDOR00002", nombre: "QA Otro" }],
+      contexto: { ...INITIAL.opciones.contexto, contableCompras: { plan, cuentaPorDefecto: null, avisoPorDefecto: null, formaDePagoPorDefecto: "recC21101", sociosAsignacion: { SK: "recSOCIOSK0000001", LR: null } } },
+    },
+  };
+  const montar = (initial: ListadoInicial) => {
+    act(() => root.unmount());
+    root = createRoot(container);
+    act(() =>
+      root.render(
+        <ToastProvider>
+          <ComprobantesManager kind="compras" today="2026-11-13" initial={initial} />
+        </ToastProvider>,
+      ),
+    );
+  };
+  beforeEach(() => montar(inicial));
+  const campo = (label: string) => {
+    const l = [...container.querySelectorAll("form label")].find((x) => x.textContent?.trim().startsWith(label)) as HTMLLabelElement | undefined;
+    return l ? container.querySelector<HTMLSelectElement>(`#${CSS.escape(l.htmlFor)}`) : null;
+  };
+  const elegir = (s: HTMLSelectElement, v: string) =>
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!.call(s, v);
+      s.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  const editar = (clave: string) => act(async () => (container.querySelector(`button[aria-label="Editar ${clave}"]`) as HTMLButtonElement).click());
+  const guardar = async () => {
+    fetchMock.mockReturnValueOnce(json(200, { ok: true })).mockImplementation(() => json(200, { ok: true, ...inicial }));
+    await act(async () => [...container.querySelectorAll("button")].find((b) => b.textContent === "Guardar")!.click());
+    await act(async () => {});
+    const patch = fetchMock.mock.calls.find((c) => (c[1] as RequestInit | undefined)?.method === "PATCH")!;
+    return JSON.parse(String((patch[1] as RequestInit).body)) as Record<string, unknown>;
+  };
+
+  it("columnas: Categoría «código nombre» (la vieja, «legado»), Forma de pago, Asignación y «Ver asiento» / «Falta asiento»", () => {
+    expect([...container.querySelectorAll("thead th")].map((th) => th.textContent)).toEqual(expect.arrayContaining(["Categoría", "Forma de pago", "Asignación", "Asiento"]));
+    expect([...container.querySelectorAll("thead th")].map((th) => th.textContent)).not.toContain("Saldo pendiente");
+    const filas = [...container.querySelectorAll("tbody tr")];
+    expect(filas[0].textContent).toContain("5.2.1.04 Alquileres");
+    expect(filas[0].textContent).toContain("2.1.1.01 Proveedores");
+    expect(filas[0].textContent).toContain("SK");
+    const ver = filas[0].querySelector("a[href^='/contabilidad/diario/']");
+    expect([ver?.textContent, ver?.getAttribute("href")]).toEqual(["Ver asiento", "/contabilidad/diario/recASIENTO0000009"]);
+    expect(filas[1].textContent).toContain("Gastos varios");
+    expect(filas[1].textContent).toContain("legado");
+    expect(filas[1].querySelector("a[href^='/contabilidad/diario/']")).toBeNull();
+    expect(filas[2].textContent).toContain("Falta asiento");
+  });
+
+  it("filtro por Asignación (Corporativo / SK / LR / Sin asignación): viaja en la consulta", async () => {
+    const filtro = [...container.querySelectorAll('section[aria-label="Filtros"] label')].find((l) => l.textContent?.trim() === "Asignación") as HTMLLabelElement;
+    const s = container.querySelector<HTMLSelectElement>(`#${CSS.escape(filtro.htmlFor)}`)!;
+    expect([...s.options].map((o) => o.textContent)).toEqual(["Todas", "Corporativo", "SK", "LR", "Sin asignación"]);
+    fetchMock.mockImplementation(() => json(200, { ok: true, ...inicial }));
+    await elegir(s, "LR");
+    await act(async () => {});
+    expect(String(fetchMock.mock.calls.at(-1)![0])).toContain("asignacion=LR");
+  });
+
+  it("edición: selectores «código nombre» precargados; la Categoría vieja de solo lectura; sin «Imputar a socio»; el Control cambia con lo elegido", async () => {
+    await editar("11|2|7|30711111118");
+    const cat = campo("Categoría (cuenta)")!;
+    expect(cat.value).toBe("recC52104");
+    expect([...cat.options].map((o) => o.textContent).join("|")).not.toMatch(/4\.2\.1\.03|2\.1\.1\.01/);
+    expect(campo("Forma de pago")!.value).toBe("recC21101");
+    expect([...campo("Forma de pago")!.options].map((o) => o.textContent)).toEqual(expect.arrayContaining(["2.1.1.01 Proveedores", "1.1.1.01 Caja $"]));
+    expect(campo("Proveedor")!.value).toBe(PROV);
+    expect(campo("Asignación")!.value).toBe("SK");
+    expect(campo("Imputar a socio")).toBeNull();
+    expect(campo("Cuenta Otros Tributos")).toBeNull();
+    expect(container.textContent).toContain("Categoría (legado)");
+    expect(container.textContent).toContain("OK: el asiento se puede registrar.");
+    await elegir(campo("Proveedor")!, "");
+    expect(container.textContent).toContain("Proveedor sin identificar");
+    await elegir(campo("Proveedor")!, PROV);
+    await elegir(cat, "recC51101");
+    expect(container.textContent).toContain("La cuenta requiere Proyecto");
+  });
+
+  it("guardar manda de lo contable solo lo que cambió (nunca socio ni Categoría vieja)", async () => {
+    await editar("11|2|7|30711111118");
+    await elegir(campo("Forma de pago")!, "recC11101");
+    const body = await guardar();
+    expect(body).toMatchObject({ formaDePago: "recC11101" });
+    for (const k of ["cuenta", "cuentaOt", "proveedor", "asignacion", "socio", "categoria"]) expect(body).not.toHaveProperty(k);
+  });
+
+  it("Compra vieja: guardar sin tocar lo contable no manda ninguna de esas claves; con Otros Tributos aparece su selector", async () => {
+    await editar("11|2|8|30733333331");
+    expect(campo("Categoría (cuenta)")!.value).toBe("");
+    expect(campo("Asignación")!.value).toBe("");
+    expect(container.textContent).not.toContain("Control del asiento");
+    const body = await guardar();
+    for (const k of ["cuenta", "cuentaOt", "formaDePago", "proveedor", "asignacion"]) expect(body).not.toHaveProperty(k);
+    montar({ ...inicial, filas: [compra({ contableCompra: contableCompra({ importes: { total: 131000, iva: 21000, otros: 10000, neto: 100000 } }) })] });
+    await editar("11|2|7|30711111118");
+    expect(campo("Cuenta Otros Tributos")).not.toBeNull();
+    expect(container.textContent).toContain("Falta cuenta de Otros Tributos");
+  });
+
+  it("el error del servidor se muestra en el formulario", async () => {
+    await editar("11|2|7|30711111118");
+    fetchMock.mockReturnValueOnce(json(400, { error: "No se puede registrar el asiento de esta compra: Falta forma de pago." }));
+    await act(async () => [...container.querySelectorAll("button")].find((b) => b.textContent === "Guardar")!.click());
+    await act(async () => {});
+    expect(container.textContent).toContain("No se puede registrar el asiento de esta compra: Falta forma de pago.");
+  });
+});

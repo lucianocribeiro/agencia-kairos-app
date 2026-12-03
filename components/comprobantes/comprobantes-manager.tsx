@@ -29,13 +29,15 @@ import {
 } from "@/components/ui";
 import { MES_ANIO_MESSAGES, MesAnioInput } from "@/components/ui/mes-anio-select";
 import { cn } from "@/lib/cn";
+import { cuentasCategoriaCompras, cuentasFormaDePago, cuentasOtrosTributosCompras } from "@/lib/contabilidad/compras";
+import { ASIGNACIONES, controlEdicionCompra } from "@/lib/contabilidad/compras-importacion";
 import { cuentasCategoriaVentas, cuentasOtrosTributosVentas } from "@/lib/contabilidad/ventas";
 import { controlEdicionVenta, etiquetaCuenta } from "@/lib/contabilidad/ventas-importacion";
 import { formatCuit } from "@/lib/cuit";
 import { formatNumber } from "@/lib/format";
 import { displayDate, displayMonth, type DateRange } from "@/lib/horas/dates";
 import { COLUMNS, KIND_LABEL, type Kind } from "@/lib/ventas-compras/columns";
-import { CONTROL_FILTROS, SIN_PROYECTO, type FilaListado, type Totales } from "@/lib/ventas-compras/listado";
+import { CONTROL_FILTROS, SIN_ASIGNACION, SIN_PROYECTO, type FilaListado, type Totales } from "@/lib/ventas-compras/listado";
 import { MENSAJES } from "@/lib/ventas-compras/rules";
 import { OBSERVACIONES_MAX, type Contexto, type Ref } from "@/lib/ventas-compras/types";
 
@@ -56,14 +58,57 @@ interface Filtros {
   proyecto: string;
   categoria: string;
   control: string;
+  /** Solo Compras. */
+  asignacion: string;
 }
-const SIN_FILTROS: Filtros = { mesDesde: "", mesHasta: "", contraparte: "", proyecto: "", categoria: "", control: "" };
+const SIN_FILTROS: Filtros = { mesDesde: "", mesHasta: "", contraparte: "", proyecto: "", categoria: "", control: "", asignacion: "" };
 
 /**
  * `mesDevengado`: "AAAA-MM", "" (vacío = mes de la Fecha) o null (mes o año sin elegir: no se guarda).
- * `cuenta` / `cuentaOt`: solo Ventas (CC-F6-04c), IDs del Plan de cuentas ("" = sin cuenta).
+ * `cuenta` / `cuentaOt` (Ventas CC-F6-04c, Compras CC-F6-05c) y `formaDePago`: IDs del Plan de cuentas
+ * ("" = sin cuenta). `proveedor` y `asignacion`: solo Compras.
  */
-type Form = { mesDevengado: string | null; proyecto: string; unidadNegocio: string; categoria: string; socio: string; observaciones: string; cuenta: string; cuentaOt: string };
+type Form = {
+  mesDevengado: string | null;
+  proyecto: string;
+  unidadNegocio: string;
+  categoria: string;
+  socio: string;
+  observaciones: string;
+  cuenta: string;
+  cuentaOt: string;
+  formaDePago: string;
+  proveedor: string;
+  asignacion: string;
+};
+
+/** Compras: estas claves se mandan solo si se cambiaron (lo que no se toca queda como está en la base). */
+const SOLO_SI_CAMBIAN = ["cuenta", "cuentaOt", "formaDePago", "proveedor", "asignacion"] as const;
+
+/** El formulario como se abre: lo guardado. La Asignación vacía muestra la que corresponde a «Imputar a socio», si es SK o LR. */
+function formInicial(row: FilaListado, ctx: Contexto): Form {
+  const c = row.contableCompra;
+  const socios = ctx.contableCompras?.sociosAsignacion;
+  const delSocio = row.guardado.socio ? (["SK", "LR"] as const).find((k) => socios?.[k] === row.guardado.socio) : undefined;
+  return {
+    ...row.guardado,
+    cuenta: row.contable?.cuenta ?? c?.cuenta ?? "",
+    cuentaOt: row.contable?.cuentaOt ?? c?.cuentaOt ?? "",
+    formaDePago: c?.formaDePago ?? "",
+    proveedor: c ? (row.contraparte?.id ?? "") : "",
+    asignacion: c?.asignacion ?? delSocio ?? "",
+  };
+}
+
+/** Lo que se manda al guardar. Ventas: sin la Categoría vieja (legado). Compras: sin la Categoría vieja ni el socio. */
+function cuerpo(kind: Kind, form: Form, inicial: Form): Record<string, unknown> {
+  const { formaDePago, proveedor, asignacion, ...resto } = form;
+  if (kind === "ventas") return { ...resto, socio: undefined, categoria: undefined };
+  const body: Record<string, unknown> = { mesDevengado: form.mesDevengado, proyecto: form.proyecto, unidadNegocio: form.unidadNegocio, observaciones: form.observaciones };
+  const nuevos = { cuenta: form.cuenta, cuentaOt: form.cuentaOt, formaDePago, proveedor, asignacion };
+  for (const k of SOLO_SI_CAMBIAN) if (form[k] !== inicial[k]) body[k] = nuevos[k];
+  return body;
+}
 
 const pesos = (cents: number) => formatNumber(cents / 100, { decimals: 2 });
 const num = (v: unknown) => (typeof v === "number" ? formatNumber(v, { maxDecimals: 4 }) : String(v ?? ""));
@@ -110,7 +155,7 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
 
   function open(row: FilaListado) {
     setEditing(row);
-    setForm({ ...row.guardado, cuenta: row.contable?.cuenta ?? "", cuentaOt: row.contable?.cuentaOt ?? "" });
+    setForm(formInicial(row, data.opciones.contexto));
     setFormError(null);
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
@@ -120,8 +165,7 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
     if (!editing || !form) return;
     if (form.mesDevengado === null) return setFormError(MES_ANIO_MESSAGES.incompleto);
     setSaving(true);
-    // Ventas: la Categoría vieja es de solo lectura (legado) y van las cuentas; Compras, sin cuentas.
-    const body = kind === "ventas" ? { ...form, socio: undefined, categoria: undefined } : { ...form, cuenta: undefined, cuentaOt: undefined };
+    const body = cuerpo(kind, form, formInicial(editing, data.opciones.contexto));
     const res = await callApi("PATCH", `/api/admin/comprobantes/${kind}/${editing.id}`, body);
     setSaving(false);
     if (!res.ok) return setFormError(res.error ?? "No se pudo guardar.");
@@ -148,9 +192,11 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
   const categoriaOpts = ctx.categorias.filter((c) => c.tipo === tipoCat).map((c) => ({ value: c.id, label: c.nombre }));
   const proyectoOpts = (keep: string) => ctx.proyectos.filter((p) => p.activo || p.id === keep).map((p) => ({ value: p.id, label: p.activo ? p.codigo : `${p.codigo} (no activo)` }));
   const unidadOpts = ctx.unidades.map((u) => ({ value: u.id, label: u.nombre }));
-  const socioOpts = ctx.socios.map((s) => ({ value: s.id, label: s.nombre }));
-  // Ventas (CC-F6-04c): cuentas «código nombre» del Plan (solo las permitidas, más la guardada si ya no lo es).
-  const plan = ctx.contable?.plan ?? [];
+  const proveedorOpts = data.opciones.contrapartes.map((c) => ({ value: c.id, label: c.nombre }));
+  // Cuentas «código nombre» del Plan (solo las permitidas, más la guardada si ya no lo es). Ventas CC-F6-04c;
+  // Compras CC-F6-05c, con las cuentas de `cargarCuentasCompras`.
+  const planCompras = ctx.contableCompras?.plan ?? [];
+  const plan = kind === "ventas" ? (ctx.contable?.plan ?? []) : planCompras;
   const cuentaLabel = (id: string | null) => {
     if (!id) return null;
     const c = plan.find((x) => x.id === id);
@@ -158,14 +204,20 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
   };
   const conGuardada = (opts: { value: string; label: string }[], guardada: string | null | undefined) =>
     guardada && !opts.some((o) => o.value === guardada) ? [...opts, { value: guardada, label: `${cuentaLabel(guardada)} (no permitida)` }] : opts;
-  const cuentaOpts = cuentasCategoriaVentas(plan).map((c) => ({ value: c.id, label: etiquetaCuenta(c) }));
-  const cuentaOtOpts = cuentasOtrosTributosVentas(plan).map((c) => ({ value: c.id, label: etiquetaCuenta(c) }));
-  const controlEdicion =
-    kind === "ventas" && editing?.contable && form
+  const opciones = (cuentas: readonly { id: string; codigo: string; nombre: string }[]) => cuentas.map((c) => ({ value: c.id, label: etiquetaCuenta(c) }));
+  const cuentaOpts = opciones(kind === "ventas" ? cuentasCategoriaVentas(ctx.contable?.plan ?? []) : cuentasCategoriaCompras(planCompras));
+  const cuentaOtOpts = opciones(kind === "ventas" ? cuentasOtrosTributosVentas(ctx.contable?.plan ?? []) : cuentasOtrosTributosCompras(planCompras));
+  const formaDePagoOpts = opciones(cuentasFormaDePago(planCompras));
+  const controlEdicion = !form
+    ? null
+    : kind === "ventas" && editing?.contable
       ? controlEdicionVenta(editing.datos, editing.contable, { proyecto: form.proyecto, unidadNegocio: form.unidadNegocio, cuenta: form.cuenta, cuentaOt: form.cuentaOt }, ctx)
-      : null;
+      : kind === "compras" && editing?.contableCompra
+        ? controlEdicionCompra(editing.datos, editing.contableCompra, form, ctx)
+        : null;
+  const compra = editing?.contableCompra;
   const t = data.totales;
-  const colSpan = kind === "ventas" ? 17 : 18;
+  const colSpan = kind === "ventas" ? 17 : 19;
 
   return (
     <div className="mx-auto flex w-full max-w-[1600px] flex-col gap-6">
@@ -204,6 +256,11 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
                 ))}
               </dl>
               <div className="grid gap-4 md:grid-cols-3">
+                {kind === "compras" && (
+                  <FormField label="Proveedor">
+                    <Select value={form.proveedor} onChange={(e) => setForm({ ...form, proveedor: e.target.value })} placeholder="Sin proveedor" options={proveedorOpts} disabled={saving} />
+                  </FormField>
+                )}
                 <FormField label="Mes devengado" hint={`Vacío: ${displayMonth(String(editing.datos.fecha ?? ""))} (mes de la Fecha).`}>
                   <MesAnioInput label="Mes devengado" value={form.mesDevengado} onChange={(v) => setForm({ ...form, mesDevengado: v })} disabled={saving} />
                 </FormField>
@@ -249,14 +306,56 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
                     </FormField>
                   </>
                 ) : (
-                  <FormField label="Categoría" hint="Vacío: la categoría por defecto del proveedor.">
-                    <Select value={form.categoria} onChange={(e) => setForm({ ...form, categoria: e.target.value })} placeholder="Por defecto" options={categoriaOpts} disabled={saving} />
-                  </FormField>
-                )}
-                {kind === "compras" && (
-                  <FormField label="Imputar a socio">
-                    <Select value={form.socio} onChange={(e) => setForm({ ...form, socio: e.target.value })} placeholder="No" options={socioOpts} disabled={saving} />
-                  </FormField>
+                  <>
+                    <FormField
+                      label="Categoría (cuenta)"
+                      hint={
+                        compra?.cuenta
+                          ? "Si cambiás las cuentas, la Forma de pago, el Proveedor, el Proyecto o la UN, al guardar se regenera el asiento."
+                          : "Compra vieja sin asiento: si elegís una cuenta y la Forma de pago, al guardar se registra su asiento."
+                      }
+                    >
+                      <Select
+                        value={form.cuenta}
+                        onChange={(e) => setForm({ ...form, cuenta: e.target.value })}
+                        placeholder={compra?.cuenta ? "Elegí una cuenta" : "Sin cuenta (sin asiento)"}
+                        options={conGuardada(cuentaOpts, compra?.cuenta)}
+                        disabled={saving}
+                      />
+                    </FormField>
+                    <FormField label="Forma de pago">
+                      <Select
+                        value={form.formaDePago}
+                        onChange={(e) => setForm({ ...form, formaDePago: e.target.value })}
+                        placeholder="Elegí una forma de pago"
+                        options={conGuardada(formaDePagoOpts, compra?.formaDePago)}
+                        disabled={saving}
+                      />
+                    </FormField>
+                    {compra && compra.importes.otros !== 0 && (
+                      <FormField label="Cuenta Otros Tributos">
+                        <Select
+                          value={form.cuentaOt}
+                          onChange={(e) => setForm({ ...form, cuentaOt: e.target.value })}
+                          placeholder="Elegí una cuenta"
+                          options={conGuardada(cuentaOtOpts, compra.cuentaOt)}
+                          disabled={saving}
+                        />
+                      </FormField>
+                    )}
+                    <FormField label="Asignación" hint="No cambia el asiento.">
+                      <Select
+                        value={form.asignacion}
+                        onChange={(e) => setForm({ ...form, asignacion: e.target.value })}
+                        placeholder={compra?.asignacion ? undefined : "Sin asignación"}
+                        options={ASIGNACIONES.map((a) => ({ value: a, label: a }))}
+                        disabled={saving}
+                      />
+                    </FormField>
+                    <FormField label="Categoría (legado)" hint="La categoría anterior a las cuentas contables. Solo lectura.">
+                      <p className="py-2 text-sm text-muted">{editing.categoria?.nombre ?? "—"}</p>
+                    </FormField>
+                  </>
                 )}
                 <FormField label="Observaciones" className="md:col-span-3">
                   <Input value={form.observaciones} maxLength={OBSERVACIONES_MAX} onChange={(e) => setForm({ ...form, observaciones: e.target.value })} disabled={saving} />
@@ -305,6 +404,16 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
           <FormField label="Categoría">
             <Select value={filtros.categoria} onChange={(e) => setFiltro("categoria")(e.target.value)} placeholder="Todas" options={categoriaOpts} />
           </FormField>
+          {kind === "compras" && (
+            <FormField label="Asignación">
+              <Select
+                value={filtros.asignacion}
+                onChange={(e) => setFiltro("asignacion")(e.target.value)}
+                placeholder="Todas"
+                options={[...ASIGNACIONES.map((a) => ({ value: a as string, label: a as string })), { value: SIN_ASIGNACION, label: "Sin asignación" }]}
+              />
+            </FormField>
+          )}
           <FormField label="Control">
             <Select value={filtros.control} onChange={(e) => setFiltro("control")(e.target.value)} placeholder="Todos" options={CONTROL_FILTROS[kind]} />
           </FormField>
@@ -353,8 +462,10 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
             <TableHeaderCell>Proyecto</TableHeaderCell>
             <TableHeaderCell>UN</TableHeaderCell>
             <TableHeaderCell>Categoría</TableHeaderCell>
+            {kind === "compras" && <TableHeaderCell>Forma de pago</TableHeaderCell>}
+            {kind === "compras" && <TableHeaderCell>Asignación</TableHeaderCell>}
             <TableHeaderCell>Control</TableHeaderCell>
-            {kind === "ventas" && <TableHeaderCell>Asiento</TableHeaderCell>}
+            <TableHeaderCell>Asiento</TableHeaderCell>
             <TableHeaderCell>
               <span className="sr-only">Acciones</span>
             </TableHeaderCell>
@@ -392,8 +503,8 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
                   <TableCell className="whitespace-nowrap">{r.proyecto?.codigo ?? "—"}</TableCell>
                   <TableCell>{r.unidadNegocio?.nombre ?? "—"}</TableCell>
                   <TableCell className="min-w-40">
-                    {kind === "ventas" && r.contable?.cuenta ? (
-                      cuentaLabel(r.contable.cuenta)
+                    {r.contable?.cuenta || r.contableCompra?.cuenta ? (
+                      cuentaLabel(r.contable?.cuenta ?? r.contableCompra!.cuenta)
                     ) : kind === "ventas" && r.contable?.facturaA ? (
                       <>
                         <span className="italic">Sin cuenta</span>
@@ -402,24 +513,24 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
                     ) : (
                       <>
                         {r.categoria?.nombre ?? "—"}
-                        {kind === "ventas" && <span className="block text-xs text-muted">legado</span>}
+                        <span className="block text-xs text-muted">legado</span>
                       </>
                     )}
                   </TableCell>
+                  {kind === "compras" && <TableCell className="min-w-40">{cuentaLabel(r.contableCompra?.formaDePago ?? null) ?? "—"}</TableCell>}
+                  {kind === "compras" && <TableCell className="whitespace-nowrap">{r.contableCompra?.asignacion ?? "—"}</TableCell>}
                   <TableCell className={cn("min-w-40", observado && "italic")}>{r.control}</TableCell>
-                  {kind === "ventas" && (
-                    <TableCell className="whitespace-nowrap">
-                      {r.contable?.asiento ? (
-                        <Link href={`/contabilidad/diario/${r.contable.asiento}`} className="text-accent-text hover:underline" aria-label={`Ver asiento de ${r.clave}`}>
-                          Ver asiento
-                        </Link>
-                      ) : r.contable?.cuenta || r.contable?.facturaA ? (
-                        <span className="italic">Falta asiento</span>
-                      ) : (
-                        "—"
-                      )}
-                    </TableCell>
-                  )}
+                  <TableCell className="whitespace-nowrap">
+                    {r.contable?.asiento || r.contableCompra?.asiento ? (
+                      <Link href={`/contabilidad/diario/${r.contable?.asiento ?? r.contableCompra?.asiento}`} className="text-accent-text hover:underline" aria-label={`Ver asiento de ${r.clave}`}>
+                        Ver asiento
+                      </Link>
+                    ) : r.contable?.cuenta || r.contable?.facturaA || r.contableCompra?.cuenta ? (
+                      <span className="italic">Falta asiento</span>
+                    ) : (
+                      "—"
+                    )}
+                  </TableCell>
                   <TableCell className="whitespace-nowrap text-right">
                     <Button variant="ghost" size="sm" aria-label={`Editar ${r.clave}`} onClick={() => open(r)}>
                       <Pencil aria-hidden="true" className="size-4" />

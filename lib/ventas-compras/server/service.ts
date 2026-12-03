@@ -30,7 +30,7 @@ import { readFirstSheet, XlsxError } from "@/lib/xlsx/read";
 import { COLUMNS, type Kind } from "../columns";
 import { calcularImportes, evaluar, soloDigitos, tcAplicado, type Evaluacion } from "../rules";
 import { buildRows, findHeader, proveedoresNuevos, resumir, type Cell, type Source } from "../rows";
-import { TANDA_MAX } from "../tandas";
+import { REVERSION_PARCIAL, TANDA_MAX } from "../tandas";
 import { EDICION_KEYS, OBSERVACIONES_MAX, type Contexto, type Ediciones, type FilaBase, type Preview, type ResultadoImportacion } from "../types";
 import { cuitsDeClaves, enExclusivaDeCuits } from "./candado-cuit";
 import { loadImportContext } from "./context";
@@ -54,7 +54,7 @@ export const IMPORT_MESSAGES = {
   asientoRevertido: (fila: number, motivo: string, source: Source = "excel", noRevertidas: readonly string[] = [], kind: Kind = "ventas") =>
     `No se pudo registrar el asiento ${source === "arca" ? "del comprobante" : "de la fila"} ${fila}: ${motivo} ${
       noRevertidas.length
-        ? `Se deshizo la tanda salvo estas ${kind}, no revertidas (apareció un asiento ajeno; quedan importadas con ese asiento): ${noRevertidas.join(", ")}. Podés reintentar.`
+        ? `${REVERSION_PARCIAL} estas ${kind}, no revertidas (apareció un asiento ajeno; quedan importadas con ese asiento): ${noRevertidas.join(", ")}. Podés reintentar.`
         : "No se importó ningún comprobante de esta tanda; podés reintentar."
     }`,
   claveNoImportable: (clave: string) =>

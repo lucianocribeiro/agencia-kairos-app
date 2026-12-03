@@ -6,10 +6,9 @@ import { injectFault } from "@/lib/abm/server/fault-injection";
 import type { Evaluacion } from "@/lib/ventas-compras/rules";
 import type { Ediciones, FilaBase } from "@/lib/ventas-compras/types";
 
-import type { Linea } from "../asientos";
-import { compararLineas, type LineaGuardada } from "../verificar-ventas";
 import { controlVenta, type ContextoContableVentas } from "../ventas-importacion";
 import { borrarAsientoDeOrigen, guardarAsiento, leerAsientosDeOrigen, leerPorIds, regenerarAsiento, type Actor, type Deps, type OrigenRef, type ResultadoAsiento } from "./asientos";
+import { asientosVigentesDe, escribirVerificado, estadoDelAsiento, idsDe as ids } from "./edicion-asientos";
 
 /**
  * Edición y borrado de una Venta con su asiento (CC-F6-04c), la parte contable. La usa
@@ -30,8 +29,6 @@ import { borrarAsientoDeOrigen, guardarAsiento, leerAsientosDeOrigen, leerPorIds
  */
 
 const V = TABLES.ventas;
-const A = TABLES.asientos;
-const L = TABLES.lineasAsiento;
 
 export const VENTAS_EDICION_MESSAGES = {
   asientoInvalido: (control: string) => `No se puede registrar el asiento de esta venta: ${control.replace(/\.$/, "")}.`,
@@ -50,8 +47,6 @@ export const VENTAS_EDICION_MESSAGES = {
 /** IDs de campo contables que la lista y la edición de Ventas leen junto con el resto (Admin). */
 export const CAMPOS_CONTABLES_VENTA: readonly string[] = [V.fields.categoriaCuenta, V.fields.cuentaOtrosTributos, V.fields.asientos];
 
-const ids = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
-
 /** Lo contable guardado en una Venta (de un registro leído con `CAMPOS_CONTABLES_VENTA`). */
 export interface ContableVenta {
   cuenta: string | null;
@@ -64,22 +59,8 @@ export function contableDeVenta(fields: Fields): ContableVenta {
   return { cuenta: ids(fields[V.fields.categoriaCuenta])[0] ?? null, cuentaOt: ids(fields[V.fields.cuentaOtrosTributos])[0] ?? null, vinculados: ids(fields[V.fields.asientos]) };
 }
 
-/**
- * El asiento Vigente de cada Venta (para «Ver asiento» de la lista, Admin): lee por ID los asientos
- * vinculados y se queda con el Vigente que además vincula a la Venta. LANZA si no se puede leer.
- */
-export async function asientosVigentesDeVentas(ventas: readonly { id: string; vinculados: readonly string[] }[]): Promise<Map<string, string>> {
-  const out = new Map<string, string>();
-  const todos = [...new Set(ventas.flatMap((v) => v.vinculados))];
-  if (todos.length === 0) return out;
-  const leidos = await leerPorIds(A.id, todos, [A.fields.estado, A.fields.venta]);
-  const vigentes = leidos.filter((a) => a.fields[A.fields.estado] === "Vigente");
-  for (const v of ventas) {
-    const a = vigentes.find((x) => v.vinculados.includes(x.id) && ids(x.fields[A.fields.venta]).includes(v.id));
-    if (a) out.set(v.id, a.id);
-  }
-  return out;
-}
+/** El asiento Vigente de cada Venta (para «Ver asiento» de la lista, Admin). LANZA si no se puede leer. */
+export const asientosVigentesDeVentas = (ventas: readonly { id: string; vinculados: readonly string[] }[]) => asientosVigentesDe("ventas", ventas);
 
 /**
  * CC-F6-04d: lo contable de Ventas por ID — su «Categoría cuenta» y su asiento Vigente (o null). Una
@@ -97,76 +78,8 @@ export async function contableDeVentasPorId(ventaIds: readonly string[]): Promis
   return out;
 }
 
-// ── Escritura verificada de la Venta ─────────────────────────────────────────
-
-/** Link → IDs ordenados; vacío / null / ausente → null; el resto, como texto. */
-function normal(v: unknown): string | null {
-  if (Array.isArray(v)) return v.length === 0 ? null : JSON.stringify([...v].map(String).sort());
-  if (v === null || v === undefined || v === "") return null;
-  return String(v);
-}
-
-/** ¿El registro releído tiene exactamente lo que se mandó (cada clave)? */
-const coincide = (enviado: Fields, leido: Fields) => Object.keys(enviado).every((k) => normal(enviado[k]) === normal(leido[k]));
-
-/**
- * PATCH de la Venta y relectura por ID: OK solo si quedó exactamente lo que se mandó. Un PATCH que
- * responde error se resuelve releyendo (pudo aplicarse igual); un intento más si no quedó. Nunca lanza.
- */
-async function escribirVenta(id: string, fields: Fields): Promise<boolean> {
-  const client = getAirtableClient();
-  for (let intento = 0; intento < 2; intento++) {
-    try {
-      await client.update(V.id, [{ id, fields }], { returnFields: [] });
-    } catch {
-      // se decide releyendo
-    }
-    try {
-      const r = await client.get(V.id, id, { fields: Object.keys(fields) });
-      if (!r) return false;
-      if (coincide(fields, r.fields)) return true;
-    } catch {
-      // ilegible: otro intento
-    }
-  }
-  return false;
-}
-
-// ── ¿El asiento está al día? ─────────────────────────────────────────────────
-
-const uno = (v: unknown) => ids(v)[0] ?? null;
-const numero = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
-
-/**
- * Estado del asiento de una Venta frente a lo que su Venta pide: «alDia» (un Vigente con exactamente
- * esas líneas), «falta» (ningún Vigente: «Falta asiento») o «distinto» (otras líneas, o más de un
- * Vigente). Con la misma comparación que `--verify` (`compararLineas`). LANZA si no se puede leer.
- */
-async function estadoDelAsiento(ref: OrigenRef, esperadas: readonly Linea[]): Promise<"alDia" | "falta" | "distinto" | "sinOrigen"> {
-  const existentes = await leerAsientosDeOrigen(ref);
-  if (existentes === null) return "sinOrigen";
-  const vigentes = existentes.filter((a) => a.estado === "Vigente");
-  if (vigentes.length === 0) return "falta";
-  if (vigentes.length > 1) return "distinto";
-  const F = L.fields;
-  const leidas = vigentes[0].lineas.length === 0 ? [] : await leerPorIds(L.id, vigentes[0].lineas, [F.asiento, F.orden, F.cuenta, F.debe, F.haber, F.monedaOriginal, F.importeMonedaOriginal, F.tc, F.unidadNegocio, F.proyecto, F.cliente, F.proveedor]);
-  const guardadas: LineaGuardada[] = leidas
-    .filter((r) => ids(r.fields[F.asiento]).includes(vigentes[0].id))
-    .map((r) => ({
-      orden: numero(r.fields[F.orden]),
-      cuenta: uno(r.fields[F.cuenta]),
-      debe: numero(r.fields[F.debe]),
-      haber: numero(r.fields[F.haber]),
-      monedaOriginal: typeof r.fields[F.monedaOriginal] === "string" ? (r.fields[F.monedaOriginal] as string) : null,
-      importeOriginal: numero(r.fields[F.importeMonedaOriginal]),
-      tc: numero(r.fields[F.tc]),
-      unidadNegocio: uno(r.fields[F.unidadNegocio]),
-      proyecto: uno(r.fields[F.proyecto]),
-      cliente: uno(r.fields[F.cliente]),
-      proveedor: uno(r.fields[F.proveedor]),
-    }));
-  return compararLineas(esperadas, guardadas).length === 0 ? "alDia" : "distinto";
-}
+/** PATCH de la Venta verificado releyendo (`escribirVerificado`). Nunca lanza. */
+const escribirVenta = (id: string, fields: Fields) => escribirVerificado(V.id, id, fields);
 
 // ── Edición ─────────────────────────────────────────────────────────────────
 

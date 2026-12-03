@@ -11,7 +11,7 @@ import { esAsignacion, socioDeAsignacion, type ContextoContableCompras } from ".
 import { ventasConAsientoVigente } from "../integridad";
 import { leerPorIds, type Actor, type Deps, type FalloAsiento } from "./asientos";
 import { cargarCuentasCompras } from "./cuentas-compras";
-import { asientosQueQuedanDe, borrarNuevosDe, conAsientoVigenteDe, guardarAsientosDe, revertirAsientosPropiosDe, type PropioDe } from "./importacion-asientos";
+import { asientosQueQuedanDe, borrarNuevosDe, guardarAsientosDe, revertirAsientosPropiosDe, type PropioDe } from "./importacion-asientos";
 import { leerCuentasPorDefecto } from "./parametros-cuentas";
 
 /**
@@ -27,14 +27,6 @@ const S = TABLES.socios;
 export const COMPRAS_IMPORTACION_MESSAGES = {
   porDefectoNoSirve: (codigo: string) =>
     `La «Cuenta de egresos por defecto» (${codigo}) no se puede usar en una compra (tiene que ser de gastos, bienes de uso o gastos pagados por adelantado, imputable, activa, aceptar pesos y no ser regularizadora): elegí la cuenta de cada fila.`,
-  /**
-   * Guarda temporal de CC-F6-05b (`GUARDA_ASIENTO_COMPRAS_05B`): editar lo que va en el asiento de una
-   * Compra que ya lo tiene, o borrarla, llega en CC-F6-05c.
-   */
-  edicionConAsiento:
-    "Esta compra ya tiene su asiento contable: por ahora no se pueden cambiar sus cuentas, Forma de pago, Proyecto, UN ni Proveedor (llega en un paso posterior). Sí podés cambiar la Asignación, el Mes devengado y las Observaciones.",
-  borradoConAsiento: "Esta compra ya tiene su asiento contable: por ahora no se puede borrar (llega en un paso posterior).",
-  asientoNoVerificado: "No pudimos verificar el asiento de la compra. Probá de nuevo.",
   asignacionSinSocio: (sigla: string) => `No hay un único socio con la sigla ${sigla} en Maestros › Socios: no se puede asignar la compra.`,
   asignacionYSocio: "La Asignación y el socio elegidos no coinciden.",
   socioSinAsignacion: "Ese socio no corresponde a ninguna Asignación (Corporativo, SK o LR).",
@@ -89,7 +81,7 @@ export function camposContablesCompra(c: { categoria: string; formaDePago: strin
 }
 
 /**
- * Edición de la Asignación desde Comprobantes (CC-F6-05b, sigue editable con asiento: nunca lo cambia).
+ * Edición de la Asignación desde Comprobantes (CC-F6-05b; nunca cambia el asiento).
  * Mantiene coherentes «Asignación» e «Imputar a socio» (legado): mandar `asignacion` escribe los dos;
  * mandar solo `socio` (la pantalla vieja) también actualiza la Asignación (SK/LR por la sigla del socio;
  * vacío = Corporativo). Las dos a la vez tienen que coincidir. `{ error }` → 400.
@@ -219,9 +211,6 @@ export const borrarComprasNuevas = (compraIds: readonly string[], asientosPropio
 
 /** Los asientos que todavía vinculan a cada Compra, para el log. Nunca lanza. */
 export const asientosQueQuedanCompras = (compraIds: readonly string[]) => asientosQueQuedanDe("compras", compraIds);
-
-/** ¿La Compra tiene un asiento Vigente? null = no se pudo leer (fail-closed). Para las guardas de CC-F6-05b. */
-export const compraConAsientoVigente = (id: string) => conAsientoVigenteDe("compras", id);
 
 // ── Proveedores nuevos de una tanda (CC-F6-05b-FIX1) ─────────────────────────────────────────────
 

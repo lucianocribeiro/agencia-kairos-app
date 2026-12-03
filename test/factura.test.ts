@@ -1267,6 +1267,12 @@ describe("CC-F5-21 · tipo de cambio: proformas en USD facturadas en pesos", () 
   });
 });
 
+describe("CC-F6-06a · duración de «Completar registro»", () => {
+  it("maxDuration = 120 explícito en POST /api/admin/facturas/[id]/completar", () => {
+    expect((completarRoute as { maxDuration?: number }).maxDuration).toBe(120);
+  });
+});
+
 describe("CC-F6-04d · Factura A: el asiento de la Venta registrada", () => {
   beforeEach(async () => {
     await login();

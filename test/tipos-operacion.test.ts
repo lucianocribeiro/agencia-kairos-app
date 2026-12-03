@@ -48,8 +48,15 @@ describe("TIPOS_OPERACION (CC-F4-02)", () => {
   const FILES = ["lib", "app"].flatMap((d) => sourceFiles(d)).filter((f) => f !== "lib/tipos-operacion.ts" && !/\.test\.tsx?$/.test(f));
   it("hay archivos para revisar", () => expect(FILES.length).toBeGreaterThan(50));
   // Exacto, como los busca la app (en minúscula, «transferencia entre cuentas propias» es texto de UI).
+  /** El nombre entero: seguido de una letra es otra palabra («Pago a proveedores», opción de «Tipo contable», CC-F6-06a). */
+  const repite = (code: string, nombre: string) => new RegExp(`${nombre}(?!\\p{L})`, "u").test(code);
+  it("el chequeo distingue el nombre entero de una palabra más larga", () => {
+    expect(repite('const a = "Pago a proveedor";', "Pago a proveedor")).toBe(true);
+    expect(repite("// Pago a proveedor.", "Pago a proveedor")).toBe(true);
+    expect(repite('["Pago a proveedores"]', "Pago a proveedor")).toBe(false);
+  });
   it.each(FILES)("%s no repite ninguno de los 6 nombres", (file) => {
     const code = read(file);
-    expect(NOMBRES.filter((n) => code.includes(n))).toEqual([]);
+    expect(NOMBRES.filter((n) => repite(code, n))).toEqual([]);
   });
 });

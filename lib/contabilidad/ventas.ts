@@ -40,6 +40,9 @@ export const VENTAS_CONTABLE_MESSAGES = {
   categoriaNoImputable: (codigo: string) => `La cuenta ${codigo} no es imputable: elegí una subcuenta.`,
   categoriaInactiva: (codigo: string) => `La cuenta ${codigo} está inactiva.`,
   categoriaSoloUsd: (codigo: string) => `La cuenta ${codigo} solo acepta USD: la categoría de una venta va en pesos.`,
+  categoriaRegularizadora: (codigo: string) => `La cuenta ${codigo} es regularizadora: no sirve como categoría de una venta.`,
+  categoriaSinMarcaRegularizadora: (codigo: string) =>
+    `No se sabe si la cuenta ${codigo} es regularizadora (no se leyó la marca del Plan de cuentas): no se puede usar como categoría de una venta.`,
   otrosTributosNoPermitida: (codigo: string) => `La cuenta ${codigo} no es una cuenta de Otros Tributos de Ventas.`,
   otrosTributosInactiva: (codigo: string) => `La cuenta de Otros Tributos ${codigo} no es imputable o está inactiva.`,
   sinCategoria: "Elegí la cuenta de la categoría de la venta.",
@@ -60,20 +63,29 @@ export const VENTAS_CONTABLE_MESSAGES = {
   usdSinTc: "La venta en USD no tiene un Tipo de cambio mayor a 0: no se puede registrar el asiento.",
 } as const;
 
+/**
+ * Una cuenta del Plan con la marca Regularizadora, OBLIGATORIA (CC-F6-06a, como `CuentaCompra`): la lectura
+ * del Plan para Ventas tiene que pedir el campo (`cargarCuentasVentas`). Fail closed: una cuenta cuya marca
+ * no es exactamente `false` (true, undefined, null) nunca sirve como Categoría.
+ */
+export type CuentaVenta = CuentaContable & { regularizadora: boolean };
+
 // ── Cuentas que puede usar una venta ─────────────────────────────────────────
 
-/** null si la cuenta sirve como Categoría de una venta (Activa, imputable, rubro 4, acepta ARS); si no, el motivo. */
-export function motivoCategoriaVenta(c: CuentaContable): string | null {
+/** null si la cuenta sirve como Categoría de una venta (rubro 4, marca Regularizadora leída y en false, Activa, imputable, acepta ARS); si no, el motivo. */
+export function motivoCategoriaVenta(c: CuentaVenta): string | null {
   const M = VENTAS_CONTABLE_MESSAGES;
   if (rubroDe(c.codigo) !== 4) return M.categoriaRubro(c.codigo);
+  if (c.regularizadora !== true && c.regularizadora !== false) return M.categoriaSinMarcaRegularizadora(c.codigo);
   if (!c.imputable) return M.categoriaNoImputable(c.codigo);
   if (c.estado !== "Activa") return M.categoriaInactiva(c.codigo);
   if (c.moneda === "USD") return M.categoriaSoloUsd(c.codigo);
+  if (c.regularizadora !== false) return M.categoriaRegularizadora(c.codigo);
   return null;
 }
 
 /** Las cuentas que puede usar la Categoría de una venta. */
-export const cuentasCategoriaVentas = <C extends CuentaContable>(cuentas: readonly C[]): C[] => cuentas.filter((c) => motivoCategoriaVenta(c) === null);
+export const cuentasCategoriaVentas = <C extends CuentaVenta>(cuentas: readonly C[]): C[] => cuentas.filter((c) => motivoCategoriaVenta(c) === null);
 
 /** null si la cuenta sirve para los Otros Tributos de una venta (una de CUENTAS_SISTEMA.otrosTributosVentas, Activa, imputable, acepta ARS). */
 export function motivoOtrosTributosVenta(c: CuentaContable): string | null {
@@ -156,7 +168,7 @@ function cuentaSistema(cuentas: readonly CuentaContable[], codigo: string): Cuen
  * Venta, concepto, fecha del comprobante, Clase Normal), o el primer error. El resultado OK siempre
  * pasa validarAsiento con origen Venta (se corre acá). Nunca inventa una cuenta.
  */
-export function armarAsientoVenta(venta: VentaParaAsiento, cuentas: readonly CuentaContable[]): ResultadoAsientoVenta {
+export function armarAsientoVenta(venta: VentaParaAsiento, cuentas: readonly CuentaVenta[]): ResultadoAsientoVenta {
   const M = VENTAS_CONTABLE_MESSAGES;
   const fail = (error: string): ResultadoAsientoVenta => ({ ok: false, error });
   const { fila, ev } = venta;

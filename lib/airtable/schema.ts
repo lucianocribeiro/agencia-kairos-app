@@ -468,10 +468,17 @@ export const TABLES = {
       asientos: "fldQhDpa3csMBj0ex",
       /** Link inverso «Aplicaciones» (Aplicaciones.Movimiento de Tesorería, CC-F6-02a). Contable: solo Admin; nunca se lee, muestra ni escribe fuera de lib/contabilidad. */
       aplicaciones: "fldhWjbS4209laMM6",
+      /** singleSelect: ver `choices.tipoContable` (CC-F6-06a). Contable: solo Admin; todavía nadie lo lee ni lo escribe. */
+      tipoContable: "fldNOIs8LOPsQNVkp",
+      /** number, 4 decimales: «TC asignado» (CC-F6-06a). Contable: igual que `tipoContable`. */
+      tcAsignado: "fldSfQsa6bAWncvWc",
+      /** link → Plan de cuentas, uno o ninguno por regla de la app (CC-F6-06a); convive con `cuenta` hasta F6-10. Contable (CONTABLE_LINK_FIELDS). */
+      cuentaContable: "fldYGfxcBWmnIU59X",
     },
     choices: {
       movimiento: ["Cobranza", "Pago"],
       sumaResultados: ["S", "N"],
+      tipoContable: ["Cobranza", "Pago a proveedores", "Otros"],
     },
   },
 
@@ -727,6 +734,8 @@ export const TABLES = {
       comprasFormaDePago: "fldVAl7RbyFs6XaMC",
       /** Link inverso de Compras › «Cuenta Otros Tributos» (CC-F6-05a; lo creó Airtable, se llama «Compras 3»). Igual que `comprasCategoria`. */
       comprasOtrosTributos: "fldL6tFATiyAs69ji",
+      /** Link inverso de Tesorería › «Cuenta contable» (CC-F6-06a; lo creó Airtable). Igual que `comprasCategoria`. */
+      tesoreriaCuentaContable: "fldFnclX0xgv60Dcr",
     },
     choices: {
       tipo: ["Activo", "Pasivo", "PN", "Ingreso", "Egreso"],
@@ -977,6 +986,8 @@ export const CONTABLE_INVERSE_FIELDS = [
   TABLES.planDeCuentas.fields.comprasCategoria,
   TABLES.planDeCuentas.fields.comprasFormaDePago,
   TABLES.planDeCuentas.fields.comprasOtrosTributos,
+  // CC-F6-06a: el inverso en Plan de cuentas de Tesorería › «Cuenta contable».
+  TABLES.planDeCuentas.fields.tesoreriaCuentaContable,
 ] as const satisfies readonly FieldId[];
 
 /**
@@ -992,6 +1003,8 @@ export const CONTABLE_LINK_FIELDS = [
   TABLES.compras.fields.categoriaCuenta,
   TABLES.compras.fields.formaDePago,
   TABLES.compras.fields.cuentaOtrosTributos,
+  // CC-F6-06a: el link contable de Tesorería.
+  TABLES.tesoreria.fields.cuentaContable,
 ] as const satisfies readonly FieldId[];
 
 /** Tablas contables de Fase 6: todos sus campos son solo Admin (CONTABLE_FIELDS). */
@@ -1032,6 +1045,9 @@ export const RESTRICTED_FIELDS: ReadonlySet<string> = new Set<FieldId>([
   ...CONTABLE_LINK_FIELDS,
   /** Compras › «Asignación» (CC-F6-05a): solo Admin. */
   TABLES.compras.fields.asignacion,
+  /** Tesorería › «Tipo contable» y «TC asignado» (CC-F6-06a): solo Admin. */
+  TABLES.tesoreria.fields.tipoContable,
+  TABLES.tesoreria.fields.tcAsignado,
 ]);
 
 /**

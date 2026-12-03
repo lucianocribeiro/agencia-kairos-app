@@ -69,7 +69,7 @@ describe("schema", () => {
     const sync = Object.values(TABLES.sincronizacionesArca.fields);
     const emitidos = Object.values(TABLES.comprobantesEmitidos.fields);
     const contables = [...CONTABLE_FIELDS];
-    expect([...RESTRICTED_FIELDS].sort()).toEqual([U.passwordHash, P.valorHora, P.monedaValorHora, P.cliente, H.estadoFacturacion, U.sincronizacionesArca, ...sync, U.comprobantesEmitidos, H.comprobantesEmitidos, ...emitidos, ...contables, TABLES.compras.fields.asignacion].sort());
+    expect([...RESTRICTED_FIELDS].sort()).toEqual([U.passwordHash, P.valorHora, P.monedaValorHora, P.cliente, H.estadoFacturacion, U.sincronizacionesArca, ...sync, U.comprobantesEmitidos, H.comprobantesEmitidos, ...emitidos, ...contables, TABLES.compras.fields.asignacion, TABLES.tesoreria.fields.tipoContable, TABLES.tesoreria.fields.tcAsignado].sort());
   });
 
   it("CC-F6-01 / CC-F6-02a / CC-F6-04a: contables = todos los campos de las 5 tablas contables + los inversos que crearon + los links contables de Ventas; nadie las referencia todavía", () => {

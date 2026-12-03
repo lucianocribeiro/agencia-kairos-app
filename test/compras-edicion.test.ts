@@ -540,6 +540,12 @@ describe("CC-F6-05c · borrar una Compra borra su asiento", () => {
   });
 });
 
+describe("CC-F6-05c · duración de la ruta de edición y borrado", () => {
+  it("maxDuration = 120 explícito en PATCH/DELETE /api/admin/comprobantes/[tabla]/[id]", () => {
+    expect((itemRoute as { maxDuration?: number }).maxDuration).toBe(120);
+  });
+});
+
 describe("CC-F6-05c · lista de Compras", () => {
   type Fila = { id: string; asignacion: string | null; categoria: { nombre: string } | null; contableCompra?: { cuenta: string | null; formaDePago: string | null; asignacion: string | null; asiento: string | null } };
   const filas = async (extra = "") => (await list(extra)).json.filas as Fila[];

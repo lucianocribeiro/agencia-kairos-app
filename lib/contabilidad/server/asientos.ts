@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
 import { getAirtableClient, type AirtableRecord, type Fields } from "@/lib/airtable/client";
 import { and, field, formula, or, recordIdIs } from "@/lib/airtable/formula";
+import { pedidoNoAplicado } from "@/lib/airtable/errors";
 import { invalidFieldIds } from "@/lib/airtable/payload";
 import { TABLES } from "@/lib/airtable/schema";
 import { WRITE_MESSAGES } from "@/lib/abm/server/compensation";
@@ -140,6 +141,8 @@ export type FalloAsiento = {
   error: string;
   regla?: ReglaAsiento;
   linea?: number;
+  /** CC-F6-06c1: pudo quedar un asiento Anulado y sin vincular (alta sin respuesta o descarte sin confirmar). */
+  posibleBorrador?: true;
 };
 export type ResultadoAsiento<T> = { ok: true; data: T } | FalloAsiento;
 
@@ -832,23 +835,24 @@ async function comprobarBorrador(b: Borrador, esperadas: readonly Linea[]): Prom
  */
 async function armarYVerificar(p: Preparado, input: AsientoInput, deps: Deps, label: string): Promise<{ ok: true; b: Borrador } | FalloAsiento> {
   const b: Borrador = { asiento: null, lineas: [] };
+  /** Descarta lo creado y marca la falla si pudo quedar un borrador. */
+  const descartar = async (f: FalloAsiento, sinId = false): Promise<FalloAsiento> => {
+    const d = await descartarBorrador(b, deps, label);
+    return (b.asiento ? d === "incompleto" : sinId) ? { ...f, posibleBorrador: true } : f;
+  };
   try {
     await crearBorrador(b, p, input, deps);
-  } catch {
-    await descartarBorrador(b, deps, label);
-    return fallo(503, "revertido", ASIENTO_SERVER_MESSAGES.revertido);
+  } catch (err) {
+    // Sin ID: solo un rechazo definitivo asegura que Airtable no creó el borrador.
+    return descartar(fallo(503, "revertido", ASIENTO_SERVER_MESSAGES.revertido), !pedidoNoAplicado(err));
   }
   const motivo = await comprobarBorrador(b, input.lineas);
   if (motivo) {
     log(`${label}: el borrador no quedó como se mandó; no se activa`, { asiento: b.asiento, motivo });
-    await descartarBorrador(b, deps, label);
-    return fallo(503, "noVerificado", ASIENTO_SERVER_MESSAGES.noVerificado);
+    return descartar(fallo(503, "noVerificado", ASIENTO_SERVER_MESSAGES.noVerificado));
   }
   const cambio = await revalidarCuentas(p, input);
-  if (cambio) {
-    await descartarBorrador(b, deps, label);
-    return cambio;
-  }
+  if (cambio) return descartar(cambio);
   return { ok: true, b };
 }
 
@@ -876,7 +880,7 @@ async function resolverActivacion(b: Borrador, p: Preparado, n: number, deps: De
     const conv = await converger(ref, deps, label);
     if (restauracion === "conflicto") return fallo(409, "concurrente", ASIENTO_SERVER_MESSAGES.concurrente);
     if (restauracion === "fallo" || (conv && !conv.ok) || (activado && descarte === "incompleto")) return incompleto(label, ids);
-    return fallo(503, codigo, ASIENTO_SERVER_MESSAGES[codigo]);
+    return { ...fallo(503, codigo, ASIENTO_SERVER_MESSAGES[codigo]), ...(descarte === "incompleto" ? { posibleBorrador: true as const } : {}) };
   };
 
   const propio = await conReintento(() => leerAsiento(id));

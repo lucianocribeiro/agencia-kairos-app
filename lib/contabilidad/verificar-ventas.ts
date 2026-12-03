@@ -87,7 +87,7 @@ export function diferenciasAsientoVenta(v: VentaGuardadaContable, guardadas: rea
  * Las diferencias entre las líneas esperadas (centavos, de `armarAsientoVenta`) y las guardadas (pesos),
  * por Orden. Vacío = coinciden. La usan `--verify` y la edición (para saber si el asiento está al día).
  */
-export function compararLineas(esperadas: readonly Linea[], guardadas: readonly LineaGuardada[], comprobante: "venta" | "compra" = "venta"): string[] {
+export function compararLineas(esperadas: readonly Linea[], guardadas: readonly LineaGuardada[], comprobante: "venta" | "compra" | "cobranza" = "venta"): string[] {
   const ordenadas = [...guardadas].sort((a, b) => (a.orden ?? Number.MAX_SAFE_INTEGER) - (b.orden ?? Number.MAX_SAFE_INTEGER));
   if (ordenadas.length !== esperadas.length) return [`tiene ${ordenadas.length} líneas y la ${comprobante} pide ${esperadas.length}`];
   const out: string[] = [];

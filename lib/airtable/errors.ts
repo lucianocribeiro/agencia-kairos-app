@@ -55,6 +55,12 @@ export class AirtableError extends Error {
   }
 }
 
+/** Los códigos con los que se sabe que un pedido de alta NO se aplicó (rechazo definitivo). */
+const NO_APLICADO: ReadonlySet<AirtableErrorCode> = new Set(["invalid_input", "invalid_request", "unauthorized", "forbidden", "not_found", "rate_limited"]);
+
+/** ¿Es seguro que el alta que lanzó `err` no creó nada? Una respuesta perdida o un 5xx: no. */
+export const pedidoNoAplicado = (err: unknown): boolean => err instanceof AirtableError && NO_APLICADO.has(err.code);
+
 export function codeForStatus(status: number): AirtableErrorCode {
   if (status === 401) return "unauthorized";
   if (status === 403) return "forbidden";

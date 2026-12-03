@@ -75,6 +75,22 @@ export interface TesoreriaInicial {
   saldoFinPeriodo: number;
   totales: { entradas: number; salidas: number; neto: number; pesos: number; impacto: number; cuentaSocio: number };
   contexto: TesoreriaCtx;
+  contables: MovimientoContableDTO[];
+}
+
+/** Un movimiento con asiento (CC-F6-06c1): solo lectura, fuera de saldos y totales. */
+export interface MovimientoContableDTO {
+  id: string;
+  numero: number | null;
+  fecha: string | null;
+  movimiento: string | null;
+  tipoContable: string;
+  cuenta: string | null;
+  moneda: "ARS" | "USD" | null;
+  importe: number | null;
+  tcAsignado: number | null;
+  cliente: string | null;
+  descripcion: string;
 }
 
 type Mov = {
@@ -472,6 +488,8 @@ export function TesoreriaManager({ today, initial }: { today: string; initial: T
         </TableBody>
       </Table>
 
+      {data.contables.length > 0 && <MovimientosContables filas={data.contables} />}
+
       {data.paginas > 1 && (
         <nav aria-label="Páginas" className="flex items-center gap-3 text-sm">
           <Button variant="secondary" size="sm" disabled={loading || data.pagina <= 1} onClick={() => setPagina(data.pagina - 1)}>
@@ -510,5 +528,45 @@ export function TesoreriaManager({ today, initial }: { today: string; initial: T
         )}
       </ConfirmDialog>
     </div>
+  );
+}
+
+function MovimientosContables({ filas }: { filas: MovimientoContableDTO[] }) {
+  return (
+    <section aria-label="Movimientos con asiento contable" className="flex flex-col gap-2">
+      <h2 className="text-base font-semibold text-strong">Movimientos con asiento contable</h2>
+      <p className="text-xs text-muted">Del período, de todas las cuentas. No entran en los saldos ni en los totales de arriba, y todavía no se pueden editar ni borrar.</p>
+      <Table>
+        <TableHead>
+          <tr>
+            <TableHeaderCell>N°</TableHeaderCell>
+            <TableHeaderCell>Fecha</TableHeaderCell>
+            <TableHeaderCell>Tipo contable</TableHeaderCell>
+            <TableHeaderCell>Cuenta contable</TableHeaderCell>
+            <TableHeaderCell className="text-right">Importe</TableHeaderCell>
+            <TableHeaderCell className="text-right">TC asignado</TableHeaderCell>
+            <TableHeaderCell>Cliente</TableHeaderCell>
+            <TableHeaderCell>Descripción</TableHeaderCell>
+          </tr>
+        </TableHead>
+        <TableBody>
+          {filas.map((m) => (
+            <TableRow key={m.id}>
+              <TableCell className="tabular-nums">{m.numero ?? ""}</TableCell>
+              <TableCell className="whitespace-nowrap">{displayDate(m.fecha)}</TableCell>
+              <TableCell>{m.tipoContable}</TableCell>
+              <TableCell>{m.cuenta ?? "—"}</TableCell>
+              <TableCell numeric>
+                {m.moneda === "USD" ? "US$ " : m.moneda === "ARS" ? "$ " : ""}
+                {money(m.importe)}
+              </TableCell>
+              <TableCell numeric>{m.tcAsignado === null ? "" : formatNumber(m.tcAsignado, { maxDecimals: 4 })}</TableCell>
+              <TableCell>{m.cliente ?? "—"}</TableCell>
+              <TableCell className="max-w-64">{m.descripcion}</TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </section>
   );
 }

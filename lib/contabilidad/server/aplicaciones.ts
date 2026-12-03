@@ -22,8 +22,8 @@ import { enExclusivaDeOrigen, leerPorIds, type OrigenRef } from "./asientos";
 import { asientosVigentesDe, idsDe } from "./edicion-asientos";
 
 /**
- * Aplicaciones en Airtable (CC-F6-06b): lectura estricta, escritura para las cobranzas y los pagos
- * (CC-F6-06c/06d: todavía no hay ruta) y la guarda de edición y borrado de una Venta o Compra aplicada.
+ * Aplicaciones en Airtable (CC-F6-06b): lectura estricta, escritura para las cobranzas (CC-F6-06c1,
+ * server/cobranzas.ts; los pagos son 06d) y la guarda de edición y borrado de una Venta o Compra aplicada.
  *
  * CANDADOS: crear y borrar toman el candado del movimiento de Tesorería y después el de CADA comprobante
  * involucrado, en orden de ID (así no hay abrazo mortal), y quedan en fila con la edición y el borrado de
@@ -151,7 +151,7 @@ export type ResultadoEscritura<T> = { ok: true; data: T } | { ok: false; status:
 const fallo = (status: 400 | 404 | 409 | 500 | 503, error: string) => ({ ok: false as const, status, error });
 
 /** El candado de cada origen, anidados en el orden dado. */
-function conCandados<T>(refs: readonly OrigenRef[], fn: () => Promise<T>): Promise<T> {
+export function conCandados<T>(refs: readonly OrigenRef[], fn: () => Promise<T>): Promise<T> {
   const [primero, ...resto] = refs;
   return primero ? enExclusivaDeOrigen(primero, () => conCandados(resto, fn)) : fn();
 }
@@ -162,7 +162,7 @@ const refsDeComprobantes = (filas: readonly FilaAplicacion[]): OrigenRef[] =>
     .map(([id, tabla]) => ({ tabla, id }));
 
 /** Las filas vinculadas con un movimiento (null si no existe). LANZA si no se pueden leer. */
-async function deMovimiento(movimientoId: string): Promise<AplicacionGuardada[] | null> {
+export async function aplicacionesDeMovimiento(movimientoId: string): Promise<AplicacionGuardada[] | null> {
   const T = TABLES.tesoreria;
   const registro = await getAirtableClient().get(T.id, movimientoId, { fields: [T.fields.aplicaciones] });
   if (!registro) return null;
@@ -227,7 +227,7 @@ export function crearAplicaciones(movimientoId: string, filas: readonly FilaApli
   return conCandados<ResultadoEscritura<{ ids: string[] }>>([{ tabla: "tesoreria", id: movimientoId }, ...refs], async () => {
     // 1. Validar contra lo que hay ahora, sin escribir.
     try {
-      const previas = await deMovimiento(movimientoId);
+      const previas = await aplicacionesDeMovimiento(movimientoId);
       if (previas === null) return fallo(404, M.movimientoNoExiste);
       if (previas.length > 0) return fallo(409, M.yaTieneAplicaciones);
       const comprobantes = filas.length === 0 ? [] : await cargarAplicables(refs);
@@ -248,7 +248,7 @@ export function crearAplicaciones(movimientoId: string, filas: readonly FilaApli
       injectFault("aplicaciones:verificar");
       const leidas = await leerFilas(ids, (f) => f.movimiento === movimientoId);
       if (leidas.length !== filas.length || !leidas.every((l, i) => mismaFila(l, filas[i], movimientoId))) throw new Error("las filas releídas no coinciden");
-      const delMovimiento = await deMovimiento(movimientoId);
+      const delMovimiento = await aplicacionesDeMovimiento(movimientoId);
       if (!delMovimiento || delMovimiento.length !== ids.length) throw new Error("el movimiento tiene otras aplicaciones");
       // Otra instancia pudo aplicar a la vez: ningún comprobante puede quedar por encima de su total.
       const despues = await cargarAplicables(refs);
@@ -264,7 +264,7 @@ export function crearAplicaciones(movimientoId: string, filas: readonly FilaApli
       }
       // Un create que respondió error pudo aplicarse igual: sin sus IDs no se borra nada; se informa.
       try {
-        const sobrantes = await deMovimiento(movimientoId);
+        const sobrantes = await aplicacionesDeMovimiento(movimientoId);
         if (sobrantes && sobrantes.length > 0) {
           console.error("[aplicaciones] ALTA INCOMPLETA: el movimiento tiene aplicaciones que este pedido no puede identificar", { movimiento: movimientoId, ids: sobrantes.map((s) => s.id) });
           return fallo(500, M.incompletas(movimientoId));
@@ -286,7 +286,7 @@ export function borrarAplicacionesDeMovimiento(movimientoId: string): Promise<Re
   type R = ResultadoEscritura<{ borradas: AplicacionGuardada[] }>;
   const leer = async (): Promise<AplicacionGuardada[] | Extract<R, { ok: false }>> => {
     try {
-      const filas = await deMovimiento(movimientoId);
+      const filas = await aplicacionesDeMovimiento(movimientoId);
       return filas ?? fallo(404, M.movimientoNoExiste);
     } catch (err) {
       return err instanceof AplicacionMalFormada ? fallo(500, err.message) : fallo(503, M.noLeidasMovimiento);

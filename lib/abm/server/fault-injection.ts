@@ -17,7 +17,8 @@ import { AirtableError } from "@/lib/airtable/errors";
  * `cascade:clientes` (antes de escribir el cliente); `estado:horas:<n>` (antes del lote n del
  * Estado de facturación en lote, CC-F4-08); `import:ventas:asiento:<i>` (antes del asiento de la
  * Venta i de la tanda, 0-based, CC-F6-04b); `edit:ventas|compras:asiento` y `borrar:ventas:venta` /
- * `borrar:compras:compra` (edición y borrado con asiento, CC-F6-04c y CC-F6-05c).
+ * `borrar:compras:compra` (edición y borrado con asiento, CC-F6-04c y CC-F6-05c); `aplicaciones:crear:<i>` y
+ * `aplicaciones:verificar` (CC-F6-06b); `cobranza:movimiento`, `cobranza:asiento` y `cobranza:verificar` (CC-F6-06c1).
  */
 export function injectFault(point: string): void {
   if (process.env.NODE_ENV !== "development") return;

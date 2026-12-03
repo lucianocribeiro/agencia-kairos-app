@@ -5,6 +5,7 @@ import { invalidFieldIds } from "@/lib/airtable/payload";
 import { TABLES } from "@/lib/airtable/schema";
 import type { RawValues } from "@/lib/abm/fields";
 import type { ServiceResult } from "@/lib/abm/types";
+import { CAMPOS_MOVIMIENTO_CONTABLE, esMovimientoContable, MOVIMIENTO_CONTABLE_MESSAGES, movimientosContables, type MovimientoContable } from "@/lib/contabilidad/server/movimientos-contables";
 import { numberInputError, parseNumberInput } from "@/lib/format";
 import { toCents } from "@/lib/ventas-compras/money";
 import { shortcutRange, todayInBuenosAires, type DateRange } from "@/lib/horas/dates";
@@ -27,6 +28,8 @@ import {
  * Tesorería (Admin): lista con saldo corrido por cuenta, alta, edición y borrado de
  * movimientos. Las transferencias propias van por transferencias.ts. Los importes en
  * pesos se calculan en código (lib/tesoreria/rules.ts), nunca se leen de Airtable.
+ * CC-F6-06c1: los movimientos contables (con asiento) salen aparte en la lista, fuera de
+ * saldos y totales, y desde acá no se editan ni se borran.
  */
 
 const T = TABLES.tesoreria;
@@ -254,8 +257,9 @@ export async function createMovimiento(raw: RawValues): Promise<ServiceResult<{ 
  */
 export async function updateMovimiento(id: string, raw: RawValues): Promise<ServiceResult<{ id: string }>> {
   if (!RECORD_ID_RE.test(id)) return fail(404, TESORERIA_API_MESSAGES.noEncontrado);
-  const record = await getAirtableClient().get(T.id, id, { fields: READ_FIELDS });
+  const record = await getAirtableClient().get(T.id, id, { fields: [...READ_FIELDS, ...CAMPOS_MOVIMIENTO_CONTABLE] });
   if (!record) return fail(404, TESORERIA_API_MESSAGES.noEncontrado);
+  if (esMovimientoContable(record.fields)) return fail(409, MOVIMIENTO_CONTABLE_MESSAGES.noSeEdita);
   const stored = toMovimiento(record);
   if (stored.transferencia) return fail(409, TESORERIA_API_MESSAGES.esTransferencia);
   const input = parseInput(raw);
@@ -290,8 +294,9 @@ export async function updateMovimiento(id: string, raw: RawValues): Promise<Serv
 
 export async function deleteMovimiento(id: string): Promise<ServiceResult<{ id: string }>> {
   if (!RECORD_ID_RE.test(id)) return fail(404, TESORERIA_API_MESSAGES.noEncontrado);
-  const record = await getAirtableClient().get(T.id, id, { fields: [F.transferencia] });
+  const record = await getAirtableClient().get(T.id, id, { fields: [F.transferencia, ...CAMPOS_MOVIMIENTO_CONTABLE] });
   if (!record) return fail(404, TESORERIA_API_MESSAGES.noEncontrado);
+  if (esMovimientoContable(record.fields)) return fail(409, MOVIMIENTO_CONTABLE_MESSAGES.noSeEdita);
   if (text(record.fields[F.transferencia])) return fail(409, TESORERIA_API_MESSAGES.esTransferencia);
   await getAirtableClient().delete(T.id, [id]);
   return { ok: true, data: { id } };
@@ -340,6 +345,8 @@ export interface TesoreriaData {
   saldoFinPeriodo: number;
   totales: TotalesTesoreria;
   contexto: TesoreriaCtx;
+  /** CC-F6-06c1: los movimientos contables del período (todas las cuentas); no entran en saldos ni totales. */
+  contables: MovimientoContable[];
 }
 
 export const CONTROL_FILTROS: { value: string; label: string }[] = [
@@ -387,10 +394,14 @@ export async function listTesoreria(q: TesoreriaQuery, now = new Date()): Promis
   if (!Number.isInteger(pagina) || pagina < 1) return fail(400, TESORERIA_API_MESSAGES.filtro);
   const { range } = resolved;
 
-  const [ctx, records] = await Promise.all([loadTesoreriaCtx(), getAirtableClient().list(T.id, { fields: READ_FIELDS })]);
+  const [ctx, records] = await Promise.all([loadTesoreriaCtx(), getAirtableClient().list(T.id, { fields: [...READ_FIELDS, ...CAMPOS_MOVIMIENTO_CONTABLE] })]);
   const cuenta = ctx.cuentas.find((c) => c.id === q.cuenta);
   if (!cuenta) return fail(400, TESORERIA_API_MESSAGES.cuenta);
-  const todos = records.map(toMovimiento);
+  // Los contables van aparte: ni saldo, ni totales, ni Control de la lista vieja.
+  const todos = records.filter((r) => !esMovimientoContable(r.fields)).map(toMovimiento);
+  const enElPeriodo = (await movimientosContables(records, new Map(ctx.clientes.map((c) => [c.id, c.nombre]))))
+    .filter((m) => m.fecha !== null && m.fecha >= range.desde && m.fecha <= range.hasta && (!q.movimiento || m.movimiento === q.movimiento))
+    .sort(ordenSaldo);
   const deLaCuenta = todos.filter((m) => m.cuenta === cuenta.id);
   const enRango = deLaCuenta.filter((m) => m.fecha !== null && m.fecha >= range.desde && m.fecha <= range.hasta);
   if (enRango.length > MAX_FILAS_TESORERIA) return fail(400, TESORERIA_API_MESSAGES.demasiados);
@@ -476,6 +487,7 @@ export async function listTesoreria(q: TesoreriaQuery, now = new Date()): Promis
       saldoFinPeriodo,
       totales,
       contexto: ctx,
+      contables: enElPeriodo,
     },
   };
 }

@@ -38,11 +38,18 @@ export interface VentaNoDisponible {
   motivo: string;
 }
 
+export interface CobranzaIncompleta {
+  movimientoId: string;
+  motivo: string;
+}
+
 export interface PendientesDeCobranza {
   tipo: "cobranza";
   cliente: { id: string; nombre: string };
   ventas: VentaCobrable[];
   noDisponibles: VentaNoDisponible[];
+  /** Cobranzas del Cliente que quedaron a medias: mientras haya una, no se le puede cobrar de nuevo. */
+  cobranzasIncompletas: CobranzaIncompleta[];
 }
 
 export interface CobranzaRegistrada {

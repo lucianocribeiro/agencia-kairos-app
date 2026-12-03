@@ -52,6 +52,7 @@ const balanceRoute = await import("@/app/api/admin/contabilidad/balance/route");
 const { COBRANZA_MESSAGES: M, olvidarPedidos, registrarCobranza, VIGENCIA_PEDIDO_MS } = await import("@/lib/contabilidad/server/cobranzas");
 const { APLICACIONES_MESSAGES } = await import("@/lib/contabilidad/server/aplicaciones");
 const { guardarAsiento } = await import("@/lib/contabilidad/server/asientos");
+const { WRITE_MESSAGES } = await import("@/lib/abm/server/compensation");
 const { MOVIMIENTO_CONTABLE_MESSAGES } = await import("@/lib/contabilidad/server/movimientos-contables");
 const { MAX_VENTAS_POR_COBRANZA } = await import("@/lib/contabilidad/cobranzas");
 const { leerFilaGuardada } = await import("@/lib/contabilidad/aplicaciones");
@@ -533,17 +534,6 @@ describe("falla en cada paso: no queda nada huérfano y no se borra nada ajeno",
     expect(verificar()).toEqual([]);
   });
 
-  it("alta del asiento aplicada sin respuesta → 503, sin movimiento; solo queda el borrador Anulado y sin vincular", async () => {
-    const e = await escenario();
-    const antes = fake.rows(T.asientos.id).length;
-    fake.failAfter(alCrear(T.asientos.id), "todo", ambigua());
-    expect((await fallar(e.body)).status).toBe(503);
-    expect(movimientos()).toHaveLength(1);
-    expect(aplicaciones()).toHaveLength(1);
-    const nuevos = fake.rows(T.asientos.id).slice(antes);
-    expect(nuevos.map((a) => [a.fields[A.estado], a.fields[A.tesoreria]])).toEqual([["Anulado", undefined]]);
-  });
-
   it("la activación del asiento responde error pero se aplicó → la relectura la confirma y la cobranza queda entera", async () => {
     const e = await escenario();
     fake.failAfter((c, i) => c.method === "update" && c.tableId === T.asientos.id && i === 0, "todo", ambigua());
@@ -753,5 +743,269 @@ describe("la Tesorería y los reportes de siempre con un movimiento contable (C5
     const s = calcularSaldos(FECHA, { cuentas: c.cuentas, clientes: [{ id: ids.clienteA, nombre: "QA", sigla: "QA", activo: true }], proveedores: [], tipos }, [], items);
     expect(s.cuentas.map((x) => [x.entradas, x.salidas, x.saldoActual])).toEqual([[0, 0, 10_000]]);
     expect(s.clientes!.map((x) => x.cobrado)).toEqual([0]);
+  });
+});
+
+// ── CC-F6-06c1-FIX1 ─────────────────────────────────────────────────────────
+
+const definitiva = () => new AirtableError({ code: "invalid_request", status: 422, message: "rechazado" });
+const ambigua = () => new AirtableError({ code: "network_error", message: "sin respuesta" });
+const crea = (tableId: string) => {
+  let una = true;
+  return (c: { method: string; tableId: string }) => c.method === "create" && c.tableId === tableId && una && !(una = false);
+};
+const ANA = { email: "ana@kairos.test" };
+const BETO = { email: "beto@kairos.test" };
+const rapido = { deps: { sleep: async () => {} } };
+
+describe("B-01: el requestId es de cada actor", () => {
+  const otroAdmin = () =>
+    fake.seed(T.usuarios.id, { [U.nombre]: "Beto", [U.email]: BETO.email, [U.rol]: "Admin", [U.sigla]: "BE", [U.estado]: "Activo", [U.debeCambiarPassword]: false, [U.passwordHash]: hash });
+
+  it("A completa; B repite identificador y cuerpo → no recibe NADA de A: su pedido se valida solo y lo frena el saldo", async () => {
+    const v = await venta({ total: 100 });
+    const body = cuerpo([[v, 10_000]]);
+    const deA = await cobrar(body);
+    await loginAs(otroAdmin());
+    const m = fake.calls.length;
+    const r = await post(body);
+    expect(r.status).toBe(409);
+    expect(r.json.error).toContain("sin saldo pendiente");
+    expect(JSON.stringify(r.json)).not.toContain(deA.movimientoId);
+    expect(JSON.stringify(r.json)).not.toContain(deA.asientoId);
+    expect(Object.keys(r.json)).toEqual(["error"]);
+    expect(escrituras(m)).toEqual([]);
+    // El mismo actor sigue recibiendo su primer resultado.
+    expect(await cobrar(body)).toEqual(deA);
+  });
+
+  it("si el saldo alcanza, el pedido de B es otra cobranza, con sus propios IDs", async () => {
+    const v = await venta({ total: 100 });
+    const body = cuerpo([[v, 4_000]]);
+    const a = await registrarCobranza(body, ANA, rapido);
+    const b = await registrarCobranza(body, BETO, rapido);
+    expect(a.ok && b.ok).toBe(true);
+    if (a.ok && b.ok) expect(b.data.movimientoId).not.toBe(a.data.movimientoId);
+    expect(movimientos()).toHaveLength(2);
+    expect(await registrarCobranza(body, BETO, rapido)).toEqual(b);
+    expect(await registrarCobranza(body, { email: "ANA@kairos.test" }, rapido)).toEqual(a);
+    expect(movimientos()).toHaveLength(2);
+  });
+
+  it("con A en curso, B no ve «ya se está registrando»: espera su turno y lo frena el saldo", async () => {
+    const v = await venta({ total: 100 });
+    const body = cuerpo([[v, 10_000]]);
+    const [a, b] = await Promise.all([registrarCobranza(body, ANA, rapido), registrarCobranza(body, BETO, rapido)]);
+    expect(a.ok).toBe(true);
+    expect(b.ok).toBe(false);
+    if (!b.ok) {
+      expect(b.status).toBe(409);
+      expect(b.error).not.toBe(M.enCurso);
+      expect(b.error).toContain("sin saldo pendiente");
+    }
+    expect(movimientos()).toHaveLength(1);
+  });
+
+  it("A termina en 500 después de escribir (nada quedó): A recibe lo mismo; B, con el mismo identificador, registra la suya", async () => {
+    const v = await venta({ total: 100 });
+    const body = cuerpo([[v, 10_000]]);
+    fake.failWhen(crea(T.asientos.id), ambigua());
+    const a = await registrarCobranza(body, ANA, rapido);
+    expect(a.ok ? 0 : a.status).toBe(500);
+    expect(await registrarCobranza(body, ANA, rapido)).toEqual(a);
+    expect((await registrarCobranza(body, BETO, rapido)).ok).toBe(true);
+    expect(movimientos()).toHaveLength(1);
+  });
+
+  it("A deja una cobranza incompleta: B no recibe el resultado de A sino el rechazo por el estado del Cliente", async () => {
+    const a1 = await venta({ total: 100 });
+    const a2 = await venta({ total: 100 });
+    const body = cuerpo([[a1, 10_000], [a2, 10_000]]);
+    fake.failAfter(crea(T.aplicaciones.id), 1, ambigua());
+    const a = await registrarCobranza(body, ANA, rapido);
+    expect(a.ok ? 0 : a.status).toBe(500);
+    const b = await registrarCobranza(body, BETO, rapido);
+    expect(b.ok ? 0 : b.status).toBe(409);
+    if (!a.ok && !b.ok) {
+      expect(b.error).not.toBe(a.error);
+      expect(b.error).toContain("cobranza incompleta");
+    }
+  });
+});
+
+describe("M-01: con una cobranza incompleta no se le vuelve a cobrar al Cliente", () => {
+  /** Una cobranza de 2 Ventas cuyas Aplicaciones quedan sin confirmar. `aplicadas`: cuántas guardó Airtable. */
+  async function incierta(aplicadas: 0 | 1) {
+    const v1 = await venta({ total: 100 });
+    const v2 = await venta({ total: 100 });
+    const libre = await venta({ total: 100 });
+    const ajena = await venta({ total: 100, cliente: ids.clienteB });
+    if (aplicadas === 1) fake.failAfter(crea(AP.id), 1, ambigua());
+    else {
+      // El alta se rechaza y después no se puede releer el movimiento: no se sabe si quedó algo.
+      let rechazada = false;
+      let una = true;
+      fake.failWhen((c) => c.method === "create" && c.tableId === AP.id && !rechazada && (rechazada = true), definitiva());
+      fake.failWhen((c) => rechazada && una && c.tableId === T.tesoreria.id && JSON.stringify(c.options ?? "").includes(F.aplicaciones) && !(una = false), ambigua());
+    }
+    await loginAs(ids.admin);
+    const body = cuerpo([[v1, 5_000], [v2, 5_000]]);
+    const r = await post(body);
+    expect(r.status).toBe(500);
+    expect(r.json.error).toContain("sin confirmar");
+    expect(aplicaciones()).toHaveLength(aplicadas);
+    return { v1, v2, libre, ajena, body, movimiento: movimientos().at(-1)!.id };
+  }
+
+  it.each<[0 | 1, string]>([
+    [0, "no tiene Aplicaciones"],
+    [1, "lo aplicado (50.00) no coincide con lo acreditado en Deudores (100.00)"],
+  ])("con %i aplicación guardada: nuevo identificador, misma u otra Venta → 409 con el movimiento, sin escribir", async (aplicadas, motivo) => {
+    const e = await incierta(aplicadas);
+    for (const v of [e.v1, e.libre]) {
+      const r = await rechazo(cuerpo([[v, 1_000]]), 409);
+      expect(r.error).toBe(M.clienteIncompleto([{ movimientoId: e.movimiento, motivo }]));
+      expect(r.error).toContain("setup:tesoreria-contabilidad -- --verify");
+    }
+    // Tampoco cuando el identificador original ya venció o se olvidó (otra instancia).
+    olvidarPedidos();
+    await rechazo(e.body, 409);
+    // Otro Cliente no está bloqueado.
+    await cobrar(cuerpo([[e.ajena, 1_000]], { clienteId: ids.clienteB }));
+    const p = await pendientes(`tipo=cobranza&cliente=${ids.clienteA}`);
+    expect(p.json.cobranzasIncompletas).toEqual([{ movimientoId: e.movimiento, motivo }]);
+    expect((await pendientes(`tipo=cobranza&cliente=${ids.clienteB}`)).json.cobranzasIncompletas).toEqual([]);
+  });
+
+  it("reparado (se borra el movimiento con lo suyo) → la cobranza siguiente funciona", async () => {
+    const e = await incierta(1);
+    for (const a of aplicaciones().filter((x) => (x.fields[AP.fields.movimientoTesoreria] as string[])[0] === e.movimiento)) await fake.client.delete(AP.id, [a.id]);
+    const suyo = asientosDeTesoreria().find((a) => (a.fields[A.tesoreria] as string[])[0] === e.movimiento)!;
+    await fake.client.delete(T.lineasAsiento.id, lineasDe(fake, suyo.id).map((l) => l.id));
+    await fake.client.delete(T.asientos.id, [suyo.id]);
+    await fake.client.delete(T.tesoreria.id, [e.movimiento]);
+    await cobrar(cuerpo([[e.v1, 5_000]]));
+    expect((await pendientes(`tipo=cobranza&cliente=${ids.clienteA}`)).json.cobranzasIncompletas).toEqual([]);
+    expect(verificar()).toEqual([]);
+  });
+
+  it.each<[string, (asientoId: string) => void, string]>([
+    ["el asiento quedó Anulado", (a) => void (campos(T.asientos.id, a)![A.estado] = "Anulado"), "no tiene asiento Vigente"],
+    ["se borraron las Aplicaciones", () => void aplicaciones().splice(0), "no tiene Aplicaciones"],
+    ["una Aplicación cambiada", () => void (aplicaciones()[0].fields[AP.fields.importeAplicado] = 1), "lo aplicado (1.00) no coincide con lo acreditado en Deudores"],
+  ])("una cobranza que después se rompe (%s) también bloquea", async (_n, romper, motivo) => {
+    const v = await venta({ total: 100 });
+    const otra = await venta({ total: 100 });
+    const r = await cobrar(cuerpo([[v, 5_000]]));
+    romper(r.asientoId);
+    expect((await rechazo(cuerpo([[otra, 100]]), 409)).error).toContain(`movimiento ${r.movimientoId} (${motivo}`);
+  });
+
+  it("cobranzas completas y movimientos de siempre del Cliente nunca bloquean; dos a la vez sobre Ventas distintas entran las dos", async () => {
+    fake.seed(T.tesoreria.id, { [F.cliente]: [ids.clienteA], [F.movimiento]: "Cobranza", [F.importe]: 5 });
+    const vs = [await venta(), await venta(), await venta()];
+    await cobrar(cuerpo([[vs[0], 100]]));
+    await loginAs(ids.admin);
+    pausa = () => new Promise((r) => setTimeout(r, 1));
+    const rs = await Promise.all([post(cuerpo([[vs[1], 100]])), post(cuerpo([[vs[2], 100]]))]);
+    expect(rs.map((r) => r.status)).toEqual([201, 201]);
+  }, 30_000);
+
+  it("si no se pueden leer las cobranzas del Cliente → 503 sin escribir; en pendientes, 503", async () => {
+    const v = await venta();
+    await cobrar(cuerpo([[v, 100]]));
+    fake.failWhen((c) => c.tableId === T.tesoreria.id && JSON.stringify(c.options ?? "").includes(F.asientos), ambigua());
+    await rechazo(cuerpo([[v, 100]]), 503, M.noLeido);
+    expect((await pendientes(`tipo=cobranza&cliente=${ids.clienteA}`)).status).toBe(503);
+  });
+
+  it("Aplicaciones aplicadas enteras pero sin respuesta: la cobranza está completa (no bloquea) y el saldo ya la descuenta", async () => {
+    const v = await venta({ total: 100 });
+    fake.failAfter(crea(AP.id), "todo", ambigua());
+    await loginAs(ids.admin);
+    expect((await post(cuerpo([[v, 6_000]]))).status).toBe(500);
+    expect(verificar()).toEqual([]);
+    expect((await rechazo(cuerpo([[v, 6_000]]), 409)).error).toContain("supera su saldo");
+    const p = await pendientes(`tipo=cobranza&cliente=${ids.clienteA}`);
+    expect([p.json.cobranzasIncompletas, p.json.ventas[0].saldo]).toEqual([[], 4_000]);
+  });
+});
+
+describe("M-02: alta del asiento sin confirmar", () => {
+  /** Un borrador Anulado y sin vincular sembrado a mano. */
+  const borrador = (over: Record<string, unknown> = {}) => fake.seed(T.asientos.id, { [A.origen]: "Tesorería", [A.estado]: "Anulado", [A.fecha]: FECHA, [A.concepto]: "Cobranza · QA Cliente A", ...over });
+  async function intentar() {
+    const v = await venta({ total: 100 });
+    // Borradores parecidos que NO son de este intento.
+    const otros = [borrador({ [A.fecha]: "2026-10-19" }), borrador({ [A.concepto]: "Cobranza · QA Cliente B" }), borrador({ [A.origen]: "Venta" })];
+    const antes = fake.rows(T.asientos.id).map((a) => a.id);
+    await loginAs(ids.admin);
+    return { v, otros, antes, nuevos: () => fake.rows(T.asientos.id).filter((a) => !antes.includes(a.id)), enviar: () => post(cuerpo([[v, 1_000]])) };
+  }
+  const sinBorrarAjenos = (e: Awaited<ReturnType<typeof intentar>>) => expect(fake.rows(T.asientos.id).map((a) => a.id)).toEqual(expect.arrayContaining(e.antes));
+
+  it("respuesta perdida con el borrador creado → 500 con su ID; el movimiento se borra (nada lo vincula); no dice que no se guardó nada", async () => {
+    const e = await intentar();
+    fake.failAfter(crea(T.asientos.id), "todo", ambigua());
+    const r = await e.enviar();
+    expect(r.status).toBe(500);
+    const [nuevo] = e.nuevos();
+    expect([nuevo.fields[A.estado], nuevo.fields[A.tesoreria]]).toEqual(["Anulado", undefined]);
+    expect(movimientos()).toHaveLength(0);
+    expect(r.json.error).toBe(M.conBorrador((fake.calls.find((c) => c.method === "delete" && c.tableId === T.tesoreria.id)!.payload as string[])[0], [nuevo.id]));
+    expect(r.json.error).not.toMatch(/No se guardó|No se modificó/);
+    expect(r.json.error).toContain("setup:asientos -- --verify");
+    for (const id of e.otros) expect(r.json.error).not.toContain(id);
+    expect(fake.calls.filter((c) => c.method === "delete" && c.tableId === T.asientos.id)).toEqual([]);
+    sinBorrarAjenos(e);
+  });
+
+  it("respuesta perdida y sin borrador → 500 que dice que no se encontró ninguno", async () => {
+    const e = await intentar();
+    fake.failWhen(crea(T.asientos.id), ambigua());
+    const r = await e.enviar();
+    expect(r.status).toBe(500);
+    expect(r.json.error).toContain("no encontramos ningún borrador");
+    expect(e.nuevos()).toEqual([]);
+    expect(movimientos()).toHaveLength(0);
+    sinBorrarAjenos(e);
+  });
+
+  it("no se pueden buscar los borradores → 500 que lo dice", async () => {
+    const e = await intentar();
+    fake.failWhen(crea(T.asientos.id), ambigua());
+    fake.failWhen((c) => c.tableId === T.asientos.id && JSON.stringify(c.options ?? "").includes(A.origen) && String((c.options as { filterByFormula?: unknown }).filterByFormula).includes("Anulado"), ambigua());
+    const r = await e.enviar();
+    expect([r.status, r.json.error.includes("no pudimos buscar")]).toEqual([500, true]);
+  });
+
+  it("el borrador no se puede descartar (las líneas se rechazan y el borrado falla) → 500 con su ID", async () => {
+    const e = await intentar();
+    fake.failWhen(crea(T.lineasAsiento.id), definitiva());
+    fake.failWhen((c) => c.method === "delete" && c.tableId === T.asientos.id, ambigua());
+    const r = await e.enviar();
+    expect(r.status).toBe(500);
+    expect(r.json.error).toContain(e.nuevos()[0].id);
+  }, 30_000);
+
+  it("además no se puede borrar el movimiento → el 500 nombra el movimiento y el borrador", async () => {
+    const e = await intentar();
+    fake.failAfter(crea(T.asientos.id), "todo", ambigua());
+    fake.failWhen((c) => c.method === "delete" && c.tableId === T.tesoreria.id, ambigua());
+    const r = await e.enviar();
+    expect(r.status).toBe(500);
+    expect(r.json.error).toContain(movimientos()[0].id);
+    expect(r.json.error).toContain(e.nuevos()[0].id);
+    // Y ese movimiento bloquea la siguiente (M-01).
+    expect((await rechazo(cuerpo([[e.v, 1_000]]), 409)).error).toContain(movimientos()[0].id);
+  });
+
+  it("rechazo definitivo del alta del asiento → 503, como antes, y se puede reintentar", async () => {
+    const e = await intentar();
+    fake.failWhen(crea(T.asientos.id), definitiva());
+    const r = await e.enviar();
+    expect([r.status, r.json.error]).toEqual([503, WRITE_MESSAGES.revertido]);
+    expect(movimientos()).toHaveLength(0);
+    expect((await e.enviar()).status).toBe(201);
   });
 });

@@ -4,14 +4,15 @@ import { Compensation } from "@/lib/abm/server/compensation";
 import { injectFault } from "@/lib/abm/server/fault-injection";
 import type { ServiceResult } from "@/lib/abm/types";
 import { getAirtableClient, type Fields } from "@/lib/airtable/client";
-import { AirtableError } from "@/lib/airtable/errors";
+import { pedidoNoAplicado } from "@/lib/airtable/errors";
+import { and, eq } from "@/lib/airtable/formula";
 import { invalidFieldIds } from "@/lib/airtable/payload";
 import { TABLES } from "@/lib/airtable/schema";
 import { parseNumberInput } from "@/lib/format";
 import { isIsoDate } from "@/lib/horas/dates";
 import { toCents } from "@/lib/ventas-compras/money";
 
-import { agruparPorComprobante, APLICACION_MESSAGES, esImporteGuardado, type FilaAplicacion } from "../aplicaciones";
+import { agruparPorComprobante, APLICACION_MESSAGES, esImporteGuardado, type AplicacionGuardada, type FilaAplicacion } from "../aplicaciones";
 import type { CuentaContable, MonedaLinea } from "../asientos";
 import {
   etiquetaDeVenta,
@@ -19,6 +20,7 @@ import {
   MAX_RETENCIONES_POR_COBRANZA,
   MAX_VENTAS_POR_COBRANZA,
   porVenta,
+  type CobranzaIncompleta,
   type CobranzaRegistrada,
   type PendientesDeCobranza,
   type VentaCobrable,
@@ -30,8 +32,9 @@ import { saldoDeComprobante, SALDO_NOTAS, type SaldoDeComprobante } from "../sal
 import { armarAsientoCobranza, TESORERIA_CONTABLE_MESSAGES, type Retencion } from "../tesoreria";
 import { esTcValido } from "../tipo-cambio";
 import { monedaYTcDeVenta } from "../ventas";
-import { AplicacionMalFormada, aplicacionesDeComprobantes, aplicacionesDeMovimiento, APLICACIONES_MESSAGES, conCandados, crearAplicaciones, leerAplicaciones } from "./aplicaciones";
-import { borrarAsientoPorId, cargarCuentas, enExclusivaDeOrigen, guardarAsiento, leerAsientosDeOrigen, leerPorIds, type Actor, type AsientoInput, type Deps, type OrigenRef } from "./asientos";
+import { motivosDeCobranzaIncompleta } from "../verificar-cobranzas";
+import { AplicacionMalFormada, aplicacionesDeMovimiento, APLICACIONES_MESSAGES, conCandados, crearAplicaciones, leerAplicaciones } from "./aplicaciones";
+import { borrarAsientoPorId, cargarCuentas, enExclusivaDeOrigen, guardarAsiento, leerAsientosDeOrigen, leerPorIds, type Actor, type AsientoInput, type Deps, type FalloAsiento, type OrigenRef } from "./asientos";
 import { verificarMesAbierto } from "./cierre";
 import { asientosVigentesDe, estadoDelAsiento, idsDe, mismosCampos } from "./edicion-asientos";
 
@@ -39,7 +42,8 @@ import { asientosVigentesDe, estadoDelAsiento, idsDe, mismosCampos } from "./edi
  * Cobranzas, servidor (CC-F6-06c1): las Ventas pendientes de un Cliente y el alta de una cobranza =
  * movimiento de Tesorería + asiento + Aplicaciones, todo o nada.
  *
- * CANDADOS (solo dentro de este proceso): primero el de cada Venta en orden de ID (así el saldo que se
+ * CANDADOS (solo dentro de este proceso): primero el del Cliente (dos cobranzas suyas van en fila: una en
+ * curso no se confunde con una incompleta), después el de cada Venta en orden de ID (así el saldo que se
  * valida es el que se va a consumir), después el del movimiento recién creado (nadie más conoce su ID, así
  * que no puede haber abrazo mortal) y ahí adentro el asiento y las Aplicaciones (candados reentrantes).
  */
@@ -51,6 +55,8 @@ const CL = TABLES.clientes;
 const AP = TABLES.aplicaciones;
 const TC = TABLES.tiposComprobante;
 const RECORD_ID_RE = /^rec[A-Za-z0-9]{14}$/;
+const A = TABLES.asientos;
+const L = TABLES.lineasAsiento;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const COBRANZA_MESSAGES = {
@@ -86,8 +92,20 @@ export const COBRANZA_MESSAGES = {
   noGuardada: "No se pudo guardar la cobranza. No se guardó nada; probá de nuevo.",
   movimientoIncierto: (candidatos: readonly string[]) =>
     `No sabemos si el movimiento de Tesorería se creó (se perdió la respuesta de Airtable)${candidatos.length > 0 ? `: revisá ${candidatos.join(", ")}` : ""}. No vuelvas a cargar la cobranza: avisá a un administrador para que corra npm run setup:tesoreria-contabilidad -- --verify.`,
-  borrador: (movimiento: string) =>
-    `La cobranza no se guardó, pero pudo quedar un borrador de asiento sin vincular (movimiento ${movimiento}, ya borrado). Avisá a un administrador: lo informa npm run setup:asientos -- --verify.`,
+  clienteIncompleto: (incompletas: readonly CobranzaIncompleta[]) =>
+    `Este cliente tiene ${incompletas.length === 1 ? "una cobranza incompleta" : "cobranzas incompletas"}: ${incompletas.map((i) => `movimiento ${i.movimientoId} (${i.motivo})`).join("; ")}. No se guardó nada. Antes de volver a cobrarle hay que repararla (todavía no se puede desde la app): avisá a un administrador para que corra npm run setup:tesoreria-contabilidad -- --verify. Si otra persona la está registrando ahora, esperá unos segundos.`,
+  conBorrador: (movimiento: string, borradores: readonly string[]) =>
+    `La cobranza no se registró (el movimiento ${movimiento} se borró), pero quedaron asientos en borrador sin vincular que pueden ser de este intento: ${borradores.join(", ")}. No vuelvas a cargarla: avisá a un administrador para que los revise con npm run setup:asientos -- --verify (informa los borradores de más de 10 minutos).`,
+  sinBorrador: (movimiento: string) =>
+    `No pudimos confirmar el alta del asiento. El movimiento ${movimiento} se borró y no encontramos ningún borrador de asiento de este intento. Antes de volver a cargarla, avisá a un administrador para que lo confirme con npm run setup:asientos -- --verify (informa los borradores de más de 10 minutos).`,
+  borradorSinBuscar: (movimiento: string) =>
+    `No pudimos confirmar el alta del asiento. El movimiento ${movimiento} se borró, pero no pudimos buscar si quedó un borrador de asiento. No vuelvas a cargarla: avisá a un administrador para que corra npm run setup:asientos -- --verify (informa los borradores de más de 10 minutos).`,
+  y: (error: string, borradores: readonly string[] | null) =>
+    borradores === null
+      ? `${error} Además no pudimos buscar borradores de asiento: npm run setup:asientos -- --verify.`
+      : borradores.length > 0
+        ? `${error} Además hay asientos en borrador sin vincular que pueden ser de este intento: ${borradores.join(", ")} (npm run setup:asientos -- --verify).`
+        : error,
   incompleta: (movimiento: string, quedan: string) =>
     `La cobranza quedó incompleta (movimiento ${movimiento}; ${quedan}). No vuelvas a cargarla: avisá a un administrador para que corra npm run setup:tesoreria-contabilidad -- --verify.`,
 } as const;
@@ -164,6 +182,49 @@ async function leerCliente(id: string): Promise<{ nombre: string; ventas: string
   return r ? { nombre: texto(r.fields[CL.fields.nombre]) || "(sin nombre)", ventas: idsDe(r.fields[CL.fields.ventas]), movimientos: idsDe(r.fields[CL.fields.tesoreria]) } : null;
 }
 
+// ── Cobranzas incompletas ───────────────────────────────────────────────────
+
+/**
+ * Las cobranzas de un Cliente que quedaron a medias (misma regla que `--verify`,
+ * `motivosDeCobranzaIncompleta`). Lee solo sus movimientos, sus asientos y las líneas de los Vigentes; las
+ * Aplicaciones ya vienen leídas. LANZA si algo no se puede leer (fail closed).
+ */
+async function cobranzasIncompletas(
+  clienteId: string,
+  movimientos: readonly string[],
+  aplicaciones: readonly AplicacionGuardada[],
+  cuentas: () => Promise<readonly CuentaContable[]>,
+): Promise<CobranzaIncompleta[]> {
+  const unicos = [...new Set(movimientos)];
+  if (unicos.length === 0) return [];
+  const leidos = await leerPorIds(T.id, unicos, [F.tipoContable, F.cliente, F.asientos]);
+  if (leidos.length !== unicos.length) throw new Error("movimientos del cliente sin leer");
+  const cobranzas = leidos.filter((r) => r.fields[F.tipoContable] === "Cobranza" && idsDe(r.fields[F.cliente]).includes(clienteId));
+  if (cobranzas.length === 0) return [];
+  const asientoIds = cobranzas.flatMap((r) => idsDe(r.fields[F.asientos]));
+  const asientos = asientoIds.length === 0 ? [] : await leerPorIds(A.id, asientoIds, [A.fields.estado, A.fields.tesoreria, A.fields.lineas]);
+  const vigentes = asientos.filter((a) => a.fields[A.fields.estado] === "Vigente");
+  const lineaIds = vigentes.flatMap((a) => idsDe(a.fields[A.fields.lineas]));
+  const lineas = new Map(
+    (lineaIds.length === 0 ? [] : await leerPorIds(L.id, lineaIds, [L.fields.asiento, L.fields.cuenta, L.fields.importeMonedaOriginal])).map((r) => [r.id, r.fields]),
+  );
+  const deudores = vigentes.length === 0 ? undefined : (await cuentas()).find((c) => c.codigo === CUENTAS_SISTEMA.deudoresPorVentas)?.id;
+  return cobranzas.flatMap((m) => {
+    const suyos = vigentes
+      .filter((a) => idsDe(a.fields[A.fields.tesoreria]).includes(m.id))
+      .map((a) => ({
+        lineas: idsDe(a.fields[A.fields.lineas]).flatMap((id) => {
+          const f = lineas.get(id);
+          if (!f || !idsDe(f[L.fields.asiento]).includes(a.id)) return [];
+          const importe = f[L.fields.importeMonedaOriginal];
+          return [{ cuenta: idsDe(f[L.fields.cuenta])[0] ?? null, importeOriginal: typeof importe === "number" ? importe : null }];
+        }),
+      }));
+    const motivos = Object.values(motivosDeCobranzaIncompleta(suyos, aplicaciones.filter((f) => f.movimiento === m.id), deudores)).filter((x): x is string => x !== null);
+    return motivos.length > 0 ? [{ movimientoId: m.id, motivo: motivos.join("; ") }] : [];
+  });
+}
+
 // ── Pendientes ──────────────────────────────────────────────────────────────
 
 /** Las Ventas de un Cliente que se pueden cobrar y, aparte, las que no (con el motivo). Aplicaciones se lee UNA vez, estricta. */
@@ -173,9 +234,11 @@ export async function pendientesDeCobranza(tipo: string | null, clienteId: strin
   const cliente = await leerCliente(clienteId);
   if (!cliente) return fail(404, M.clienteNoExiste);
   let ventas: Map<string, VentaLeida>;
+  let incompletas: CobranzaIncompleta[];
   try {
     const todas = await leerAplicaciones();
     ventas = await leerVentas(cliente.ventas, async () => agruparPorComprobante("venta", todas));
+    incompletas = await cobranzasIncompletas(clienteId, cliente.movimientos, todas, cargarCuentas);
   } catch (err) {
     if (err instanceof AplicacionMalFormada) {
       log("Aplicación mal formada: no se listan los pendientes", { aplicacion: err.registro });
@@ -196,14 +259,14 @@ export async function pendientesDeCobranza(tipo: string | null, clienteId: strin
     }
   }
   const orden = <T extends { fecha: string | null; comprobante: string }>(a: T, b: T) => (a.fecha ?? "").localeCompare(b.fecha ?? "") || a.comprobante.localeCompare(b.comprobante);
-  return { ok: true, data: { tipo: "cobranza", cliente: { id: clienteId, nombre: cliente.nombre }, ventas: cobrables.sort(orden), noDisponibles: noDisponibles.sort(orden) } };
+  return { ok: true, data: { tipo: "cobranza", cliente: { id: clienteId, nombre: cliente.nombre }, ventas: cobrables.sort(orden), noDisponibles: noDisponibles.sort(orden), cobranzasIncompletas: incompletas } };
 }
 
 // ── Pedidos repetidos (C4) ──────────────────────────────────────────────────
 
 export const VIGENCIA_PEDIDO_MS = 10 * 60 * 1000;
 type Resultado = ServiceResult<CobranzaRegistrada>;
-/** `resultado` null = en curso. Solo en memoria de esta instancia (ver AGENTS.md). */
+/** Por actor y `requestId`. `resultado` null = en curso. Solo en memoria de esta instancia (ver AGENTS.md). */
 const pedidos = new Map<string, { huella: string; vence: number; resultado: Resultado | null }>();
 
 /** Para tests. */
@@ -221,7 +284,8 @@ export interface OpcionesCobranza {
 }
 
 /**
- * Registra una cobranza. Un `requestId` repetido (≈ 10 minutos) nunca crea otra: devuelve el primer
+ * Registra una cobranza. Un `requestId` repetido POR EL MISMO ACTOR (≈ 10 minutos) nunca crea otra (otro
+ * actor con el mismo identificador es otro pedido y no ve nada de este): devuelve el primer
  * resultado, o 409 si el primero sigue en curso o los datos son otros. Un rechazo que no dejó nada
  * escrito libera el identificador (se puede corregir y reenviar); un 500 después de escribir, no.
  */
@@ -230,7 +294,8 @@ export async function registrarCobranza(body: Record<string, unknown>, actor: Ac
   const { requestId, ...resto } = body;
   if (typeof requestId !== "string" || !UUID_RE.test(requestId)) return fail(400, M.requestId);
   for (const [k, p] of pedidos) if (p.resultado && p.vence <= now()) pedidos.delete(k);
-  const clave = requestId.toLowerCase();
+  // El actor es la identidad de «Creado por» (el email de la sesión).
+  const clave = JSON.stringify([actor.email.trim().toLowerCase(), requestId.toLowerCase()]);
   const huella = estable(resto);
   const previo = pedidos.get(clave);
   if (previo) {
@@ -270,7 +335,7 @@ const esObjeto = (v: unknown): v is Record<string, unknown> => Boolean(v) && typ
 interface Cabecera {
   fecha: string;
   clienteId: string;
-  cliente: { nombre: string };
+  cliente: { nombre: string; movimientos: string[] };
   cuentas: CuentaContable[];
   caja: { id: string; moneda: MonedaLinea; importe: number };
 }
@@ -296,7 +361,26 @@ async function validarCabecera(body: Record<string, unknown>): Promise<Cabecera 
   return { fecha, clienteId, cliente, cuentas, caja: { id: cuenta.id, moneda: cuenta.moneda, importe } };
 }
 
-async function registrar(body: Record<string, unknown>, actor: Actor, deps: Deps, estado: { escribio: boolean }): Promise<Resultado> {
+const colasDeCliente = new Map<string, Promise<unknown>>();
+
+/** En fila las cobranzas de un mismo Cliente (solo en esta instancia). */
+async function enExclusivaDeCliente<T>(clienteId: string, fn: () => Promise<T>): Promise<T> {
+  const actual = (colasDeCliente.get(clienteId) ?? Promise.resolve()).then(fn);
+  const cola = actual.catch(() => undefined);
+  colasDeCliente.set(clienteId, cola);
+  try {
+    return await actual;
+  } finally {
+    if (colasDeCliente.get(clienteId) === cola) colasDeCliente.delete(clienteId);
+  }
+}
+
+function registrar(body: Record<string, unknown>, actor: Actor, deps: Deps, estado: { escribio: boolean }): Promise<Resultado> {
+  const alta = () => registrarEnFila(body, actor, deps, estado);
+  return typeof body.clienteId === "string" && RECORD_ID_RE.test(body.clienteId) ? enExclusivaDeCliente(body.clienteId, alta) : alta();
+}
+
+async function registrarEnFila(body: Record<string, unknown>, actor: Actor, deps: Deps, estado: { escribio: boolean }): Promise<Resultado> {
   const cabecera = await validarCabecera(body);
   if ("ok" in cabecera) return cabecera;
   const pedidas = Array.isArray(body.aplicaciones) ? body.aplicaciones : [];
@@ -313,14 +397,19 @@ interface Preparada {
   respuesta: Omit<CobranzaRegistrada, "movimientoId" | "asientoId">;
 }
 
-/** Pasos 5 a 10 (bajo los candados de las Ventas): todo se valida contra lo que hay AHORA, sin escribir. */
+/** Pasos 5 a 10 (bajo los candados): todo se valida contra lo que hay AHORA, sin escribir. */
 async function preparar(body: Record<string, unknown>, c: Cabecera, ids: readonly string[]): Promise<Preparada | Extract<Resultado, { ok: false }>> {
+  // Aplicaciones, una sola lectura (estricta) para la guarda y para los saldos.
+  const todas = await leerAplicaciones();
+  // Con una cobranza del Cliente a medias no se registra otra: su saldo no es confiable.
+  const incompletas = await cobranzasIncompletas(c.clienteId, c.cliente.movimientos, todas, async () => c.cuentas);
+  if (incompletas.length > 0) return fail(409, M.clienteIncompleto(incompletas));
   // 5. Cada Venta: forma, existe, es del Cliente, se puede cobrar.
   const crudas = Array.isArray(body.aplicaciones) ? body.aplicaciones : null;
   if (!crudas || crudas.length === 0) return fail(400, M.sinVentas);
   if (!crudas.every((a) => esObjeto(a) && typeof a.ventaId === "string" && RECORD_ID_RE.test(a.ventaId))) return fail(400, M.formato);
   const pedidas = crudas as { ventaId: string; importe?: unknown }[];
-  const ventas = await leerVentas(ids, async (existentes) => aplicacionesDeComprobantes("ventas", existentes));
+  const ventas = await leerVentas(ids, async () => agruparPorComprobante("venta", todas));
   const elegidas: Cobrable[] = [];
   for (const { ventaId } of pedidas) {
     const v = ventas.get(ventaId);
@@ -418,9 +507,6 @@ async function preparar(body: Record<string, unknown>, c: Cabecera, ids: readonl
   };
 }
 
-/** Los códigos de Airtable con los que se sabe que un pedido de alta NO se aplicó. */
-const NO_APLICADO = new Set(["invalid_input", "invalid_request", "unauthorized", "forbidden", "not_found", "rate_limited"]);
-
 /** Tras un alta de movimiento sin respuesta: los movimientos del Cliente que podrían ser ese (solo lectura; nunca se borran). */
 async function candidatos(clienteId: string, campos: Fields): Promise<string[]> {
   try {
@@ -430,6 +516,34 @@ async function candidatos(clienteId: string, campos: Fields): Promise<string[]> 
     return leidos.filter((r) => r.fields[F.tipoContable] === "Cobranza" && r.fields[F.fecha] === campos[F.fecha] && r.fields[F.importe] === campos[F.importe] && idsDe(r.fields[F.asientos]).length === 0).map((r) => r.id);
   } catch {
     return [];
+  }
+}
+
+/** Los rechazos del motor que ocurren antes de escribir nada. */
+const ANTES_DE_ESCRIBIR = new Set(["validacion", "vinculos", "mesCerrado", "sinOrigen", "yaTieneAsiento"]);
+
+/** ¿Es seguro que el intento fallido no dejó ningún asiento? Lanzado = no se sabe. */
+const sinRestos = (f: FalloAsiento | null): boolean =>
+  f !== null && (ANTES_DE_ESCRIBIR.has(f.codigo) || (!f.posibleBorrador && (f.codigo === "revertido" || f.codigo === "noVerificado" || f.codigo === "cuentaModificada")));
+
+/**
+ * Los borradores que pueden ser de un alta de asiento sin confirmar (solo lectura; nunca se borran por
+ * suposición): origen Tesorería, Anulados, sin links, con la fecha y el concepto de este intento. null =
+ * no se pudo buscar.
+ */
+async function borradoresPosibles(asiento: AsientoInput): Promise<string[] | null> {
+  try {
+    const F_A = A.fields;
+    const leidos = await getAirtableClient().list(A.id, {
+      fields: [F_A.origen, F_A.estado, F_A.fecha, F_A.concepto, F_A.venta, F_A.compra, F_A.tesoreria],
+      filterByFormula: and(eq(F_A.origen, "Tesorería"), eq(F_A.estado, "Anulado")),
+    });
+    return leidos
+      .filter((r) => r.fields[F_A.origen] === "Tesorería" && r.fields[F_A.estado] === "Anulado" && r.fields[F_A.fecha] === asiento.fecha && texto(r.fields[F_A.concepto]) === asiento.concepto.trim())
+      .filter((r) => [F_A.venta, F_A.compra, F_A.tesoreria].every((k) => idsDe(r.fields[k]).length === 0))
+      .map((r) => r.id);
+  } catch {
+    return null;
   }
 }
 
@@ -505,7 +619,7 @@ async function validarYEscribir(body: Record<string, unknown>, c: Cabecera, ids:
     injectFault("cobranza:movimiento");
     movimiento = await tx.create(T.id, p.campos);
   } catch (err) {
-    if (err instanceof AirtableError && NO_APLICADO.has(err.code)) return fail(503, M.noGuardada);
+    if (pedidoNoAplicado(err)) return fail(503, M.noGuardada);
     const posibles = await candidatos(c.clienteId, p.campos);
     log("Alta del movimiento sin respuesta: pudo aplicarse", { cliente: c.clienteId, posibles });
     return fail(500, M.movimientoIncierto(posibles));
@@ -523,9 +637,13 @@ async function validarYEscribir(body: Record<string, unknown>, c: Cabecera, ids:
       log("El alta del asiento lanzó un error", { movimiento });
     }
     if (!guardado?.ok) {
-      const incierto = guardado?.codigo === "incompleto";
-      const falla = incierto ? fail(500, M.borrador(movimiento)) : guardado && guardado.status !== 500 ? fail(guardado.status, guardado.error) : fail(503, M.noGuardada);
-      return compensar(hecho, falla);
+      if (sinRestos(guardado)) return compensar(hecho, guardado!.status !== 500 ? fail(guardado!.status, guardado!.error) : fail(503, M.noGuardada));
+      // Pudo quedar un asiento sin vincular: se buscan los candidatos para nombrarlos.
+      const borradores = await borradoresPosibles(p.asiento);
+      log("Alta del asiento sin confirmar", { movimiento, borradores });
+      const limpio = fail(500, borradores === null ? M.borradorSinBuscar(movimiento) : borradores.length > 0 ? M.conBorrador(movimiento, borradores) : M.sinBorrador(movimiento));
+      const r = await compensar(hecho, limpio);
+      return r === limpio ? r : fail(500, M.y(r.error, borradores));
     }
     hecho.asiento = guardado.data.id;
     // (c) Las Aplicaciones (se validan otra vez adentro y compensan lo suyo).

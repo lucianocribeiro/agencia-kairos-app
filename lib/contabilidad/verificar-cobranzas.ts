@@ -7,6 +7,9 @@
  * que arma `armarAsientoCobranza` desde el movimiento, sus Aplicaciones y las retenciones leídas del propio
  * asiento (líneas completas). Ahí se controlan también las tolerancias D2 y D3.
  *
+ * `motivosDeCobranzaIncompleta` la usan también el alta y los pendientes (no se le cobra de nuevo a un Cliente
+ * con una cobranza incompleta).
+ *
  * Como en Ventas y Compras, no se vuelven a exigir sobre el pasado las reglas de las cuentas (Activa,
  * imputable, Requiere UN o Proyecto).
  */
@@ -47,6 +50,26 @@ export interface VentaDeCobranza extends ComprobanteParaSaldo {
 
 const pesos = (c: number) => (c / 100).toFixed(2);
 
+/**
+ * Las tres formas de una cobranza INCOMPLETA (null = esa está bien): sin un único asiento Vigente, sin
+ * Aplicaciones, o con lo aplicado distinto de lo que su asiento acredita en Deudores por ventas.
+ */
+export function motivosDeCobranzaIncompleta(
+  vigentes: readonly { lineas: readonly Pick<LineaGuardada, "cuenta" | "importeOriginal">[] }[],
+  filas: readonly { importe: number }[],
+  deudores: string | undefined,
+): { asiento: string | null; aplicaciones: string | null; deudores: string | null } {
+  const asiento = vigentes.length === 1 ? null : vigentes.length === 0 ? "no tiene asiento Vigente" : "tiene más de un asiento Vigente";
+  const aplicaciones = filas.length > 0 ? null : "no tiene Aplicaciones";
+  let descuadre: string | null = null;
+  if (!asiento && !aplicaciones) {
+    const acreditado = vigentes[0].lineas.filter((l) => l.cuenta === deudores).reduce((n, l) => n + toCents(l.importeOriginal ?? 0), 0);
+    const aplicado = filas.reduce((n, f) => n + f.importe, 0);
+    if (acreditado !== aplicado) descuadre = `lo aplicado (${pesos(aplicado)}) no coincide con lo acreditado en Deudores (${pesos(acreditado)})`;
+  }
+  return { asiento, aplicaciones, deudores: descuadre };
+}
+
 export function problemasDeCobranzas(
   movimientos: readonly MovimientoCobranza[],
   datos: { aplicaciones: readonly AplicacionGuardada[]; ventas: readonly VentaDeCobranza[]; asientos: readonly AsientoDeMovimiento[]; cuentas: readonly CuentaContable[] },
@@ -62,7 +85,9 @@ export function problemasDeCobranzas(
     const propios: string[] = [];
     const mal = (t: string) => propios.push(`${quien}: ${t}`);
 
-    if (vigentes.length !== 1) mal(vigentes.length === 0 ? "no tiene asiento Vigente" : "tiene más de un asiento Vigente");
+    const deudores = datos.cuentas.find((c) => c.codigo === CUENTAS_SISTEMA.deudoresPorVentas)?.id;
+    const incompleta = motivosDeCobranzaIncompleta(vigentes, filas, deudores);
+    if (incompleta.asiento) mal(incompleta.asiento);
     if (m.movimiento !== "Cobranza") mal("«Movimiento» no es Cobranza");
     const cuenta = m.cuentaContable.length === 1 ? datos.cuentas.find((c) => c.id === m.cuentaContable[0]) : undefined;
     if (m.cuentaContable.length !== 1) mal(m.cuentaContable.length === 0 ? "no tiene «Cuenta contable»" : "tiene más de una «Cuenta contable»");
@@ -72,7 +97,7 @@ export function problemasDeCobranzas(
     if (!cliente) mal("no tiene un Cliente");
     if (!esImporteGuardado(m.importe)) mal("el Importe no es un número mayor a 0 en centavos");
 
-    if (filas.length === 0) mal("no tiene Aplicaciones");
+    if (incompleta.aplicaciones) mal(incompleta.aplicaciones);
     const monedas = new Set<string>();
     const comprobantes: { id: string; moneda: "ARS" | "USD"; total: number; tc: number; importe: number }[] = [];
     for (const f of porVenta(filas, (x) => x.venta ?? x.compra ?? "")) {
@@ -102,10 +127,7 @@ export function problemasDeCobranzas(
       const caja = cuenta!;
       if (asiento.origen !== "Tesorería") mal(`el asiento ${asiento.id} no es de origen Tesorería`);
       if (asiento.fecha !== m.fecha) mal(`la fecha del asiento (${String(asiento.fecha)}) no es la del movimiento (${String(m.fecha)})`);
-      const deudores = datos.cuentas.find((c) => c.codigo === CUENTAS_SISTEMA.deudoresPorVentas)?.id;
-      const acreditado = asiento.lineas.filter((l) => l.cuenta === deudores).reduce((n, l) => n + toCents(l.importeOriginal ?? 0), 0);
-      const aplicado = comprobantes.reduce((n, c) => n + c.importe, 0);
-      if (acreditado !== aplicado) mal(`lo aplicado (${pesos(aplicado)}) no coincide con lo acreditado en Deudores (${pesos(acreditado)})`);
+      if (incompleta.deudores) mal(incompleta.deudores);
       const r = armarAsientoCobranza(
         {
           fecha: String(m.fecha),

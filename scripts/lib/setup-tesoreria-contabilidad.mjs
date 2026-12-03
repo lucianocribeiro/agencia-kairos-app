@@ -16,9 +16,16 @@
  * schema.ts; un campo «Asiento» en Tesorería; un movimiento con más de una «Cuenta contable»; una fila de
  * Aplicaciones sin exactamente un movimiento y exactamente una Venta o una Compra, con un link que no es una
  * lista, o con un «Importe aplicado» que no es un número finito, mayor a 0 y en centavos enteros.
+ * CC-F6-06b, cruces (solo lectura), con los IDs: un comprobante con más aplicado que su Total en su moneda;
+ * un movimiento que mezcla ventas y compras o monedas; una aplicación a una nota de crédito, a una compra de
+ * contado, a un comprobante que no existe o cuyo Total no se puede determinar; un comprobante nuevo (con
+ * «Categoría cuenta», o Venta de una Factura A) aplicado y sin asiento Vigente.
  *
  * Nunca imprime el token. Pedidos espaciados (≤ 4 por segundo; el límite de Airtable es 5).
  */
+import { leerFilaGuardada } from "../../lib/contabilidad/aplicaciones.ts";
+// CC-F6-06b: los cruces usan el mismo saldo que la app (alias `@/` y sin extensión: scripts/lib/ts-paths.mjs).
+import { problemasDeAplicaciones } from "../../lib/contabilidad/verificar-aplicaciones.ts";
 import { schemaTable } from "./schema-ids.mjs";
 
 export const UPDATE_SCHEMA_MESSAGE = "Actualizá schema.ts con estos IDs antes de usar la app.";
@@ -91,21 +98,6 @@ async function readRecords(request, baseId, tableId, fieldIds) {
 }
 
 const nombresDeOpciones = (f) => (f.options?.choices ?? []).map((c) => c.name);
-
-/** Cantidad de registros de un link: Airtable omite el vacío (0); cualquier otra cosa que no sea una lista → null. */
-const cantidadDeLinks = (v) => (v === undefined ? 0 : Array.isArray(v) ? v.length : null);
-
-/** ¿Es un «Importe aplicado» válido? Un número finito, mayor a 0 y en centavos enteros (como mucho 2 decimales). */
-const esImporteAplicado = (v) => typeof v === "number" && Number.isFinite(v) && v > 0 && Number(v.toFixed(2)) === v;
-
-/** Fail closed: exactamente un movimiento, exactamente una Venta o una Compra (nunca ambas) y un importe válido. */
-function filaBienFormada(campos, AP) {
-  const movimiento = cantidadDeLinks(campos?.[AP.movimientoTesoreria]);
-  const venta = cantidadDeLinks(campos?.[AP.venta]);
-  const compra = cantidadDeLinks(campos?.[AP.compra]);
-  if (movimiento === null || venta === null || compra === null) return false;
-  return movimiento === 1 && venta + compra === 1 && esImporteAplicado(campos?.[AP.importeAplicado]);
-}
 
 /** Diferencias de un campo existente contra el spec (sin contar el ID ni el inverso). */
 function revisarCampo(where, f, spec, destinoId, problems) {
@@ -215,7 +207,7 @@ export async function setupTesoreriaContabilidad({ token, baseId, mode = "dry-ru
   }
   const request = makeRequester(fetchImpl, token, sleep);
   const meta = `https://api.airtable.com/v0/meta/bases/${baseId}/tables`;
-  const schemas = Object.fromEntries(["tesoreria", "planDeCuentas", "aplicaciones", "ventas", "compras"].map((k) => [k, schemaTable(k, schemaSource)]));
+  const schemas = Object.fromEntries(["tesoreria", "planDeCuentas", "aplicaciones", "ventas", "compras", "tiposComprobante", "asientos"].map((k) => [k, schemaTable(k, schemaSource)]));
   const ids = { ...Object.fromEntries(Object.entries(schemas).map(([k, s]) => [k, s.id])), tesoreriaAsientos: schemas.tesoreria.fields.asientos };
 
   let tables;
@@ -300,10 +292,74 @@ export async function setupTesoreriaContabilidad({ token, baseId, mode = "dry-ru
   }
   const cuantos = (r, f) => (r.fields?.[f] ?? []).length;
   const multiples = movimientos.filter((r) => cuantos(r, cuentaContable) > 1).map((r) => r.id);
-  const malas = filas.filter((r) => !filaBienFormada(r.fields, AP)).map((r) => r.id);
+  const leidas = filas.map((r) => ({
+    id: r.id,
+    fila: leerFilaGuardada(r.id, { importe: r.fields?.[AP.importeAplicado], movimiento: r.fields?.[AP.movimientoTesoreria], venta: r.fields?.[AP.venta], compra: r.fields?.[AP.compra] }),
+  }));
+  const malas = leidas.filter((l) => !l.fila).map((l) => l.id);
   if (multiples.length > 0) error(`✖ Movimientos con más de una «Cuenta contable»: ${multiples.join(", ")}`);
   if (malas.length > 0) error(`✖ Filas de Aplicaciones sin exactamente un movimiento, exactamente una Venta o Compra y un importe mayor a 0 en centavos: ${malas.join(", ")}`);
-  if (multiples.length > 0 || malas.length > 0) return 1;
+  // Cruces con los comprobantes (solo las filas bien formadas; las otras ya se informaron).
+  let cruces;
+  try {
+    cruces = problemasDeAplicaciones(
+      leidas.flatMap((l) => (l.fila ? [l.fila] : [])),
+      await leerComprobantes(request, baseId, schemas),
+    );
+  } catch (err) {
+    error(`✖ No se pudieron leer los comprobantes: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
+  if (cruces.length > 0) {
+    error("✖ Cruces de Aplicaciones:");
+    for (const p of cruces) error(`  - ${p}`);
+  }
+  if (multiples.length > 0 || malas.length > 0 || cruces.length > 0) return 1;
   log(`✔ Datos: ${movimientos.length} movimientos, ninguno con más de una «Cuenta contable»; ${filas.length} aplicaciones, todas bien formadas.`);
+  log("✔ Cruces: ningún comprobante aplicado de más, ningún movimiento que mezcle ventas y compras o monedas, ninguna aplicación a una nota de crédito, a una compra de contado o a un comprobante sin su asiento.");
   return 0;
+}
+
+const primero = (v) => (Array.isArray(v) && typeof v[0] === "string" ? v[0] : null);
+const hay = (v) => Array.isArray(v) && v.length > 0;
+
+/** Las Ventas y Compras con lo que piden los cruces (todas las tablas, por páginas; solo GET). */
+async function leerComprobantes(request, baseId, schemas) {
+  const { ventas, compras, tiposComprobante, planDeCuentas, asientos } = schemas;
+  const leer = (schema, claves) => readRecords(request, baseId, schema.id, claves.map((k) => schema.fields[k]));
+  const comunes = ["impTotal", "moneda", "tipoCambio", "tipoComprobante", "categoriaCuenta"];
+  const tipos = new Map((await leer(tiposComprobante, ["signo"])).map((r) => [r.id, r.fields?.[tiposComprobante.fields.signo]]));
+  const codigos = new Map((await leer(planDeCuentas, ["codigo"])).map((r) => [r.id, String(r.fields?.[planDeCuentas.fields.codigo] ?? "").trim()]));
+  const conVigente = new Set();
+  const A = asientos.fields;
+  for (const a of await leer(asientos, ["estado", "venta", "compra"])) {
+    if (a.fields?.[A.estado] !== "Vigente") continue;
+    for (const id of [...(a.fields[A.venta] ?? []), ...(a.fields[A.compra] ?? [])]) conVigente.add(id);
+  }
+  const salida = [];
+  for (const [tipo, schema, extra] of [
+    ["venta", ventas, "comprobantesEmitidos"],
+    ["compra", compras, "formaDePago"],
+  ]) {
+    const F = schema.fields;
+    for (const r of await leer(schema, [...comunes, extra])) {
+      const f = r.fields ?? {};
+      const conCuenta = hay(f[F.categoriaCuenta]);
+      const forma = tipo === "compra" ? primero(f[F.formaDePago]) : null;
+      const signo = tipos.get(primero(f[F.tipoComprobante]));
+      salida.push({
+        tipo,
+        id: r.id,
+        moneda: f[F.moneda],
+        tipoCambio: f[F.tipoCambio],
+        impTotal: f[F.impTotal],
+        signo: typeof signo === "number" ? signo : 0,
+        conCuenta,
+        formaDePago: forma ? { codigo: codigos.get(forma) ?? null } : null,
+        requiereAsiento: conCuenta || (tipo === "venta" && hay(f[F.comprobantesEmitidos])),
+        vigente: conVigente.has(r.id),
+      });
+    }
+  }
+  return salida;
 }

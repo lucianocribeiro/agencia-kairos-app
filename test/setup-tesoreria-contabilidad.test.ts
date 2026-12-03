@@ -1,9 +1,11 @@
+import { execFileSync } from "node:child_process";
+
 import { describe, expect, it } from "vitest";
 
 import { TABLES } from "@/lib/airtable/schema";
 
 import { APLICACIONES_CAMPOS, MIN_INTERVAL_MS, setupTesoreriaContabilidad, TESORERIA_CAMPOS, UPDATE_SCHEMA_MESSAGE } from "../scripts/lib/setup-tesoreria-contabilidad.mjs";
-import { read } from "./source-files";
+import { read, ROOT } from "./source-files";
 
 /**
  * setup:tesoreria-contabilidad (CC-F6-06a) con una Meta API y una API de registros falsas y estrictas
@@ -48,7 +50,30 @@ function base(completa: boolean): Table[] {
   return [tesoreria, plan, aplicaciones];
 }
 
-function fakeAirtable(tables: Table[], opts: { movimientos?: Rec[]; aplicaciones?: Rec[]; pagina?: number; rechazar?: (method: string) => boolean } = {}) {
+const V = TABLES.ventas.fields;
+const C = TABLES.compras.fields;
+const TC = TABLES.tiposComprobante;
+const AS = TABLES.asientos;
+const PESOS_FACTURA = "recTIPOFACTURA001";
+const NOTA_CREDITO = "recTIPONOTACRED01";
+const CAJA = "recCUENTACAJA0001";
+const PROVEEDORES = "recCUENTAPROV0001";
+const venta = (id: string, over: Record<string, unknown> = {}): Rec => ({ id, fields: { [V.impTotal]: 10_000_000, [V.moneda]: "$", [V.tipoComprobante]: [PESOS_FACTURA], ...over } });
+const compra = (id: string, over: Record<string, unknown> = {}): Rec => ({ id, fields: { [C.impTotal]: 1000, [C.moneda]: "$", [C.tipoComprobante]: [PESOS_FACTURA], ...over } });
+interface Datos {
+  ventas?: Rec[];
+  compras?: Rec[];
+  asientos?: Rec[];
+}
+
+function fakeAirtable(tables: Table[], opts: Datos & { movimientos?: Rec[]; aplicaciones?: Rec[]; pagina?: number; rechazar?: (method: string) => boolean } = {}) {
+  const otras: Record<string, Rec[]> = {
+    [TABLES.ventas.id]: opts.ventas ?? [venta("recV")],
+    [TABLES.compras.id]: opts.compras ?? [compra("recCo")],
+    [TABLES.asientos.id]: opts.asientos ?? [],
+    [TC.id]: [{ id: PESOS_FACTURA, fields: { [TC.fields.signo]: 1 } }, { id: NOTA_CREDITO, fields: { [TC.fields.signo]: -1 } }],
+    [PC.id]: [{ id: CAJA, fields: { [PC.fields.codigo]: "1.1.1.01" } }, { id: PROVEEDORES, fields: { [PC.fields.codigo]: "2.1.1.01" } }],
+  };
   const calls: { method: string; url: string; body?: Record<string, unknown>; at: number }[] = [];
   let seq = 0;
   const paginar = (records: Rec[], url: string) => {
@@ -64,6 +89,8 @@ function fakeAirtable(tables: Table[], opts: { movimientos?: Rec[]; aplicaciones
     if (opts.rechazar?.(method)) return Response.json({ error: { type: "INVALID_REQUEST_UNKNOWN" } }, { status: 422 });
     if (method === "GET" && url.startsWith(`https://api.airtable.com/v0/${BASE}/${T.id}?`)) return paginar(opts.movimientos ?? [], url);
     if (method === "GET" && url.startsWith(`https://api.airtable.com/v0/${BASE}/${AP.id}?`)) return paginar(opts.aplicaciones ?? [], url);
+    const otra = Object.keys(otras).find((t) => url.startsWith(`https://api.airtable.com/v0/${BASE}/${t}?`));
+    if (method === "GET" && otra) return paginar(otras[otra], url);
     if (method === "GET" && url === `https://api.airtable.com/v0/meta/bases/${BASE}/tables`) return Response.json({ tables: structuredClone(tables) });
     if (method === "POST" && url === `https://api.airtable.com/v0/meta/bases/${BASE}/tables/${T.id}/fields`) {
       const s = TESORERIA_CAMPOS.find((x) => x.name === body.name)!;
@@ -215,7 +242,8 @@ describe("setup:tesoreria-contabilidad (CC-F6-06a)", () => {
 
   it("--verify: filas válidas pasan (con Venta o con Compra; importes con centavos que no son exactos en binario)", async () => {
     const importes = [10, 0.01, 0.29, 1.15, 10.07, 1234567.89];
-    const aplicaciones = [...importes.map((x, i) => fila(`recOK${i}`, { [AI]: x })), fila("recCOMPRA", { [AP.fields.venta]: undefined, [AP.fields.compra]: ["recCo"] })];
+    // La compra va en otro movimiento: uno solo no mezcla ventas y compras (CC-F6-06b).
+    const aplicaciones = [...importes.map((x, i) => fila(`recOK${i}`, { [AI]: x })), fila("recCOMPRA", { [AP.fields.movimientoTesoreria]: ["recM2"], [AP.fields.venta]: undefined, [AP.fields.compra]: ["recCo"] })];
     const r = await correr("verify", fakeAirtable(base(true), { aplicaciones }));
     expect(r.code).toBe(0);
     expect(r.out).toContain(`${importes.length + 1} aplicaciones, todas bien formadas`);
@@ -234,5 +262,62 @@ describe("setup:tesoreria-contabilidad (CC-F6-06a)", () => {
     expect(esperas.length).toBeGreaterThan(0);
     expect(Math.max(...esperas)).toBeLessThanOrEqual(MIN_INTERVAL_MS);
     expect(await setupTesoreriaContabilidad({ mode: "verify", error: () => {} })).toBe(1);
+  });
+});
+
+describe("setup:tesoreria-contabilidad · cruces entre Aplicaciones y comprobantes (CC-F6-06b)", () => {
+  const AI = AP.fields.importeAplicado;
+  const aVenta = (id: string, ventaId: string, importe = 10, movimiento = "recM") => fila(id, { [AI]: importe, [AP.fields.venta]: [ventaId], [AP.fields.movimientoTesoreria]: [movimiento] });
+  const aCompra = (id: string, compraId: string, importe = 10, movimiento = "recM") => fila(id, { [AI]: importe, [AP.fields.venta]: undefined, [AP.fields.compra]: [compraId], [AP.fields.movimientoTesoreria]: [movimiento] });
+  const vigenteDe = (id: string, link: "venta" | "compra", comprobante: string, estado = "Vigente"): Rec => ({ id, fields: { [AS.fields.estado]: estado, [AS.fields[link]]: [comprobante] } });
+
+  it.each<[string, Datos & { aplicaciones: Rec[] }, string]>([
+    ["aplicado de más (sumando dos filas)", { ventas: [venta("recV1", { [V.impTotal]: 100 })], aplicaciones: [aVenta("recA1", "recV1", 60), aVenta("recA2", "recV1", 40.01, "recM2")] }, "Venta recV1 (aplicaciones recA1, recA2): lo aplicado (100.01) supera su Total (100.00 ARS)"],
+    ["aplicado de más en dólares", { ventas: [venta("recV1", { [V.impTotal]: 100, [V.moneda]: "DOL", [V.tipoCambio]: 1000 })], aplicaciones: [aVenta("recA1", "recV1", 100.01)] }, "supera su Total (100.00 USD)"],
+    ["nota de crédito", { ventas: [venta("recNC", { [V.tipoComprobante]: [NOTA_CREDITO] })], aplicaciones: [aVenta("recA1", "recNC")] }, "Venta recNC (aplicaciones recA1): es una nota de crédito"],
+    ["compra de contado", { compras: [compra("recC1", { [C.formaDePago]: [CAJA] })], aplicaciones: [aCompra("recA1", "recC1")] }, "Compra recC1 (aplicaciones recA1): es una compra de contado"],
+    ["el comprobante no existe", { aplicaciones: [aVenta("recA1", "recFANTASMA")] }, "Venta recFANTASMA (aplicaciones recA1): el comprobante no existe"],
+    ["Total indeterminable (moneda no soportada)", { ventas: [venta("recV1", { [V.moneda]: "EUR" })], aplicaciones: [aVenta("recA1", "recV1")] }, "no se puede determinar su Total"],
+    ["comprobante nuevo sin asiento", { ventas: [venta("recV1", { [V.categoriaCuenta]: [CAJA] })], aplicaciones: [aVenta("recA1", "recV1")] }, "Venta recV1 (aplicaciones recA1): no tiene asiento Vigente"],
+    ["comprobante nuevo con el asiento Anulado", { compras: [compra("recC1", { [C.categoriaCuenta]: [CAJA], [C.formaDePago]: [PROVEEDORES] })], asientos: [vigenteDe("recAS", "compra", "recC1", "Anulado")], aplicaciones: [aCompra("recA1", "recC1")] }, "Compra recC1 (aplicaciones recA1): no tiene asiento Vigente"],
+    ["Venta de una Factura A sin asiento", { ventas: [venta("recV1", { [V.comprobantesEmitidos]: ["recFA"] })], aplicaciones: [aVenta("recA1", "recV1")] }, "no tiene asiento Vigente"],
+    ["un movimiento mezcla ventas y compras", { aplicaciones: [aVenta("recA1", "recV"), aCompra("recA2", "recCo")] }, "Movimiento recM (aplicaciones recA1, recA2): mezcla ventas y compras"],
+    ["un movimiento mezcla monedas", { ventas: [venta("recV1"), venta("recV2", { [V.moneda]: "DOL", [V.tipoCambio]: 1000 })], aplicaciones: [aVenta("recA1", "recV1"), aVenta("recA2", "recV2")] }, "aplica a comprobantes de monedas distintas (ARS y USD)"],
+  ])("%s → 1 con los IDs, solo GET", async (_n, datos, texto) => {
+    const f = fakeAirtable(base(true), datos);
+    const r = await correr("verify", f);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("✖ Cruces de Aplicaciones:");
+    expect(r.err).toContain(texto);
+    expect(escrituras(f)).toEqual([]);
+  });
+
+  it("datos sanos (aplicado justo el total, comprobante nuevo con Vigente, dos movimientos) → 0; las tablas se leen por páginas", async () => {
+    const ventas = [venta("recV1", { [V.impTotal]: 100, [V.categoriaCuenta]: [CAJA] }), venta("recV2"), venta("recV3")];
+    const compras = [compra("recC1", { [C.formaDePago]: [PROVEEDORES], [C.categoriaCuenta]: [CAJA] })];
+    const asientos = [vigenteDe("recAS1", "venta", "recV1"), vigenteDe("recAS2", "compra", "recC1")];
+    const f = fakeAirtable(base(true), { ventas, compras, asientos, pagina: 1, aplicaciones: [aVenta("recA1", "recV1", 60), aVenta("recA2", "recV1", 40, "recM2"), aCompra("recA3", "recC1", 1000, "recM3")] });
+    const r = await correr("verify", f);
+    expect(r.err).toBe("");
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("✔ Cruces:");
+    expect(f.calls.filter((c) => c.url.includes(`/${TABLES.ventas.id}?`))).toHaveLength(3);
+    expect(escrituras(f)).toEqual([]);
+  });
+
+  it("no se pueden leer los comprobantes → 1", async () => {
+    const f = fakeAirtable(base(true));
+    const roto = (async (input: string | URL | Request, init?: RequestInit) => (String(input).includes(`/${TABLES.ventas.id}?`) ? Response.json({ error: { type: "X" } }, { status: 500 }) : f.fetch(input, init))) as typeof fetch;
+    const r = await correr("verify", { ...f, fetch: roto });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("No se pudieron leer los comprobantes");
+  });
+
+  it("Node real carga el script con sus módulos TypeScript, y package.json lo corre con el hook", () => {
+    const codigo = 'const m = await import("./scripts/lib/setup-tesoreria-contabilidad.mjs"); console.log(typeof m.setupTesoreriaContabilidad);';
+    const salida = execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--import", "./scripts/lib/ts-paths.mjs", "--input-type=module", "-e", codigo], { cwd: ROOT, encoding: "utf8" });
+    expect(salida.trim()).toBe("function");
+    const pkg = JSON.parse(read("package.json")) as { scripts: Record<string, string> };
+    expect(pkg.scripts["setup:tesoreria-contabilidad"]).toContain("--import ./scripts/lib/ts-paths.mjs");
   });
 });

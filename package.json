@@ -21,7 +21,7 @@
     "setup:asientos": "node --experimental-strip-types --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --import ./scripts/lib/ts-paths.mjs scripts/setup-asientos.mjs",
     "setup:ventas-contabilidad": "node --experimental-strip-types --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/setup-ventas-contabilidad.mjs",
     "setup:compras-contabilidad": "node --experimental-strip-types --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/setup-compras-contabilidad.mjs",
-    "setup:tesoreria-contabilidad": "node scripts/setup-tesoreria-contabilidad.mjs",
+    "setup:tesoreria-contabilidad": "node --experimental-strip-types --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --import ./scripts/lib/ts-paths.mjs scripts/setup-tesoreria-contabilidad.mjs",
     "migrate:clientes-estado": "node scripts/migrate-clientes-estado.mjs",
     "bootstrap:admin": "node --experimental-strip-types --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/bootstrap-admin.mjs"
   },

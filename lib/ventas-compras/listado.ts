@@ -5,6 +5,7 @@
  * client-safe; el servidor arma los `ComprobanteGuardado` desde Airtable.
  */
 import type { ContableFilaCompra } from "@/lib/contabilidad/compras-importacion";
+import { ESTADOS_SALDO_FILTRO, type SaldoDeComprobante } from "@/lib/contabilidad/saldo-comprobante";
 import type { ContableFilaVenta } from "@/lib/contabilidad/ventas-importacion";
 
 import type { Kind } from "./columns";
@@ -98,6 +99,8 @@ export interface FilaListado {
   contable?: ContableFilaVenta;
   /** Solo Compras, en la lista (Admin): lo mismo, con la Forma de pago (CC-F6-05c). */
   contableCompra?: ContableFilaCompra;
+  /** En la lista (Admin): Saldo pendiente y estado derivados (CC-F6-06b); ausente si no se pudieron calcular. */
+  saldo?: SaldoDeComprobante;
 }
 
 const refOf = (list: readonly Ref[] | readonly { id: string; nombre: string }[], id: string | null): Ref | null => {
@@ -173,12 +176,16 @@ export interface FiltrosListado {
   control?: string | null;
   /** Solo Compras: «Corporativo», «SK», «LR» o SIN_ASIGNACION (la guardada). */
   asignacion?: string | null;
+  /** Valor de ESTADOS_SALDO_FILTRO (CC-F6-06b). Las filas sin estado solo aparecen sin filtro. */
+  estado?: string | null;
 }
 
 /** Filtros por valores efectivos (se aplican en código). La Fecha se filtra antes, en el servidor. */
 export function filtrar(rows: readonly FilaListado[], f: FiltrosListado): FilaListado[] {
   const controlMessage = f.control && f.control !== "ok" && f.control !== "observaciones" ? (MENSAJES as Record<string, string>)[f.control] : null;
+  const estado = ESTADOS_SALDO_FILTRO.find((e) => e.value === f.estado)?.estado ?? null;
   return rows.filter((r) => {
+    if (estado && r.saldo?.estado !== estado) return false;
     const mes = r.mesDevengado?.slice(0, 7) ?? "";
     if (f.mesDesde && !(mes && mes >= f.mesDesde)) return false;
     if (f.mesHasta && !(mes && mes <= f.mesHasta)) return false;

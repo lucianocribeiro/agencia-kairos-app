@@ -3,11 +3,12 @@ import "server-only";
 import { Compensation } from "@/lib/abm/server/compensation";
 import { injectFault } from "@/lib/abm/server/fault-injection";
 import type { ServiceResult } from "@/lib/abm/types";
-import { getAirtableClient, type Fields } from "@/lib/airtable/client";
+import { getAirtableClient, type AirtableRecord, type Fields } from "@/lib/airtable/client";
 import { pedidoNoAplicado } from "@/lib/airtable/errors";
 import { and, eq } from "@/lib/airtable/formula";
 import { invalidFieldIds } from "@/lib/airtable/payload";
 import { TABLES } from "@/lib/airtable/schema";
+import { AUTH_MESSAGES, AuthError } from "@/lib/auth/guards";
 import { parseNumberInput } from "@/lib/format";
 import { isIsoDate } from "@/lib/horas/dates";
 import { toCents } from "@/lib/ventas-compras/money";
@@ -88,6 +89,8 @@ export const COBRANZA_MESSAGES = {
   repetida: APLICACION_MESSAGES.repetido,
   tcSobra: "Una cobranza en pesos de ventas en pesos no lleva tipo de cambio.",
   descripcion: "La descripción no puede superar los 2000 caracteres.",
+  cobranzaSinLeer: "No se pudo leer el asiento o sus líneas de una cobranza anterior; reintentá.",
+  demasiadosPedidos: "Hay demasiadas cobranzas en curso. No se guardó nada; probá de nuevo en unos minutos.",
   noLeido: "No pudimos verificar los datos de la cobranza. No se guardó nada; probá de nuevo.",
   noGuardada: "No se pudo guardar la cobranza. No se guardó nada; probá de nuevo.",
   movimientoIncierto: (candidatos: readonly string[]) =>
@@ -184,10 +187,24 @@ async function leerCliente(id: string): Promise<{ nombre: string; ventas: string
 
 // ── Cobranzas incompletas ───────────────────────────────────────────────────
 
+/** Falta un asiento o una línea referenciados por una cobranza: sin todo no se puede juzgar. */
+class CobranzaSinLeer extends Error {}
+
+/** `leerPorIds` omite lo que no vuelve: acá tienen que volver TODOS los pedidos, o se lanza. */
+async function leerTodos(tableId: string, recordIds: readonly string[], fields: readonly string[]): Promise<AirtableRecord[]> {
+  const pedidos = [...new Set(recordIds)];
+  if (pedidos.length === 0) return [];
+  const leidos = await leerPorIds(tableId, pedidos, fields);
+  const vueltos = new Set(leidos.map((r) => r.id));
+  if (leidos.length !== pedidos.length || !pedidos.every((id) => vueltos.has(id))) throw new CobranzaSinLeer();
+  return leidos;
+}
+
 /**
  * Las cobranzas de un Cliente que quedaron a medias (misma regla que `--verify`,
- * `motivosDeCobranzaIncompleta`). Lee solo sus movimientos, sus asientos y las líneas de los Vigentes; las
- * Aplicaciones ya vienen leídas. LANZA si algo no se puede leer (fail closed).
+ * `motivosDeCobranzaIncompleta`). Lee solo sus movimientos, todos los asientos que referencian y todas las
+ * líneas de esos asientos; las Aplicaciones ya vienen leídas. LANZA si algo no se puede leer o si falta
+ * cualquiera de los registros referenciados (fail closed).
  */
 async function cobranzasIncompletas(
   clienteId: string,
@@ -202,12 +219,10 @@ async function cobranzasIncompletas(
   const cobranzas = leidos.filter((r) => r.fields[F.tipoContable] === "Cobranza" && idsDe(r.fields[F.cliente]).includes(clienteId));
   if (cobranzas.length === 0) return [];
   const asientoIds = cobranzas.flatMap((r) => idsDe(r.fields[F.asientos]));
-  const asientos = asientoIds.length === 0 ? [] : await leerPorIds(A.id, asientoIds, [A.fields.estado, A.fields.tesoreria, A.fields.lineas]);
+  const asientos = await leerTodos(A.id, asientoIds, [A.fields.estado, A.fields.tesoreria, A.fields.lineas]);
   const vigentes = asientos.filter((a) => a.fields[A.fields.estado] === "Vigente");
-  const lineaIds = vigentes.flatMap((a) => idsDe(a.fields[A.fields.lineas]));
-  const lineas = new Map(
-    (lineaIds.length === 0 ? [] : await leerPorIds(L.id, lineaIds, [L.fields.asiento, L.fields.cuenta, L.fields.importeMonedaOriginal])).map((r) => [r.id, r.fields]),
-  );
+  const lineaIds = asientos.flatMap((a) => idsDe(a.fields[A.fields.lineas]));
+  const lineas = new Map((await leerTodos(L.id, lineaIds, [L.fields.asiento, L.fields.cuenta, L.fields.importeMonedaOriginal])).map((r) => [r.id, r.fields]));
   const deudores = vigentes.length === 0 ? undefined : (await cuentas()).find((c) => c.codigo === CUENTAS_SISTEMA.deudoresPorVentas)?.id;
   return cobranzas.flatMap((m) => {
     const suyos = vigentes
@@ -244,6 +259,10 @@ export async function pendientesDeCobranza(tipo: string | null, clienteId: strin
       log("Aplicación mal formada: no se listan los pendientes", { aplicacion: err.registro });
       return fail(500, err.message);
     }
+    if (err instanceof CobranzaSinLeer) {
+      log("Cobranza anterior con asiento o líneas sin leer: no se listan los pendientes", { cliente: clienteId });
+      return fail(503, M.cobranzaSinLeer);
+    }
     log("No se pudieron leer los pendientes", { cliente: clienteId });
     return fail(503, APLICACIONES_MESSAGES.listaNoLeida);
   }
@@ -265,13 +284,37 @@ export async function pendientesDeCobranza(tipo: string | null, clienteId: strin
 // ── Pedidos repetidos (C4) ──────────────────────────────────────────────────
 
 export const VIGENCIA_PEDIDO_MS = 10 * 60 * 1000;
+/** Vida máxima de un pedido en curso (muy por encima de `maxDuration` = 120 s): uno que nunca termina no queda para siempre. */
+export const VIGENCIA_EN_CURSO_MS = 15 * 60 * 1000;
+/** Tope de pedidos recordados por instancia. */
+export const MAX_PEDIDOS = 5000;
 type Resultado = ServiceResult<CobranzaRegistrada>;
-/** Por actor y `requestId`. `resultado` null = en curso. Solo en memoria de esta instancia (ver AGENTS.md). */
-const pedidos = new Map<string, { huella: string; vence: number; resultado: Resultado | null }>();
+interface Pedido {
+  huella: string;
+  vence: number;
+  /** null = en curso. */
+  resultado: Resultado | null;
+}
+/** Por actor y `requestId`. Solo en memoria de esta instancia (ver AGENTS.md). */
+const pedidos = new Map<string, Pedido>();
 
 /** Para tests. */
 export function olvidarPedidos(): void {
   pedidos.clear();
+}
+
+/**
+ * Hace lugar para un pedido nuevo (los vencidos ya se sacaron): salen los terminados más viejos. Uno en
+ * curso nunca sale antes de vencer; false = el tope está ocupado entero por pedidos en curso.
+ */
+function hacerLugar(tope: number): boolean {
+  while (pedidos.size >= tope) {
+    let viejo: [string, number] | null = null;
+    for (const [k, p] of pedidos) if (p.resultado && (viejo === null || p.vence < viejo[1])) viejo = [k, p.vence];
+    if (!viejo) return false;
+    pedidos.delete(viejo[0]);
+  }
+  return true;
 }
 
 /** JSON con las claves ordenadas: el mismo pedido da la misma huella. */
@@ -281,6 +324,8 @@ const estable = (v: unknown): string =>
 export interface OpcionesCobranza {
   deps?: Deps;
   now?: () => number;
+  /** Para tests: el tope de `MAX_PEDIDOS`. */
+  maxPedidos?: number;
 }
 
 /**
@@ -288,22 +333,29 @@ export interface OpcionesCobranza {
  * actor con el mismo identificador es otro pedido y no ve nada de este): devuelve el primer
  * resultado, o 409 si el primero sigue en curso o los datos son otros. Un rechazo que no dejó nada
  * escrito libera el identificador (se puede corregir y reenviar); un 500 después de escribir, no.
+ * Sin una identidad (email no vacío) → AuthError 401, antes de mirar nada.
  */
 export async function registrarCobranza(body: Record<string, unknown>, actor: Actor, opciones: OpcionesCobranza = {}): Promise<Resultado> {
+  // Primero la identidad: sin ella no hay clave propia en la memoria de pedidos.
+  const email: unknown = (actor as Actor | null | undefined)?.email;
+  if (typeof email !== "string" || email.trim() === "") throw new AuthError(401, AUTH_MESSAGES.noSession);
   const now = opciones.now ?? Date.now;
   const { requestId, ...resto } = body;
   if (typeof requestId !== "string" || !UUID_RE.test(requestId)) return fail(400, M.requestId);
-  for (const [k, p] of pedidos) if (p.resultado && p.vence <= now()) pedidos.delete(k);
+  for (const [k, p] of pedidos) if (p.vence <= now()) pedidos.delete(k);
   // El actor es la identidad de «Creado por» (el email de la sesión).
-  const clave = JSON.stringify([actor.email.trim().toLowerCase(), requestId.toLowerCase()]);
+  const clave = JSON.stringify([email.trim().toLowerCase(), requestId.toLowerCase()]);
   const huella = estable(resto);
   const previo = pedidos.get(clave);
   if (previo) {
     if (previo.huella !== huella) return fail(409, M.repetido);
     return previo.resultado ?? fail(409, M.enCurso);
   }
-  const pedido = { huella, vence: Infinity, resultado: null as Resultado | null };
+  if (!hacerLugar(opciones.maxPedidos ?? MAX_PEDIDOS)) return fail(503, M.demasiadosPedidos);
+  const pedido: Pedido = { huella, vence: now() + VIGENCIA_EN_CURSO_MS, resultado: null };
   pedidos.set(clave, pedido);
+  // Si este pedido venció en curso, la clave puede ser ya de otro: solo se toca la entrada propia.
+  const esPropia = () => pedidos.get(clave) === pedido;
   const estado = { escribio: false };
   let resultado: Resultado;
   try {
@@ -311,12 +363,13 @@ export async function registrarCobranza(body: Record<string, unknown>, actor: Ac
   } catch (err) {
     // Antes de escribir: el error sigue su camino (adminRoute) y el identificador queda libre.
     if (!estado.escribio) {
-      pedidos.delete(clave);
+      if (esPropia()) pedidos.delete(clave);
       throw err;
     }
     log("Error no esperado después de empezar a escribir", { error: err instanceof Error ? err.name : "desconocido" });
     resultado = fail(500, M.incompleta("sin confirmar", "no sabemos qué quedó guardado"));
   }
+  if (!esPropia()) return resultado;
   if (resultado.ok || (estado.escribio && resultado.status === 500)) Object.assign(pedido, { resultado, vence: now() + VIGENCIA_PEDIDO_MS });
   else pedidos.delete(clave);
   return resultado;
@@ -607,6 +660,10 @@ async function validarYEscribir(body: Record<string, unknown>, c: Cabecera, ids:
     p = preparada;
   } catch (err) {
     if (err instanceof AplicacionMalFormada) return fail(500, err.message);
+    if (err instanceof CobranzaSinLeer) {
+      log("Cobranza anterior con asiento o líneas sin leer: no se registra otra", { cliente: c.clienteId });
+      return fail(503, M.cobranzaSinLeer);
+    }
     log("No se pudo validar la cobranza", { cliente: c.clienteId });
     return fail(503, M.noLeido);
   }

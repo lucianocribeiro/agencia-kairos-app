@@ -49,7 +49,7 @@ const cobranzasRoute = await import("@/app/api/admin/tesoreria/cobranzas/route")
 const tesoreriaRoute = await import("@/app/api/admin/tesoreria/route");
 const movimientoRoute = await import("@/app/api/admin/tesoreria/[id]/route");
 const balanceRoute = await import("@/app/api/admin/contabilidad/balance/route");
-const { COBRANZA_MESSAGES: M, olvidarPedidos, registrarCobranza, VIGENCIA_PEDIDO_MS } = await import("@/lib/contabilidad/server/cobranzas");
+const { COBRANZA_MESSAGES: M, MAX_PEDIDOS, olvidarPedidos, pendientesDeCobranza, registrarCobranza, VIGENCIA_EN_CURSO_MS, VIGENCIA_PEDIDO_MS } = await import("@/lib/contabilidad/server/cobranzas");
 const { APLICACIONES_MESSAGES } = await import("@/lib/contabilidad/server/aplicaciones");
 const { guardarAsiento } = await import("@/lib/contabilidad/server/asientos");
 const { WRITE_MESSAGES } = await import("@/lib/abm/server/compensation");
@@ -61,6 +61,7 @@ const { toCuenta } = await import("@/lib/contabilidad/server/asientos");
 const { cargarMovimientos } = await import("@/lib/reportes/server/load");
 const { calcularSaldos } = await import("@/lib/reportes/saldos");
 const { TIPOS_OPERACION } = await import("@/lib/tipos-operacion");
+const { AUTH_MESSAGES, AuthError } = await import("@/lib/auth/guards");
 
 const T = TABLES;
 const V = T.ventas.fields;
@@ -1008,4 +1009,225 @@ describe("M-02: alta del asiento sin confirmar", () => {
     expect(movimientos()).toHaveLength(0);
     expect((await e.enviar()).status).toBe(201);
   });
+});
+
+describe("B-01v2: sin identidad no se hace nada", () => {
+  const actores: [string, unknown][] = [
+    ["actor undefined", undefined],
+    ["actor null", null],
+    ["email undefined", {}],
+    ["email null", { email: null }],
+    ["email numérico", { email: 7 }],
+    ["email vacío", { email: "" }],
+    ["email en blanco", { email: "   " }],
+  ];
+
+  it.each(actores)("%s → AuthError 401, sin leer, sin escribir y sin dejar nada recordado", async (_n, actor) => {
+    const v = await venta({ total: 100 });
+    const body = cuerpo([[v, 1_000]]);
+    const m = fake.calls.length;
+    const antes = foto();
+    meses.llamadas.length = 0; // las Ventas de arriba también lo consultan
+    const error = await registrarCobranza(body, actor as never, rapido).then(() => null, (e: unknown) => e);
+    expect(error).toBeInstanceOf(AuthError);
+    expect([(error as InstanceType<typeof AuthError>).status, (error as Error).message]).toEqual([401, AUTH_MESSAGES.noSession]);
+    expect(fake.calls.length).toBe(m);
+    expect(meses.llamadas).toEqual([]);
+    expect(foto()).toBe(antes);
+    // Con tope 1, una entrada recordada por el rechazo no dejaría lugar para este pedido.
+    expect((await registrarCobranza(body, ANA, { ...rapido, maxPedidos: 1 })).ok).toBe(true);
+  });
+
+  it("dos llamadas con el actor en blanco nunca comparten un resultado: las dos se rechazan, también mientras la primera está pendiente", async () => {
+    const v = await venta({ total: 100 });
+    const body = cuerpo([[v, 1_000]]);
+    const rs = await Promise.allSettled([registrarCobranza(body, { email: " " }, rapido), registrarCobranza(body, { email: " " }, rapido)]);
+    expect(rs.map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect(movimientos()).toHaveLength(0);
+  });
+
+  it("un email válido con mayúsculas y espacios es la misma clave", async () => {
+    const v = await venta({ total: 100 });
+    const body = cuerpo([[v, 1_000]]);
+    const a = await registrarCobranza(body, ANA, rapido);
+    expect(a.ok).toBe(true);
+    expect(await registrarCobranza(body, { email: "  Ana@KAIROS.test " }, rapido)).toEqual(a);
+    expect(movimientos()).toHaveLength(1);
+  });
+});
+
+describe("M-01v2: la guarda exige todos los asientos y todas las líneas", () => {
+  async function conCobranza() {
+    const v = await venta({ total: 100 });
+    const otra = await venta({ total: 100 });
+    const r = await cobrar(cuerpo([[v, 5_000]]));
+    return { otra, r, pend: () => pendientes(`tipo=cobranza&cliente=${ids.clienteA}`) };
+  }
+  async function bloqueada(e: Awaited<ReturnType<typeof conCobranza>>) {
+    await rechazo(cuerpo([[e.otra, 100]]), 503, M.cobranzaSinLeer);
+    const p = await e.pend();
+    expect([p.status, p.json]).toEqual([503, { error: M.cobranzaSinLeer }]);
+    const directo = await pendientesDeCobranza("cobranza", ids.clienteA);
+    expect(directo.ok ? 0 : directo.status).toBe(503);
+  }
+
+  it.each(["Vigente", "Anulado"])("el movimiento referencia dos asientos (el segundo %s) y vuelve uno solo → 503 sin escribir; también en pendientes", async (estado) => {
+    const e = await conCobranza();
+    const segundo = fake.seed(T.asientos.id, { [A.estado]: estado, [A.origen]: "Tesorería", [A.tesoreria]: [e.r.movimientoId] });
+    expect(campos(T.tesoreria.id, e.r.movimientoId)![F.asientos]).toContain(segundo);
+    fake.hide(T.asientos.id, (a) => a.id === segundo);
+    await bloqueada(e);
+  });
+
+  it("vuelve el asiento pero le falta una línea → 503 sin escribir; también en pendientes", async () => {
+    const e = await conCobranza();
+    const [linea] = lineasDe(fake, e.r.asientoId);
+    fake.hide(T.lineasAsiento.id, (l) => l.id === linea.id);
+    await bloqueada(e);
+  });
+
+  it("falta el único asiento → 503 (no se informa como cobranza sin asiento)", async () => {
+    const e = await conCobranza();
+    fake.hide(T.asientos.id, (a) => a.id === e.r.asientoId);
+    await bloqueada(e);
+  });
+
+  it("con todos los registros, una cobranza completa no bloquea", async () => {
+    const e = await conCobranza();
+    expect((await e.pend()).json.cobranzasIncompletas).toEqual([]);
+    await cobrar(cuerpo([[e.otra, 100]]));
+  });
+});
+
+describe("L-01v2: la memoria de pedidos tiene vida máxima y tope", () => {
+  /** Retiene la n-ésima lectura del Cliente hasta que se la suelte (con o sin error). */
+  function retener(...cuales: number[]) {
+    let n = 0;
+    const sueltas = new Map<number, (e?: Error) => void>();
+    pausa = (metodo, args) => {
+      if (metodo !== "get" || args[0] !== T.clientes.id) return;
+      const i = n++;
+      if (!cuales.includes(i)) return;
+      return new Promise<void>((ok, mal) => void sueltas.set(i, (e) => (e ? mal(e) : ok())));
+    };
+    return async (i: number, e?: Error) => {
+      await vi.waitFor(() => expect(sueltas.has(i)).toBe(true));
+      sueltas.get(i)!(e);
+    };
+  }
+  const reloj = () => {
+    const r = { t: 0, opciones: { now: () => r.t, deps: { sleep: async () => {} } } };
+    return r;
+  };
+
+  it("un pedido en curso vence a los 15 minutos de empezar; antes sigue en curso y después es uno nuevo, que valida contra lo guardado", async () => {
+    expect(VIGENCIA_EN_CURSO_MS).toBe(15 * 60 * 1000);
+    const v = await venta({ total: 100 });
+    const body = cuerpo([[v, 10_000]]);
+    const c = reloj();
+    const soltar = retener(0);
+    const primero = registrarCobranza(body, ANA, c.opciones);
+    c.t = VIGENCIA_EN_CURSO_MS - 1;
+    const antes = await registrarCobranza(body, ANA, c.opciones);
+    expect(antes.ok ? "" : antes.error).toBe(M.enCurso);
+    c.t = VIGENCIA_EN_CURSO_MS;
+    const nuevo = registrarCobranza(body, ANA, c.opciones);
+    await soltar(0);
+    const [a, b] = await Promise.all([primero, nuevo]);
+    expect(a.ok).toBe(true);
+    expect(b.ok ? "" : b.error).toContain("sin saldo pendiente");
+    expect(movimientos()).toHaveLength(1);
+  });
+
+  it("el original vencido que termina tarde no borra la entrada del pedido nuevo", async () => {
+    const v = await venta({ total: 100 });
+    const body = cuerpo([[v, 1_000]]);
+    const c = reloj();
+    const soltar = retener(0, 1);
+    const primero = registrarCobranza(body, ANA, c.opciones).then(() => "ok", () => "error");
+    c.t = VIGENCIA_EN_CURSO_MS;
+    const nuevo = registrarCobranza(body, ANA, c.opciones);
+    await soltar(0, new Error("se cayó"));
+    expect(await primero).toBe("error");
+    const tercero = await registrarCobranza(body, ANA, c.opciones);
+    expect(tercero.ok ? "" : tercero.error).toBe(M.enCurso);
+    await soltar(1);
+    expect((await nuevo).ok).toBe(true);
+    expect(movimientos()).toHaveLength(1);
+  });
+
+  it("los terminados conservan sus 10 minutos", async () => {
+    const v = await venta({ total: 100 });
+    const body = cuerpo([[v, 1_000]]);
+    const c = reloj();
+    const a = await registrarCobranza(body, ANA, c.opciones);
+    c.t = VIGENCIA_PEDIDO_MS - 1;
+    expect(await registrarCobranza(body, ANA, c.opciones)).toEqual(a);
+    expect(movimientos()).toHaveLength(1);
+    c.t = VIGENCIA_PEDIDO_MS;
+    expect((await registrarCobranza(body, ANA, c.opciones)).ok).toBe(true);
+    expect(movimientos()).toHaveLength(2);
+  });
+
+  it("con el tope lleno sale el terminado más viejo; los demás se siguen recordando", async () => {
+    const v = await venta({ total: 100 });
+    const [x, y, z] = [0, 1, 2].map(() => cuerpo([[v, 100]]));
+    const c = reloj();
+    const o = { ...c.opciones, maxPedidos: 2 };
+    const rx = await registrarCobranza(x, ANA, o);
+    c.t = 1;
+    const ry = await registrarCobranza(y, ANA, o);
+    c.t = 2;
+    const rz = await registrarCobranza(z, ANA, o); // sale x
+    expect(await registrarCobranza(y, ANA, o)).toEqual(ry);
+    expect(await registrarCobranza(z, ANA, o)).toEqual(rz);
+    expect(movimientos()).toHaveLength(3);
+    expect(await registrarCobranza(x, ANA, o)).not.toEqual(rx); // ya no se recordaba: es nuevo
+    expect(movimientos()).toHaveLength(4);
+  });
+
+  it("con el tope lleno sale primero el vencido: el terminado vigente se conserva", async () => {
+    const c = reloj();
+    const o = { ...c.opciones, maxPedidos: 2 };
+    const deA = await venta({ total: 100 });
+    const deB = await venta({ total: 100, cliente: ids.clienteB });
+    const enB = () => cuerpo([[deB, 100]], { clienteId: ids.clienteB });
+    const soltar = retener(0);
+    const colgado = registrarCobranza(cuerpo([[deA, 100]]), ANA, o).catch(() => "error"); // en curso desde t = 0
+    await new Promise((r) => setTimeout(r, 0));
+    c.t = VIGENCIA_PEDIDO_MS;
+    const terminado = enB();
+    const rt = await registrarCobranza(terminado, ANA, o); // recordado hasta t = 20 minutos
+    c.t = VIGENCIA_EN_CURSO_MS;
+    expect((await registrarCobranza(enB(), ANA, o)).ok).toBe(true); // ocupa el lugar del vencido
+    expect(await registrarCobranza(terminado, ANA, o)).toEqual(rt);
+    expect(movimientos()).toHaveLength(2);
+    await soltar(0, new Error("se cayó"));
+    expect(await colgado).toBe("error");
+  });
+
+  it("con el tope (5.000) ocupado entero por pedidos en curso, el siguiente → 503 sin leer; ninguno se desaloja antes de vencer", async () => {
+    expect(MAX_PEDIDOS).toBe(5000);
+    const v = await venta({ total: 100 });
+    const c = reloj();
+    const soltar = retener(0);
+    const enCurso = Array.from({ length: MAX_PEDIDOS }, () => cuerpo([[v, 1]]));
+    // El primero queda retenido con el candado del Cliente; los demás esperan en fila sin leer.
+    const pendientesDe = enCurso.map((b) => registrarCobranza(b, ANA, c.opciones).then(() => "ok", () => "error"));
+    await new Promise((r) => setTimeout(r, 0));
+    const m = fake.calls.length;
+    const sobra = cuerpo([[v, 1]]);
+    expect(await registrarCobranza(sobra, ANA, c.opciones)).toEqual({ ok: false, status: 503, error: M.demasiadosPedidos });
+    expect(fake.calls.length).toBe(m);
+    const primero = await registrarCobranza(enCurso[0], ANA, c.opciones);
+    expect(primero.ok ? "" : primero.error).toBe(M.enCurso);
+    // Vencidos todos, hay lugar otra vez. Se suelta la fila con el mes cerrado, para que terminen sin escribir.
+    meses.cerrado = "cerrado";
+    c.t = VIGENCIA_EN_CURSO_MS;
+    const despues = registrarCobranza(sobra, ANA, c.opciones);
+    await soltar(0, new Error("se cayó"));
+    expect((await despues).ok).toBe(false);
+    await Promise.all(pendientesDe);
+    expect(movimientos()).toHaveLength(0);
+  }, 60_000);
 });

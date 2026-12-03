@@ -10,7 +10,7 @@ import type { RawValues } from "@/lib/abm/fields";
 import type { ServiceResult } from "@/lib/abm/types";
 import { addDays, shortcutRange, todayInBuenosAires, type DateRange } from "@/lib/horas/dates";
 import { resolveRange } from "@/lib/horas/server/write";
-import { COLUMNS, type Kind } from "../columns";
+import { COLUMNS, IMPORTES, type Kind } from "../columns";
 import {
   aFila,
   CONTROL_FILTROS,
@@ -33,6 +33,9 @@ import { asientosVigentesDeVentas, borrarAsientosDeVenta, CAMPOS_CONTABLES_VENTA
 import { esAsignacion } from "@/lib/contabilidad/compras-importacion";
 import { asientosVigentesDeCompras, borrarAsientosDeCompra, CAMPOS_CONTABLES_COMPRA, COMPRAS_EDICION_MESSAGES, contableDeCompra, editarCompraConAsiento } from "@/lib/contabilidad/server/compras-edicion";
 import { camposAsignacionCompra, cargarContextoContableCompras } from "@/lib/contabilidad/server/compras-importacion";
+import { agruparPorComprobante, type DatosProtegidos } from "@/lib/contabilidad/aplicaciones";
+import { AplicacionMalFormada, APLICACIONES_MESSAGES, guardaDeBorrado, guardaDeEdicion, leerAplicaciones } from "@/lib/contabilidad/server/aplicaciones";
+import { ESTADOS_SALDO_FILTRO, saldoDeComprobante } from "@/lib/contabilidad/saldo-comprobante";
 import { cargarContextoContableVentas } from "@/lib/contabilidad/server/ventas-importacion";
 import { EDICION_KEYS, type Contexto, type Dato, type Ediciones, type Ref } from "../types";
 import { loadImportContext } from "./context";
@@ -132,6 +135,8 @@ export interface ListadoData {
     contrapartes: Ref[];
     contexto: Contexto;
   };
+  /** CC-F6-06b: por qué no hay Saldo pendiente (aplicaciones ilegibles o mal formadas), o null. */
+  avisoSaldos: string | null;
 }
 
 interface Loaded {
@@ -159,12 +164,13 @@ function parseQuery(kind: Kind, q: ListadoQuery, now: Date): { range: DateRange;
   for (const id of [q.contraparte, q.categoria]) if (id && !RECORD_ID_RE.test(id)) return { error: COMPROBANTE_MESSAGES.filtro };
   if (q.proyecto && q.proyecto !== SIN_PROYECTO && !RECORD_ID_RE.test(q.proyecto)) return { error: COMPROBANTE_MESSAGES.filtro };
   if (q.control && !CONTROL_FILTROS[kind].some((c) => c.value === q.control)) return { error: COMPROBANTE_MESSAGES.filtro };
+  if (q.estado && !ESTADOS_SALDO_FILTRO.some((e) => e.value === q.estado)) return { error: COMPROBANTE_MESSAGES.filtro };
   if (q.asignacion && (kind !== "compras" || (q.asignacion !== SIN_ASIGNACION && !esAsignacion(q.asignacion)))) return { error: COMPROBANTE_MESSAGES.filtro };
   const pagina = q.pagina ?? 1;
   if (!Number.isInteger(pagina) || pagina < 1) return { error: COMPROBANTE_MESSAGES.filtro };
   return {
     range: resolved.range,
-    filtros: { mesDesde: q.mesDesde, mesHasta: q.mesHasta, contraparte: q.contraparte, proyecto: q.proyecto, categoria: q.categoria, control: q.control, asignacion: q.asignacion },
+    filtros: { mesDesde: q.mesDesde, mesHasta: q.mesHasta, contraparte: q.contraparte, proyecto: q.proyecto, categoria: q.categoria, control: q.control, asignacion: q.asignacion, estado: q.estado },
     pagina,
   };
 }
@@ -177,19 +183,24 @@ export async function listComprobantes(kind: Kind, q: ListadoQuery, now = new Da
   const parsed = parseQuery(kind, q, now);
   if ("error" in parsed) return fail(400, parsed.error);
   const { range, filtros, pagina } = parsed;
-  const [loaded, records, contable, contableCompras] = await Promise.all([
+  const [loaded, records, contable, contableCompras, aplicadas] = await Promise.all([
     loadRefs(kind),
     getAirtableClient().list(TABLES[kind].id, { fields: readFieldIds(kind), filterByFormula: fechaFormula(kind, range) }),
     kind === "ventas" ? cargarContextoContableVentas() : null,
     kind === "compras" ? cargarContextoContableCompras() : null,
+    leerAplicacionesParaLista(),
   ]);
+  // Filtrar por Estado sin poder calcular el saldo daría una lista falsa.
+  if (parsed.filtros.estado && !aplicadas.filas) return fail(503, aplicadas.aviso);
   if (contable) loaded.ctx.contable = contable;
   if (contableCompras) loaded.ctx.contableCompras = contableCompras;
   const enRango = records
     .map((r) => toGuardado(kind, r))
     .filter((c) => typeof c.datos.fecha === "string" && c.datos.fecha >= range.desde && c.datos.fecha <= range.hasta);
   if (enRango.length > MAX_FILAS_LISTA) return fail(400, COMPROBANTE_MESSAGES.demasiados);
-  const filas = ordenar(filtrar(enRango.map((c) => evaluarComprobante(kind, c, loaded.refs, loaded.ctx)), filtros));
+  const evaluadas = enRango.map((c) => evaluarComprobante(kind, c, loaded.refs, loaded.ctx));
+  if (aplicadas.filas) agregarSaldos(kind, evaluadas, records, enRango, loaded, aplicadas.filas);
+  const filas = ordenar(filtrar(evaluadas, filtros));
   const paginas = Math.max(1, Math.ceil(filas.length / PAGE_SIZE));
   const page = Math.min(pagina, paginas);
   const enPagina = filas.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
@@ -205,8 +216,47 @@ export async function listComprobantes(kind: Kind, q: ListadoQuery, now = new Da
       paginas,
       totales: totalizar(filas),
       opciones: { contrapartes: loaded.contrapartes, contexto: loaded.ctx },
+      avisoSaldos: aplicadas.filas ? null : aplicadas.aviso,
     },
   };
+}
+
+/** La tabla Aplicaciones, una vez por pedido. Si no se puede leer (o hay una fila mal formada), la lista sale sin saldos y con el motivo. */
+async function leerAplicacionesParaLista() {
+  try {
+    return { filas: await leerAplicaciones(), aviso: "" };
+  } catch (err) {
+    console.error("[comprobantes] No se pudieron leer las aplicaciones para la lista", err instanceof AplicacionMalFormada ? { aplicacion: err.registro } : {});
+    return { filas: null, aviso: err instanceof AplicacionMalFormada ? APLICACIONES_MESSAGES.listaMalFormada(err.registro) : APLICACIONES_MESSAGES.listaNoLeida };
+  }
+}
+
+/** Saldo pendiente y estado de cada fila (CC-F6-06b, Admin), con las aplicaciones ya leídas: sin más pedidos. */
+function agregarSaldos(kind: Kind, filas: FilaListado[], records: readonly { id: string; fields: Fields }[], guardados: readonly ComprobanteGuardado[], loaded: Loaded, aplicadas: Awaited<ReturnType<typeof leerAplicaciones>>): void {
+  const tipo = kind === "ventas" ? "venta" : "compra";
+  const porComprobante = agruparPorComprobante(tipo, aplicadas);
+  const crudos = new Map(records.map((r) => [r.id, r.fields]));
+  const guardadoPorId = new Map(guardados.map((g) => [g.id, g]));
+  const codigos = new Map((loaded.ctx.contableCompras?.plan ?? []).map((c) => [c.id, c.codigo]));
+  for (const f of filas) {
+    const g = guardadoPorId.get(f.id)!;
+    const fields = crudos.get(f.id)!;
+    const compra = kind === "compras" ? contableDeCompra(fields) : null;
+    const forma = compra?.formaDePago ?? null;
+    f.saldo = saldoDeComprobante(
+      {
+        tipo,
+        id: f.id,
+        moneda: g.datos.moneda,
+        tipoCambio: g.datos.tipoCambio,
+        impTotal: g.datos.impTotal,
+        signo: aFila(kind, g, loaded.refs).fila.signo,
+        conCuenta: (compra ? compra.cuenta : contableDeVenta(fields).cuenta) !== null,
+        formaDePago: forma ? { codigo: codigos.get(forma) ?? null } : null,
+      },
+      porComprobante.get(f.id) ?? [],
+    );
+  }
 }
 
 /**
@@ -243,6 +293,18 @@ async function agregarContableCompras(filas: FilaListado[], records: readonly { 
 }
 
 // ── Edición ─────────────────────────────────────────────────────────────────
+
+/** Lo que las aplicaciones de un comprobante necesitan que no cambie (CC-F6-06b). */
+function protegidos(c: ComprobanteGuardado, contraparte: string | null, formaDePago: string | null): DatosProtegidos {
+  return {
+    importes: Object.fromEntries(IMPORTES.map((col) => [col.key, c.datos[col.key]])),
+    moneda: c.datos.moneda,
+    tipoCambio: c.datos.tipoCambio,
+    tipoComprobante: c.tipoComprobanteId,
+    contraparte,
+    formaDePago,
+  };
+}
 
 /**
  * Edita los campos editables (Mes devengado, Proyecto, UN, Observaciones y las cuentas; Compras también
@@ -342,6 +404,9 @@ async function actualizar(kind: Kind, id: string, raw: RawValues, actor: Actor):
     const evAntes = evaluar(kind, previo.fila, previo.ed, loaded.ctx);
     const cambiaVinculos =
       (evAntes.proyecto?.id ?? null) !== (ev.proyecto?.id ?? null) || evAntes.unidadNegocio !== ev.unidadNegocio || first(record.fields[F.cliente]) !== (ev.cliente?.id ?? null);
+    // CC-F6-06b: con cobranzas aplicadas no cambia nada de lo que ellas usan. Antes de escribir.
+    const rechazo = await guardaDeEdicion("ventas", id, protegidos(stored, first(record.fields[F.cliente]), null), protegidos(next, ev.cliente?.id ?? null, null));
+    if (rechazo) return fail(rechazo.status, rechazo.error);
     const r = await editarVentaConAsiento({
       ventaId: id,
       campos: fields,
@@ -370,6 +435,10 @@ async function actualizar(kind: Kind, id: string, raw: RawValues, actor: Actor):
   const despues = aFila(kind, next, loaded.refs);
   const ev = evaluar(kind, despues.fila, despues.ed, loaded.ctx);
   const cambiaVinculos = (evAntes.proyecto?.id ?? null) !== (ev.proyecto?.id ?? null) || evAntes.unidadNegocio !== ev.unidadNegocio || (stored.proveedor ?? null) !== (next.proveedor ?? null);
+  // CC-F6-06b: con pagos aplicados no cambia nada de lo que ellos usan (tampoco la Forma de pago). Antes de escribir.
+  const formaNueva = submitted.formaDePago === undefined ? antesCompra!.formaDePago : submitted.formaDePago || null;
+  const rechazo = await guardaDeEdicion("compras", id, protegidos(stored, stored.proveedor, antesCompra!.formaDePago), protegidos(next, next.proveedor, formaNueva));
+  if (rechazo) return fail(rechazo.status, rechazo.error);
   const r = await editarCompraConAsiento({
     compraId: id,
     campos: fields,
@@ -423,6 +492,9 @@ async function borrarComprobante(kind: Kind, id: string): Promise<ServiceResult<
       return fail(503, GUARD_MESSAGES.noVerificado);
     }
   }
+  // CC-F6-06b: con cobranzas o pagos aplicados no se borra (y no se toca nada). Sin poder leerlos, tampoco.
+  const rechazo = await guardaDeBorrado(kind, id);
+  if (rechazo) return fail(rechazo.status, rechazo.error);
   // El asiento primero, por el motor. Si no se confirma, el comprobante queda como estaba.
   const asientos = kind === "ventas" ? await borrarAsientosDeVenta(id) : await borrarAsientosDeCompra(id);
   if (!asientos.ok) return fail(asientos.status, asientos.error);

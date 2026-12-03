@@ -1,5 +1,6 @@
 /**
- * Aplicaciones y saldo pendiente (CC-F6-06a). Puro y client-safe: sin I/O, nadie lo escribe todavía.
+ * Aplicaciones y saldo pendiente (CC-F6-06a / CC-F6-06b). Puro y client-safe: sin I/O (la lectura y la
+ * escritura están en server/aplicaciones.ts).
  *
  * Una fila de Aplicaciones vincula un movimiento de Tesorería con UNA Venta o UNA Compra (nunca las dos,
  * nunca ninguna) y guarda «Importe aplicado» en la moneda del comprobante. Acá todos los importes son
@@ -11,6 +12,8 @@
  * Una cobranza o un pago cancela comprobantes de UNA sola moneda, y solo con saldo mayor que 0 (una nota
  * de crédito no se cobra ni se paga).
  */
+import { toCents } from "@/lib/ventas-compras/money";
+
 import { VINCULO_MESSAGES, type MonedaLinea } from "./asientos";
 
 export type TipoComprobante = "venta" | "compra";
@@ -127,4 +130,95 @@ export function validarAplicaciones(comprobantes: readonly ComprobanteAplicable[
   }
   if (!Number.isSafeInteger(total)) return fail(M.total);
   return { ok: true, moneda: primero!.moneda, tipo: primero!.tipo, total, filas };
+}
+
+// ── Filas guardadas en Airtable (CC-F6-06b) ─────────────────────────────────
+
+/** Una fila de Aplicaciones tal como está guardada, ya verificada. */
+export interface AplicacionGuardada extends FilaAplicacion {
+  id: string;
+  /** ID del movimiento de Tesorería. */
+  movimiento: string;
+}
+
+/** IDs de un link: Airtable omite el vacío (lista vacía); cualquier otra cosa que no sea una lista de textos → null. */
+function idsDeLink(v: unknown): string[] | null {
+  if (v === undefined) return [];
+  return Array.isArray(v) && v.every((x) => typeof x === "string" && x !== "") ? (v as string[]) : null;
+}
+
+/** ¿Es un «Importe aplicado» válido? Un número finito, mayor a 0 y en centavos enteros (como mucho 2 decimales). */
+export const esImporteGuardado = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0 && Number(v.toFixed(2)) === v && Number.isSafeInteger(toCents(v));
+
+/**
+ * Lectura estricta de una fila (fail closed): exactamente un movimiento de Tesorería, exactamente una Venta
+ * o una Compra (nunca las dos ni ninguna) y un importe válido. `campos` = los valores crudos de Airtable.
+ * La usan el servicio y `setup:tesoreria-contabilidad --verify`. null = mal formada.
+ */
+export function leerFilaGuardada(id: string, campos: { importe: unknown; movimiento: unknown; venta: unknown; compra: unknown }): AplicacionGuardada | null {
+  const movimiento = idsDeLink(campos.movimiento);
+  const venta = idsDeLink(campos.venta);
+  const compra = idsDeLink(campos.compra);
+  if (!movimiento || !venta || !compra) return null;
+  if (movimiento.length !== 1 || venta.length + compra.length !== 1 || !esImporteGuardado(campos.importe)) return null;
+  return { id, movimiento: movimiento[0], venta: venta[0] ?? null, compra: compra[0] ?? null, importe: toCents(campos.importe) };
+}
+
+/** Las filas de cada comprobante de un tipo (una sola pasada). */
+export function agruparPorComprobante<F extends FilaAplicacion>(tipo: TipoComprobante, filas: readonly F[]): Map<string, F[]> {
+  const out = new Map<string, F[]>();
+  for (const f of filas) {
+    const id = f[tipo];
+    if (!id) continue;
+    const lista = out.get(id);
+    if (lista) lista.push(f);
+    else out.set(id, [f]);
+  }
+  return out;
+}
+
+// ── Guarda de la edición de un comprobante con aplicaciones (CC-F6-06b) ──────
+
+/** Lo que una aplicación necesita que no cambie en su comprobante. */
+export interface DatosProtegidos {
+  /** Los importes de ARCA, por clave de columna (impTotal, totalIva, otrosTributos y el resto). */
+  importes: Readonly<Record<string, unknown>>;
+  moneda: unknown;
+  tipoCambio: unknown;
+  /** ID del Tipo de comprobante (define el Signo). */
+  tipoComprobante: string | null;
+  /** Ventas: link Cliente. Compras: link Proveedor. */
+  contraparte: string | null;
+  /** Solo Compras. */
+  formaDePago: string | null;
+}
+
+const IMPORTE_LABEL: Readonly<Record<string, string>> = { impTotal: "el Total", totalIva: "el IVA", otrosTributos: "los Otros Tributos" };
+
+const importeCanonico = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? toCents(v) : 0);
+const idCanonico = (v: string | null | undefined) => v || null;
+/** «$», «PES», vacío → pesos; las grafías de dólar → dólares; otra, su texto. */
+function monedaCanonica(v: unknown): string {
+  const m = String(v ?? "").trim().toUpperCase();
+  if (m === "" || m === "$" || m === "PES") return "ARS";
+  return ["DOL", "USD", "U$S", "US$"].includes(m) ? "USD" : m;
+}
+/** TC ausente en pesos = 1. */
+const tcCanonico = (v: unknown, moneda: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : monedaCanonica(moneda) === "ARS" ? 1 : null);
+
+/**
+ * Qué datos protegidos cambian entre lo guardado y lo que se va a escribir, comparados por su valor
+ * canónico (importes en centavos con vacío = 0, moneda por su significado, TC de pesos vacío = 1, link vacío = null).
+ */
+export function cambiosProtegidos(tipo: TipoComprobante, antes: DatosProtegidos, despues: DatosProtegidos): string[] {
+  const out: string[] = [];
+  for (const k of new Set([...Object.keys(antes.importes), ...Object.keys(despues.importes)])) {
+    if (importeCanonico(antes.importes[k]) !== importeCanonico(despues.importes[k])) out.push(IMPORTE_LABEL[k] ?? "los importes");
+  }
+  if (monedaCanonica(antes.moneda) !== monedaCanonica(despues.moneda)) out.push("la Moneda");
+  if (tcCanonico(antes.tipoCambio, antes.moneda) !== tcCanonico(despues.tipoCambio, despues.moneda)) out.push("el Tipo de cambio");
+  if (idCanonico(antes.tipoComprobante) !== idCanonico(despues.tipoComprobante)) out.push("el Tipo de comprobante (Signo)");
+  if (idCanonico(antes.contraparte) !== idCanonico(despues.contraparte)) out.push(tipo === "venta" ? "el Cliente" : "el Proveedor");
+  if (tipo === "compra" && idCanonico(antes.formaDePago) !== idCanonico(despues.formaDePago)) out.push("la Forma de pago");
+  return [...new Set(out)];
 }

@@ -286,7 +286,8 @@ describe("Compras · lista y edición con cuentas (CC-F6-05c)", () => {
 
   it("columnas: Categoría «código nombre» (la vieja, «legado»), Forma de pago, Asignación y «Ver asiento» / «Falta asiento»", () => {
     expect([...container.querySelectorAll("thead th")].map((th) => th.textContent)).toEqual(expect.arrayContaining(["Categoría", "Forma de pago", "Asignación", "Asiento"]));
-    expect([...container.querySelectorAll("thead th")].map((th) => th.textContent)).not.toContain("Saldo pendiente");
+    // CC-F6-06b: la columna ya está (sus casos, en el describe de saldos).
+    expect([...container.querySelectorAll("thead th")].map((th) => th.textContent)).toContain("Saldo pendiente");
     const filas = [...container.querySelectorAll("tbody tr")];
     expect(filas[0].textContent).toContain("5.2.1.04 Alquileres");
     expect(filas[0].textContent).toContain("2.1.1.01 Proveedores");
@@ -356,5 +357,67 @@ describe("Compras · lista y edición con cuentas (CC-F6-05c)", () => {
     await act(async () => [...container.querySelectorAll("button")].find((b) => b.textContent === "Guardar")!.click());
     await act(async () => {});
     expect(container.textContent).toContain("No se puede registrar el asiento de esta compra: Falta forma de pago.");
+  });
+});
+
+describe("CC-F6-06b · Saldo pendiente en las listas", () => {
+  const saldo = (over: Record<string, unknown> = {}) => ({ moneda: "ARS" as const, saldo: 121000, estado: "Pendiente" as const, nota: null, cantidadAplicaciones: 0, total: 121000, contado: false, ...over });
+  const CON: ListadoInicial = {
+    ...INITIAL,
+    filas: [
+      fila({ saldo: saldo({ cantidadAplicaciones: 2, saldo: 99950 }) }),
+      fila({ id: "recCOMPROBANTE002", clave: "11|2|8|30722222221", saldo: saldo({ moneda: "USD", saldo: 0, estado: "Cancelada", nota: "Sin asiento" }) }),
+      fila({ id: "recCOMPROBANTE003", clave: "13|2|9|30733333331", saldo: saldo({ saldo: null, estado: null, nota: "Nota de crédito" }) }),
+    ],
+    cantidad: 3,
+  };
+  const montar = (initial: ListadoInicial, kind: "ventas" | "compras" = "ventas") => {
+    act(() => root.unmount());
+    root = createRoot(container);
+    act(() =>
+      root.render(
+        <ToastProvider>
+          <ComprobantesManager kind={kind} today="2026-11-13" initial={initial} />
+        </ToastProvider>,
+      ),
+    );
+  };
+  const celdas = () => {
+    const i = [...container.querySelectorAll("thead th")].findIndex((th) => th.textContent === "Saldo pendiente");
+    return [...container.querySelectorAll("tbody tr")].map((tr) => tr.querySelectorAll("td")[i].textContent);
+  };
+
+  it.each(["ventas", "compras"] as const)("%s: columna en la moneda del comprobante, con estado; sin saldo, un guion y el motivo", (kind) => {
+    montar(CON, kind);
+    expect(celdas()).toEqual(["$ 999,50Pendiente", "USD 0,00Cancelada · Sin asiento", "—Nota de crédito"]);
+  });
+
+  it("filtro Estado (Todas / Pendiente / Cancelada): viaja en la consulta", async () => {
+    montar(CON);
+    const label = [...container.querySelectorAll('section[aria-label="Filtros"] label')].find((l) => l.textContent?.trim() === "Estado") as HTMLLabelElement;
+    const s = container.querySelector<HTMLSelectElement>(`#${CSS.escape(label.htmlFor)}`)!;
+    expect([...s.options].map((o) => o.textContent)).toEqual(["Todas", "Pendiente", "Cancelada"]);
+    fetchMock.mockImplementation(() => json(200, { ok: true, ...CON }));
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!.call(s, "pendiente");
+      s.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {});
+    expect(String(fetchMock.mock.calls.at(-1)![0])).toContain("estado=pendiente");
+  });
+
+  it("al editar un comprobante con aplicaciones se avisa qué no se puede cambiar; sin aplicaciones, nada", async () => {
+    montar(CON);
+    const editar = (clave: string) => act(async () => (container.querySelector(`button[aria-label="Editar ${clave}"]`) as HTMLButtonElement).click());
+    await editar("11|2|7|30711111118");
+    expect(container.textContent).toContain("Con cobranzas aplicadas no se puede borrar ni cambiar el Cliente");
+    await editar("11|2|8|30722222221");
+    expect(container.textContent).not.toContain("Tiene aplicaciones");
+  });
+
+  it("si no hay saldos, se muestra el motivo", () => {
+    montar({ ...INITIAL, avisoSaldos: "No pudimos leer las aplicaciones: el saldo pendiente no está disponible. Probá de nuevo." });
+    expect(container.textContent).toContain("el saldo pendiente no está disponible");
+    expect(celdas()).toEqual(["—", "—"]);
   });
 });

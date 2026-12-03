@@ -31,6 +31,7 @@ import { MES_ANIO_MESSAGES, MesAnioInput } from "@/components/ui/mes-anio-select
 import { cn } from "@/lib/cn";
 import { cuentasCategoriaCompras, cuentasFormaDePago, cuentasOtrosTributosCompras } from "@/lib/contabilidad/compras";
 import { ASIGNACIONES, controlEdicionCompra } from "@/lib/contabilidad/compras-importacion";
+import { ESTADOS_SALDO_FILTRO, type SaldoDeComprobante } from "@/lib/contabilidad/saldo-comprobante";
 import { cuentasCategoriaVentas, cuentasOtrosTributosVentas } from "@/lib/contabilidad/ventas";
 import { controlEdicionVenta, etiquetaCuenta } from "@/lib/contabilidad/ventas-importacion";
 import { formatCuit } from "@/lib/cuit";
@@ -49,6 +50,8 @@ export interface ListadoInicial {
   paginas: number;
   totales: Totales;
   opciones: { contrapartes: Ref[]; contexto: Contexto };
+  /** CC-F6-06b: por qué no hay Saldo pendiente, o null. */
+  avisoSaldos?: string | null;
 }
 
 interface Filtros {
@@ -60,8 +63,9 @@ interface Filtros {
   control: string;
   /** Solo Compras. */
   asignacion: string;
+  estado: string;
 }
-const SIN_FILTROS: Filtros = { mesDesde: "", mesHasta: "", contraparte: "", proyecto: "", categoria: "", control: "", asignacion: "" };
+const SIN_FILTROS: Filtros = { mesDesde: "", mesHasta: "", contraparte: "", proyecto: "", categoria: "", control: "", asignacion: "", estado: "" };
 
 /**
  * `mesDevengado`: "AAAA-MM", "" (vacío = mes de la Fecha) o null (mes o año sin elegir: no se guarda).
@@ -111,6 +115,18 @@ function cuerpo(kind: Kind, form: Form, inicial: Form): Record<string, unknown> 
 }
 
 const pesos = (cents: number) => formatNumber(cents / 100, { decimals: 2 });
+
+/** «Saldo pendiente» en la moneda del comprobante, con su estado y el motivo si no hay saldo (CC-F6-06b). */
+function SaldoCelda({ saldo }: { saldo?: SaldoDeComprobante }) {
+  if (!saldo) return "—";
+  const detalle = [saldo.estado, saldo.nota].filter(Boolean).join(" · ");
+  return (
+    <>
+      <span className="tabular-nums">{saldo.saldo === null ? "—" : `${saldo.moneda === "USD" ? "USD" : "$"} ${pesos(saldo.saldo)}`}</span>
+      {detalle && <span className="block text-xs text-muted">{detalle}</span>}
+    </>
+  );
+}
 const num = (v: unknown) => (typeof v === "number" ? formatNumber(v, { maxDecimals: 4 }) : String(v ?? ""));
 
 /** Ventas › Comprobantes / Compras › Comprobantes: lista con filtros y totales, edición y borrado. */
@@ -217,7 +233,7 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
         : null;
   const compra = editing?.contableCompra;
   const t = data.totales;
-  const colSpan = kind === "ventas" ? 17 : 19;
+  const colSpan = kind === "ventas" ? 18 : 20;
 
   return (
     <div className="mx-auto flex w-full max-w-[1600px] flex-col gap-6">
@@ -243,6 +259,13 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
           <CardContent>
             <form onSubmit={save} noValidate className="flex flex-col gap-5">
               {formError && <InlineMessage tone="danger">{formError}</InlineMessage>}
+              {(editing.saldo?.cantidadAplicaciones ?? 0) > 0 && (
+                <InlineMessage tone="info" title="Tiene aplicaciones">
+                  {kind === "ventas"
+                    ? "Con cobranzas aplicadas no se puede borrar ni cambiar el Cliente (ni un Proyecto de otro cliente)."
+                    : "Con pagos aplicados no se puede borrar ni cambiar el Proveedor o la Forma de pago."}
+                </InlineMessage>
+              )}
               <dl className="grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
                 <div>
                   <dt className="text-xs text-muted">Clave ARCA</dt>
@@ -414,6 +437,9 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
               />
             </FormField>
           )}
+          <FormField label="Estado">
+            <Select value={filtros.estado} onChange={(e) => setFiltro("estado")(e.target.value)} placeholder="Todas" options={ESTADOS_SALDO_FILTRO.map((e) => ({ value: e.value, label: e.label }))} />
+          </FormField>
           <FormField label="Control">
             <Select value={filtros.control} onChange={(e) => setFiltro("control")(e.target.value)} placeholder="Todos" options={CONTROL_FILTROS[kind]} />
           </FormField>
@@ -421,6 +447,7 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
       </section>
 
       {error && <InlineMessage tone="danger">{error}</InlineMessage>}
+      {data.avisoSaldos && <InlineMessage tone="danger">{data.avisoSaldos}</InlineMessage>}
 
       <dl className="grid gap-3 sm:grid-cols-3 lg:grid-cols-5" aria-live="polite">
         {[
@@ -456,6 +483,7 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
             <TableHeaderCell className="text-right">Total $</TableHeaderCell>
             <TableHeaderCell className="text-right">IVA $</TableHeaderCell>
             <TableHeaderCell className="text-right">Neto $</TableHeaderCell>
+            <TableHeaderCell className="text-right">Saldo pendiente</TableHeaderCell>
             {kind === "compras" && <TableHeaderCell className="text-right">Impacto $</TableHeaderCell>}
             {kind === "compras" && <TableHeaderCell className="text-right">A cuenta socio $</TableHeaderCell>}
             <TableHeaderCell>Mes devengado</TableHeaderCell>
@@ -497,6 +525,9 @@ export function ComprobantesManager({ kind, today, initial }: { kind: Kind; toda
                   <TableCell numeric>{pesos(r.importes.total)}</TableCell>
                   <TableCell numeric>{pesos(r.importes.iva)}</TableCell>
                   <TableCell numeric>{pesos(r.importes.neto)}</TableCell>
+                  <TableCell numeric className="whitespace-nowrap">
+                    <SaldoCelda saldo={r.saldo} />
+                  </TableCell>
                   {kind === "compras" && <TableCell numeric>{pesos(r.importes.impacto)}</TableCell>}
                   {kind === "compras" && <TableCell numeric>{pesos(r.importes.cuentaSocio)}</TableCell>}
                   <TableCell className="whitespace-nowrap tabular-nums">{displayMonth(r.mesDevengado)}</TableCell>

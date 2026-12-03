@@ -33,6 +33,11 @@ export function registrarInversosContables(fake: Fake) {
   par(L, L.fields.proveedor, TABLES.proveedores, TABLES.proveedores.fields.lineasDeAsiento);
   par(V, V.fields.categoriaCuenta, PC, PC.fields.ventasCategoria);
   par(V, V.fields.cuentaOtrosTributos, PC, PC.fields.ventasOtrosTributos);
+  // CC-F6-06b: los inversos «Aplicaciones» de Ventas, Compras y Tesorería.
+  const AP = TABLES.aplicaciones;
+  par(AP, AP.fields.venta, TABLES.ventas, V.fields.aplicaciones);
+  par(AP, AP.fields.compra, TABLES.compras, TABLES.compras.fields.aplicaciones);
+  par(AP, AP.fields.movimientoTesoreria, TABLES.tesoreria, TABLES.tesoreria.fields.aplicaciones);
 }
 
 /**

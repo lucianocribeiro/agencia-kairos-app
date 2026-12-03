@@ -985,3 +985,32 @@ describe("CC-F6-05b: Compras desde ARCA en tandas con asiento; el log se cierra 
     expect(log(syncId)[S.estado]).toBe("Lista para revisar");
   });
 });
+
+describe("CC-F6-05b-FIX2: la espera por el candado de CUIT vence en la sincronización y el log no cambia", () => {
+  beforeEach(() => loginAs(ids.admin));
+  const k = `11|2|1|${CUIT_PROV_NUEVO}`;
+
+  it("503 con el mensaje; ninguna escritura (tampoco en el log); al liberarse, reintentar importa y cierra el log", async () => {
+    const { CANDADO_CUIT_MESSAGES, cuitsOcupados, enExclusivaDeCuits } = await import("@/lib/ventas-compras/server/candado-cuit");
+    const { syncId, payload } = await syncToPreview("compras", [afipRow("compras", { "Número Desde": "1", "Nro. Doc. Emisor": CUIT_PROV_NUEVO, "Denominación Emisor": "QA Proveedor nuevo" })]);
+    const antes = structuredClone(log(syncId));
+    const escrituras = () => fake.calls.filter((c) => c.method === "create" || c.method === "update" || c.method === "delete").length;
+    const escritas = escrituras();
+    let soltar!: () => void;
+    const tenedor = enExclusivaDeCuits([CUIT_PROV_NUEVO], () => new Promise<void>((r) => (soltar = r)));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const pedido = conf("compras", { syncId, payload, ediciones: {}, claves: [k] });
+    for (let i = 0; i < 1000 && vi.getTimerCount() === 0; i++) await new Promise<void>((r) => setImmediate(r));
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(await pedido).toMatchObject({ status: 503, json: { error: CANDADO_CUIT_MESSAGES.ocupado }, cacheControl: "no-store" });
+    expect(escrituras()).toBe(escritas);
+    expect(log(syncId)).toEqual(antes);
+    soltar();
+    await tenedor;
+    vi.useRealTimers();
+    expect(await conf("compras", { syncId, payload, ediciones: {}, claves: [k] })).toMatchObject({ status: 200, json: { importadas: 1, pendientes: 0 } });
+    expect(log(syncId)[S.estado]).toBe("Importada");
+    expect(cuitsOcupados()).toBe(0);
+  });
+});

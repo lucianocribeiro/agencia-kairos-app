@@ -68,21 +68,26 @@ export const IMPORT_MESSAGES = {
   yaImportadaDistinta: (clave: string) => `La clave ${clave} ya está importada con datos distintos a los del archivo. No se modificó nada.`,
   loteSinVerificar: (claves: readonly string[]) =>
     `El cambio quedó incompleto y no pudimos verificar qué se guardó. Avisá a un administrador. Volvé a cargar la vista previa del archivo: los comprobantes afectados aparecen «Falta asiento» o «Nueva». Claves ARCA de la tanda: ${claves.join(", ")}.`,
+  /** CC-F6-05b-FIX2: lo que identifica una tanda de Compras en un 500 de compensación. */
+  datosDeTanda: (cuits: readonly string[], claves: readonly string[]) =>
+    `${cuits.length ? ` CUIT de los emisores de la tanda: ${cuits.join(", ")}.` : ""}${claves.length ? ` Claves ARCA de la tanda: ${claves.join(", ")}.` : ""}`,
+  /** CC-F6-05b-FIX2: 500 «quedó incompleto» de Compras, con los CUITs y las Claves de la tanda. */
+  incompletoCompras: (claves: readonly string[]): string => `${WRITE_MESSAGES.incompleto}${IMPORT_MESSAGES.datosDeTanda(cuitsDeClaves(claves), claves)}`,
   /** CC-F6-05b-FIX1 (B-02a): el alta de proveedores falló y alguno quedó creado (nunca se borra). */
-  proveedoresAmbiguos: (cuits: readonly string[]) =>
-    `No se importó ningún comprobante de esta tanda, pero pueden haber quedado creados proveedores nuevos (sin compras) con CUIT ${cuits.join(", ")}. Al reintentar se reutilizan; si el problema sigue, avisá a un administrador.`,
+  proveedoresAmbiguos: (cuits: readonly string[], claves: readonly string[] = []): string =>
+    `No se importó ningún comprobante de esta tanda, pero pueden haber quedado creados proveedores nuevos (sin compras) con CUIT ${cuits.join(", ")}. Al reintentar se reutilizan; si el problema sigue, avisá a un administrador.${IMPORT_MESSAGES.datosDeTanda([], claves)}`,
   /** CC-F6-05b-FIX1 (B-02a): no se pudo releer qué proveedores se crearon. */
-  proveedoresSinVerificar: (cuits: readonly string[]) =>
-    `No se importó ningún comprobante de esta tanda y no pudimos verificar si se crearon los proveedores con CUIT ${cuits.join(", ")}. Avisá a un administrador. Al reintentar, un proveedor que haya quedado creado se reutiliza.`,
+  proveedoresSinVerificar: (cuits: readonly string[], claves: readonly string[] = []): string =>
+    `No se importó ningún comprobante de esta tanda y no pudimos verificar si se crearon los proveedores con CUIT ${cuits.join(", ")}. Avisá a un administrador. Al reintentar, un proveedor que haya quedado creado se reutiliza.${IMPORT_MESSAGES.datosDeTanda([], claves)}`,
   /** CC-F6-05b-FIX1 (B-02b): el alta de Compras falló y no se pudo resolver qué se guardó. */
-  loteSinVerificarCompras: (claves: readonly string[], cuits: readonly string[]) =>
-    `El cambio quedó incompleto y no pudimos verificar qué se guardó. Avisá a un administrador. Volvé a cargar la vista previa del archivo: los comprobantes afectados aparecen «Falta asiento» o «Nueva». Claves ARCA de la tanda: ${claves.join(", ")}.${cuits.length ? ` Se conservaron los proveedores nuevos con CUIT ${cuits.join(", ")}.` : ""}`,
+  loteSinVerificarCompras: (claves: readonly string[], cuits: readonly string[]): string =>
+    `El cambio quedó incompleto y no pudimos verificar qué se guardó. Avisá a un administrador. Volvé a cargar la vista previa del archivo: los comprobantes afectados aparecen «Falta asiento» o «Nueva». Claves ARCA de la tanda: ${claves.join(", ")}.${cuits.length ? ` Se conservaron los proveedores nuevos con CUIT ${cuits.join(", ")}.` : IMPORT_MESSAGES.datosDeTanda(cuitsDeClaves(claves), [])}`,
   /** CC-F6-05b-FIX1 (B-02b): el alta de Compras falló y alguna Compra aplicada no se pudo borrar. */
-  comprasAplicadasSinBorrar: (ids: readonly string[], claves: readonly string[], cuits: readonly string[]) =>
-    `El cambio quedó incompleto. Avisá a un administrador. Compras que se guardaron y no se pudieron borrar (aparecen «Falta asiento» al volver a cargar el archivo): ${ids.join(", ")}. Claves ARCA de la tanda: ${claves.join(", ")}.${cuits.length ? ` Se conservaron los proveedores nuevos con CUIT ${cuits.join(", ")}.` : ""}`,
-  tandaIncompleta: (sinAsiento: readonly string[], asientoTrabado: readonly string[], noRevertidas: readonly string[] = [], kind: Kind = "ventas", proveedoresSinBorrar: readonly string[] = []) => {
+  comprasAplicadasSinBorrar: (ids: readonly string[], claves: readonly string[], cuits: readonly string[]): string =>
+    `El cambio quedó incompleto. Avisá a un administrador. Compras que se guardaron y no se pudieron borrar (aparecen «Falta asiento» al volver a cargar el archivo): ${ids.join(", ")}. Claves ARCA de la tanda: ${claves.join(", ")}.${cuits.length ? ` Se conservaron los proveedores nuevos con CUIT ${cuits.join(", ")}.` : IMPORT_MESSAGES.datosDeTanda(cuitsDeClaves(claves), [])}`,
+  tandaIncompleta: (sinAsiento: readonly string[], asientoTrabado: readonly string[], noRevertidas: readonly string[] = [], kind: Kind = "ventas", proveedoresSinBorrar: readonly string[] = [], clavesCompras: readonly string[] = []): string => {
     const P = kind === "ventas" ? "Ventas" : "Compras";
-    return `El cambio quedó incompleto. Avisá a un administrador.${sinAsiento.length ? ` ${P} sin asiento (aparecen «Falta asiento» al volver a cargar el archivo): ${sinAsiento.join(", ")}.` : ""}${asientoTrabado.length ? ` ${P} cuyo asiento no se pudo sacar (no se borraron): ${asientoTrabado.join(", ")}.` : ""}${noRevertidas.length ? ` ${P} no revertidas (apareció un asiento ajeno): ${noRevertidas.join(", ")}.` : ""}${proveedoresSinBorrar.length ? ` Proveedores nuevos que no se pudieron borrar: ${proveedoresSinBorrar.join(", ")}.` : ""}`;
+    return `El cambio quedó incompleto. Avisá a un administrador.${sinAsiento.length ? ` ${P} sin asiento (aparecen «Falta asiento» al volver a cargar el archivo): ${sinAsiento.join(", ")}.` : ""}${asientoTrabado.length ? ` ${P} cuyo asiento no se pudo sacar (no se borraron): ${asientoTrabado.join(", ")}.` : ""}${noRevertidas.length ? ` ${P} no revertidas (apareció un asiento ajeno): ${noRevertidas.join(", ")}.` : ""}${proveedoresSinBorrar.length ? ` Proveedores nuevos que no se pudieron borrar: ${proveedoresSinBorrar.join(", ")}.` : ""}${IMPORT_MESSAGES.datosDeTanda(cuitsDeClaves(clavesCompras), clavesCompras)}`;
   },
   ...WRITE_MESSAGES,
 } as const;
@@ -465,13 +470,16 @@ async function confirmParsed(
   let proveedorIds: string[] = [];
   let ids: string[];
   const provPorCuit = new Map<string, string>();
-  const cuitsNuevos = provNuevos.map((p) => p.cuit);
   try {
     proveedorIds = await crearProveedores(provFields);
   } catch {
-    return proveedoresFallidos(cuitsNuevos, opciones.deps?.sleep);
+    return proveedoresFallidos(provNuevos.map((p) => p.cuit), nuevas.map((f) => f.clave!), opciones.deps?.sleep);
   }
   provNuevos.forEach((p, i) => provPorCuit.set(p.cuit, proveedorIds[i]));
+  // CC-F6-05b-FIX2: ID → CUIT de los proveedores nuevos, para todos los mensajes del rollback.
+  const cuitPorProveedor: ReadonlyMap<string, string> = new Map(provNuevos.map((p, i) => [proveedorIds[i], p.cuit]));
+  /** El 500 «quedó incompleto» de la tanda: en Compras con CUITs y Claves (Ventas no cambia). */
+  const incompleto = () => (kind === "compras" ? IMPORT_MESSAGES.incompletoCompras(tanda.claves) : IMPORT_MESSAGES.incompleto);
   /** Deshace los proveedores nuevos con la regla de B-01 (solo sin links). Nunca lanza. */
   const proveedoresAlFinal = async () => {
     const r = await borrarProveedoresSinVinculos(proveedorIds);
@@ -482,7 +490,7 @@ async function confirmParsed(
     const rows = evaluadas.map((a) => camposCompletos(a, proveedorDeFila(a.fila, provPorCuit)));
     ids = await tx.createMany(table.id, rows, (i) => injectFault(`import:${kind}:${i}`));
   } catch {
-    if (kind === "compras") return comprasFallidas(tx, nuevas.map((f) => f.clave!), proveedorIds, cuitsNuevos, proveedoresAlFinal, opciones.deps?.sleep);
+    if (kind === "compras") return comprasFallidas(tx, nuevas.map((f) => f.clave!), cuitPorProveedor, proveedoresAlFinal, opciones.deps?.sleep);
     const undone = await rollbackAndLog(tx, `importar ${kind}`);
     if (nuevas.length > 0) {
       const claves = nuevas.map((f) => f.clave!);
@@ -512,7 +520,7 @@ async function confirmParsed(
       if (await losesUniqueRace(P.id, P.fields.cuit, p.cuit, proveedorIds[i], "create")) {
         const undone = await deshacerSinAsientos();
         console.error("[importar] Carrera de proveedor", { tabla: kind, id: proveedorIds[i], rollback: undone ? "ok" : "fallido" });
-        return undone ? fail(409, IMPORT_MESSAGES.proveedorEnParalelo(p.nombre)) : fail(500, IMPORT_MESSAGES.incompleto);
+        return undone ? fail(409, IMPORT_MESSAGES.proveedorEnParalelo(p.nombre)) : fail(500, incompleto());
       }
     }
     losers = await findUniqueRaceLosers(table.id, table.fields.claveArca, ids.map((id, i) => ({ id, value: evaluadas[i].fila.clave })));
@@ -523,7 +531,7 @@ async function confirmParsed(
   } catch {
     const undone = await deshacerSinAsientos();
     console.error("[importar] Verificación posterior fallida", { tabla: kind, ids: [...tx.recordIds, ...proveedorIds], rollback: undone ? "ok" : "fallido" });
-    return undone ? fail(503, IMPORT_MESSAGES.noVerificado) : fail(500, IMPORT_MESSAGES.incompleto);
+    return undone ? fail(503, IMPORT_MESSAGES.noVerificado) : fail(500, incompleto());
   }
 
   // El asiento de cada comprobante que quedó (y de cada «Falta asiento»), en secuencia. Las perdedoras de la
@@ -597,7 +605,8 @@ async function confirmParsed(
       ...(proveedoresSinBorrar.length ? { proveedoresSinBorrar } : {}),
       ...(proveedoresConservados.length ? { proveedoresConservadosConVinculos: proveedoresConservados } : {}),
     });
-    return fail(500, IMPORT_MESSAGES.tandaIncompleta(sinAsiento, trabadas, noRevertidas, kind, noRevertidas.length > 0 ? [] : proveedoresSinBorrar));
+    const provSinBorrar = noRevertidas.length > 0 ? [] : conCuit(proveedoresSinBorrar, cuitPorProveedor);
+    return fail(500, IMPORT_MESSAGES.tandaIncompleta(sinAsiento, trabadas, noRevertidas, kind, provSinBorrar, kind === "compras" ? tanda.claves : []));
   }
   const yaTenian = new Set(r.yaTenian);
   resultado.reparadas = reparaciones.filter((x) => !yaTenian.has(x.origenId)).length;
@@ -634,7 +643,7 @@ const dormir = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
  * 500 con los CUITs y log. Un proveedor que quedó sin Compras no molesta: el reintento lo encuentra por CUIT
  * y lo reutiliza.
  */
-async function proveedoresFallidos(cuits: readonly string[], sleep: (ms: number) => Promise<void> = dormir): Promise<ServiceResult<never>> {
+async function proveedoresFallidos(cuits: readonly string[], claves: readonly string[], sleep: (ms: number) => Promise<void> = dormir): Promise<ServiceResult<never>> {
   for (let intento = 1; intento <= 3; intento++) {
     try {
       const quedaron = await proveedoresPorCuits(cuits);
@@ -646,13 +655,13 @@ async function proveedoresFallidos(cuits: readonly string[], sleep: (ms: number)
         cuits,
         proveedores: Object.fromEntries(quedaron),
       });
-      return fail(500, IMPORT_MESSAGES.proveedoresAmbiguos(cuits));
+      return fail(500, IMPORT_MESSAGES.proveedoresAmbiguos(cuits, claves));
     } catch {
       if (intento < 3) await sleep(500 * intento);
     }
   }
   console.error("[importar] compras: no se pudo verificar el alta de proveedores (3 intentos)", { cuits });
-  return fail(500, IMPORT_MESSAGES.proveedoresSinVerificar(cuits));
+  return fail(500, IMPORT_MESSAGES.proveedoresSinVerificar(cuits, claves));
 }
 
 /**
@@ -666,18 +675,19 @@ async function proveedoresFallidos(cuits: readonly string[], sleep: (ms: number)
 async function comprasFallidas(
   tx: Compensation,
   claves: readonly string[],
-  proveedorIds: readonly string[],
-  cuits: readonly string[],
+  cuitPorProveedor: ReadonlyMap<string, string>,
   proveedoresAlFinal: () => Promise<{ sinVerificar: string[] }>,
   sleep?: (ms: number) => Promise<void>,
 ): Promise<ServiceResult<never>> {
   const T = TABLES.compras;
+  const proveedorIds = [...cuitPorProveedor.keys()];
+  const cuits = [...cuitPorProveedor.values()];
   const anotadas = tx.recordIds;
   tx.forgetCreated(T.id, anotadas);
   const aplicadas = claves.length ? await aplicadasSinRegistro("compras", claves, sleep, false) : [];
   if (aplicadas === null) {
     console.error("[importar] compras: lote fallido sin verificar; se conservan los proveedores nuevos", { claves, compras: anotadas, proveedores: proveedorIds, cuits });
-    return fail(500, IMPORT_MESSAGES.loteSinVerificarCompras(claves, proveedorIds.length ? cuits : []));
+    return fail(500, IMPORT_MESSAGES.loteSinVerificarCompras(claves, cuits));
   }
   const aBorrar = [...new Set([...anotadas, ...aplicadas])];
   const borrado = await borrarComprasNuevas(aBorrar, new Set(), async (id) => {
@@ -695,13 +705,16 @@ async function comprasFallidas(
       proveedores: proveedorIds,
       cuits,
     });
-    return fail(500, IMPORT_MESSAGES.comprasAplicadasSinBorrar(quedan, claves, proveedorIds.length ? cuits : []));
+    return fail(500, IMPORT_MESSAGES.comprasAplicadasSinBorrar(quedan, claves, cuits));
   }
   const rp = proveedorIds.length ? await proveedoresAlFinal() : { sinVerificar: [] };
   console.error("[importar] compras: cambio revertido (alta de compras fallida)", { compras: aBorrar, proveedores: proveedorIds });
-  if (rp.sinVerificar.length > 0) return fail(500, IMPORT_MESSAGES.tandaIncompleta([], [], [], "compras", rp.sinVerificar));
+  if (rp.sinVerificar.length > 0) return fail(500, IMPORT_MESSAGES.tandaIncompleta([], [], [], "compras", conCuit(rp.sinVerificar, cuitPorProveedor), claves));
   return fail(503, IMPORT_MESSAGES.revertido);
 }
+
+/** «recXXX (CUIT n)» para cada proveedor nuevo que aparece en un mensaje de error (CC-F6-05b-FIX2). */
+const conCuit = (ids: readonly string[], cuitPorProveedor: ReadonlyMap<string, string>) => ids.map((id) => `${id} (CUIT ${cuitPorProveedor.get(id)})`);
 
 /** El ID del proveedor de una fila de Compras: el existente o el creado en esta tanda (por CUIT). */
 const proveedorDeFila = (f: FilaBase, provPorCuit: ReadonlyMap<string, string>): string | null =>

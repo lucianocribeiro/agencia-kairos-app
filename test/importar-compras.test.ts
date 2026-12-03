@@ -357,7 +357,7 @@ describe("CC-F6-05b · rollback con el falso estricto", () => {
     expect(r.status).toBe(500);
     const quedan = fake.rows(T.compras.id).map((c) => c.id);
     expect(quedan).toEqual([porNumero(1)!.id]);
-    expect(r.json.error).toBe(`El cambio quedó incompleto. Avisá a un administrador. Compras cuyo asiento no se pudo sacar (no se borraron): ${quedan[0]}.`);
+    expect(r.json.error).toBe(`El cambio quedó incompleto. Avisá a un administrador. Compras cuyo asiento no se pudo sacar (no se borraron): ${quedan[0]}. CUIT de los emisores de la tanda: ${CUIT_PROV}. Claves ARCA de la tanda: ${clave(1)}, ${clave(2)}.`);
   });
 
   it("createMany ambiguo y la relectura falla 3 veces → 500 con las Claves de la tanda; nunca éxito ni borrado a ciegas; después «Falta asiento»", async () => {
@@ -635,7 +635,8 @@ describe("CC-F6-05b-FIX1 · proveedores nuevos en el rollback", () => {
     fake.failAfter((call) => call.method === "create" && call.tableId === T.proveedores.id, "todo", new Error("respuesta perdida"));
     const file = archivo([nueva(1)]);
     const r = await conf(file, { claves: [claveN(1)] });
-    expect(r).toEqual({ status: 500, json: { error: IMPORT_MESSAGES.proveedoresAmbiguos([CUIT_NUEVO]) } });
+    expect(r).toEqual({ status: 500, json: { error: IMPORT_MESSAGES.proveedoresAmbiguos([CUIT_NUEVO], [claveN(1)]) } });
+    expect(r.json.error).toContain(CUIT_NUEVO);
     expect(callsDe("delete", T.proveedores.id)).toHaveLength(0);
     expect(provNuevos()).toHaveLength(1);
     expect(fake.rows(T.compras.id)).toHaveLength(0);
@@ -772,5 +773,142 @@ describe("CC-F6-05b-FIX1 · proveedores nuevos en el rollback", () => {
     expect(g.ok).toBe(false);
     if (!g.ok) expect(g.error).toMatch(/las líneas de Proveedores exigen Proveedor/);
     expect(fake.rows(A.id)).toHaveLength(0);
+  });
+});
+
+// ── CC-F6-05b-FIX2 · espera acotada y CUITs en los 500 de compensación ─────────────────────────────
+
+describe("CC-F6-05b-FIX2 · la espera por el candado de CUIT vence con 503", () => {
+  beforeEach(() => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    return loginAs(ids.admin);
+  });
+  afterEach(() => void vi.useRealTimers());
+  const tick = () => new Promise<void>((r) => setImmediate(r));
+  /** Espera (con ticks reales) a que haya `n` pedidos en la cola del candado (cada uno arma su plazo). */
+  const enCola = async (n: number) => {
+    for (let i = 0; i < 1000 && vi.getTimerCount() < n; i++) await tick();
+    expect(vi.getTimerCount()).toBe(n);
+  };
+  const escribe = () => fake.calls.filter((c) => ["create", "update", "delete"].includes(c.method));
+
+  it("503 con el mensaje, sin leer el contexto ni escribir; el siguiente corre cuando se libera; no queda nada en el mapa", async () => {
+    const { CANDADO_CUIT_MESSAGES, cuitsOcupados, enExclusivaDeCuits } = await import("@/lib/ventas-compras/server/candado-cuit");
+    let soltar!: () => void;
+    const tenedor = enExclusivaDeCuits([CUIT_PROV], () => new Promise<string>((r) => (soltar = () => r("ok"))));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const primero = conf(archivo([fila(1)]), { claves: [clave(1)] });
+    await enCola(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    const segundo = conf(archivo([fila(2)]), { claves: [clave(2)] });
+    await enCola(2);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await primero).toEqual({ status: 503, json: { error: CANDADO_CUIT_MESSAGES.ocupado } });
+    expect(CANDADO_CUIT_MESSAGES.ocupado).toBe("Hay otra importación de los mismos proveedores en curso. No se escribió nada; reintentá en unos minutos.");
+    expect(escribe()).toEqual([]);
+    const contexto: string[] = [T.compras.id, T.proveedores.id, A.id, L.id, T.cuentas.id];
+    expect(fake.calls.filter((c) => contexto.includes(c.tableId))).toEqual([]);
+    soltar();
+    await expect(tenedor).resolves.toBe("ok");
+    vi.useRealTimers();
+    expect(await segundo).toMatchObject({ status: 200, json: { importadas: 1 } });
+    expect(porNumero(1)).toBeUndefined();
+    expect(comprasSinUnAsiento(fake)).toEqual([]);
+    expect(cuitsOcupados()).toBe(0);
+  });
+});
+
+describe("CC-F6-05b-FIX2 · todo 500 de compensación de Compras lleva CUITs (y Claves)", () => {
+  const PR = T.proveedores.fields;
+  const claveN = clave(1, CUIT_NUEVO);
+  const unaNueva = () => archivo([fila(1, { nroDocEmisor: CUIT_NUEVO, denominacionEmisor: "QA Nuevo" })]);
+  const provNuevo = () => fake.rows(T.proveedores.id).find((p) => p.fields[PR.cuit] === CUIT_NUEVO)!;
+  const importarNueva = () => conf(unaNueva(), { claves: [claveN] });
+  const caida = new Error("caída");
+  const noBorra = (tableId: string) => fake.failWhen((c) => c.method === "delete" && c.tableId === tableId, caida);
+  const conDatos = (error: string, cuit = CUIT_NUEVO, k = claveN) => {
+    expect(error).toContain(cuit);
+    expect(error).toContain(`Claves ARCA de la tanda: ${k}.`);
+  };
+  beforeEach(() => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.stubEnv("NODE_ENV", "development");
+    return loginAs(ids.admin);
+  });
+
+  it("alta de proveedores que no se puede verificar", async () => {
+    let caido = false;
+    fake.failAfter((c) => c.method === "create" && c.tableId === T.proveedores.id && (caido = true), "todo", new Error("respuesta perdida"));
+    fake.failWhen((c) => caido && c.method === "list" && c.tableId === T.proveedores.id, caida);
+    const r = await importarNueva();
+    expect(r.status).toBe(500);
+    expect(r.json.error).toContain("no pudimos verificar si se crearon los proveedores");
+    conDatos(r.json.error);
+  }, 10_000);
+
+  it("Compras ambiguas borradas pero el proveedor no se puede borrar: nombra «ID (CUIT n)» y las Claves", async () => {
+    fake.failAfter((c) => c.method === "create" && c.tableId === T.compras.id, "todo", new Error("respuesta perdida"));
+    noBorra(T.proveedores.id);
+    const r = await importarNueva();
+    expect(r.status).toBe(500);
+    expect(fake.rows(T.compras.id)).toHaveLength(0);
+    expect(r.json.error).toContain(`Proveedores nuevos que no se pudieron borrar: ${provNuevo().id} (CUIT ${CUIT_NUEVO}).`);
+    conDatos(r.json.error);
+  });
+
+  it("Compras ambiguas que no se pueden borrar", async () => {
+    fake.failAfter((c) => c.method === "create" && c.tableId === T.compras.id, "todo", new Error("respuesta perdida"));
+    noBorra(T.compras.id);
+    const r = await importarNueva();
+    expect(r.status).toBe(500);
+    expect(r.json.error).toContain("Compras que se guardaron y no se pudieron borrar");
+    conDatos(r.json.error);
+  });
+
+  it("Compras ambiguas que no se pueden borrar sin proveedores nuevos: igual lleva el CUIT del emisor", async () => {
+    fake.failAfter((c) => c.method === "create" && c.tableId === T.compras.id, "todo", new Error("respuesta perdida"));
+    noBorra(T.compras.id);
+    const r = await conf(muchas(1), { claves: [clave(1)] });
+    expect(r.status).toBe(500);
+    expect(r.json.error).toContain(`CUIT de los emisores de la tanda: ${CUIT_PROV}.`);
+    conDatos(r.json.error, CUIT_PROV, clave(1));
+  });
+
+  it("carrera de proveedor sin poder deshacer", async () => {
+    let hecho = false;
+    fake.alterarAlCrear(T.proveedores.id, (fields) => {
+      if (!hecho) {
+        hecho = true;
+        fake.setCreatedTime(T.proveedores.id, fake.seed(T.proveedores.id, { [PR.nombre]: "Ajeno", [PR.cuit]: CUIT_NUEVO }), "2020-01-01T00:00:00.000Z");
+      }
+      return fields;
+    });
+    noBorra(T.compras.id);
+    const r = await importarNueva();
+    expect(r.status).toBe(500);
+    expect(r.json.error).toMatch(/^El cambio quedó incompleto\. Avisá a un administrador\./);
+    conDatos(r.json.error);
+  });
+
+  it("verificación posterior fallida sin poder deshacer", async () => {
+    let creado = false;
+    fake.failWhen((c) => {
+      if (c.method === "create" && c.tableId === T.compras.id) creado = true;
+      return creado && c.method === "list" && c.tableId === T.proveedores.id;
+    }, caida);
+    noBorra(T.compras.id);
+    const r = await importarNueva();
+    expect(r.status).toBe(500);
+    expect(r.json.error).toMatch(/^El cambio quedó incompleto\. Avisá a un administrador\./);
+    conDatos(r.json.error);
+  });
+
+  it("falla un asiento y el proveedor nuevo no se puede borrar", async () => {
+    noBorra(T.proveedores.id);
+    vi.stubEnv("KAIROS_FAULT_INJECTION", "import:compras:asiento:0");
+    const r = await importarNueva();
+    expect(r.status).toBe(500);
+    expect(r.json.error).toContain(`${provNuevo().id} (CUIT ${CUIT_NUEVO})`);
+    conDatos(r.json.error);
   });
 });

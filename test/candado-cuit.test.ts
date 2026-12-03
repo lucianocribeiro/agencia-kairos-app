@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { cuitsDeClaves, cuitsOcupados, enExclusivaDeCuits } from "@/lib/ventas-compras/server/candado-cuit";
+import { CANDADO_CUIT_MESSAGES, CUIT_ESPERA_MAX_MS, CuitOcupadoError, cuitsDeClaves, cuitsOcupados, enExclusivaDeCuits } from "@/lib/ventas-compras/server/candado-cuit";
 import { enExclusivaDeOrigen, origenesOcupados } from "@/lib/contabilidad/server/asientos";
 
 /** CC-F6-05b-FIX1 (B-01b): candado por CUIT de la importación de Compras, dentro del proceso. */
@@ -104,6 +104,120 @@ describe("enExclusivaDeCuits", () => {
     expect(orden).toEqual(["edicion:entra", "edicion:sale", "importacion:origen", "otra"]);
     expect(cuitsOcupados()).toBe(0);
     expect(origenesOcupados()).toBe(0);
+  });
+});
+
+describe("CC-F6-05b-FIX2 · espera acotada por el candado de CUIT", () => {
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+  const avanzar = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+  /** Una tanda que toma los candados y se queda adentro hasta que se abre su puerta. */
+  function tenedor(cuits: string[]) {
+    const p = puerta();
+    const fin = enExclusivaDeCuits(cuits, async () => {
+      await p.abierta;
+      return "tenedor";
+    });
+    return { abrir: p.abrir, fin };
+  }
+  /** Una tanda que espera; `estado` guarda cómo terminó. */
+  function esperador(cuits: string[]) {
+    const fn = vi.fn(async () => "corrió");
+    const estado: { valor?: string; error?: unknown } = {};
+    const fin = enExclusivaDeCuits(cuits, fn).then(
+      (v) => void (estado.valor = v),
+      (e: unknown) => void (estado.error = e),
+    );
+    return { fn, estado, fin };
+  }
+
+  it("la espera máxima es de 90 s; vencida → CuitOcupadoError sin correr la tanda; el que tiene el candado no se entera", async () => {
+    expect(CUIT_ESPERA_MAX_MS).toBe(90_000);
+    const a = tenedor(["1"]);
+    const b = esperador(["1"]);
+    await avanzar(CUIT_ESPERA_MAX_MS - 1);
+    expect(b.estado).toEqual({});
+    await avanzar(1);
+    expect(b.estado.error).toBeInstanceOf(CuitOcupadoError);
+    expect((b.estado.error as Error).message).toBe(CANDADO_CUIT_MESSAGES.ocupado);
+    expect(b.fn).not.toHaveBeenCalled();
+    a.abrir();
+    await expect(a.fin).resolves.toBe("tenedor");
+    await avanzar(0);
+    expect(cuitsOcupados()).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("el que venció sale de la cola: el siguiente sigue esperando al que tiene el candado (no se lo salta) y corre cuando se libera", async () => {
+    const a = tenedor(["1"]);
+    const b = esperador(["1"]);
+    await avanzar(60_000);
+    const c = esperador(["1"]);
+    await avanzar(30_000); // vence b
+    expect(b.estado.error).toBeInstanceOf(CuitOcupadoError);
+    expect(c.estado).toEqual({});
+    expect(c.fn).not.toHaveBeenCalled();
+    a.abrir();
+    await avanzar(0);
+    expect(c.estado).toEqual({ valor: "corrió" });
+    await a.fin;
+    expect(cuitsOcupados()).toBe(0);
+  });
+
+  it("el plazo es uno solo para todos los CUITs de la tanda; al vencer suelta los que ya había tomado", async () => {
+    const primero = tenedor(["1"]);
+    const segundo = tenedor(["2"]);
+    const b = esperador(["1", "2"]);
+    await avanzar(60_000);
+    primero.abrir(); // b toma «1» y sigue esperando «2» con lo que le queda del plazo
+    await avanzar(29_999);
+    expect(b.estado).toEqual({});
+    await avanzar(1);
+    expect(b.estado.error).toBeInstanceOf(CuitOcupadoError);
+    const libre = esperador(["1"]); // «1» quedó libre
+    await avanzar(0);
+    expect(libre.estado).toEqual({ valor: "corrió" });
+    segundo.abrir();
+    await Promise.all([primero.fin, segundo.fin]);
+    await avanzar(0);
+    expect(cuitsOcupados()).toBe(0);
+  });
+
+  it("la toma reentrante nunca vence, y una anidada de otro CUIT (ya se pudo haber escrito) no tiene plazo", async () => {
+    const otro = tenedor(["2"]);
+    const seguir = puerta();
+    const pasos: string[] = [];
+    const externa = enExclusivaDeCuits(["1"], async () => {
+      await seguir.abierta;
+      await enExclusivaDeCuits(["1"], async () => void pasos.push("reentrante"));
+      await enExclusivaDeCuits(["1", "2"], async () => void pasos.push("anidada"));
+    });
+    await avanzar(CUIT_ESPERA_MAX_MS * 3);
+    seguir.abrir();
+    await avanzar(0);
+    expect(pasos).toEqual(["reentrante"]);
+    await avanzar(CUIT_ESPERA_MAX_MS * 3);
+    otro.abrir();
+    await expect(externa).resolves.toBeUndefined();
+    expect(pasos).toEqual(["reentrante", "anidada"]);
+    await otro.fin;
+    expect(cuitsOcupados()).toBe(0);
+  });
+
+  it("se libera también si la tanda se aborta (AbortError) y el que esperaba corre", async () => {
+    const p = puerta();
+    const a = enExclusivaDeCuits(["1"], async () => {
+      await p.abierta;
+      throw new DOMException("abortado", "AbortError");
+    });
+    const rechazo = expect(a).rejects.toThrow("abortado");
+    const b = esperador(["1"]);
+    p.abrir();
+    await avanzar(0);
+    await rechazo;
+    expect(b.estado).toEqual({ valor: "corrió" });
+    expect(cuitsOcupados()).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

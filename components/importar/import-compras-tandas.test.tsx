@@ -240,6 +240,22 @@ describe("Compras · confirmación en tandas (CC-F6-05b)", () => {
   });
 });
 
+describe("Compras · candado por CUIT ocupado (CC-F6-05b-FIX2)", () => {
+  it("el 503 se muestra en la tanda fallida y se ofrece Reintentar con las mismas claves", async () => {
+    const ocupado = "Hay otra importación de los mismos proveedores en curso. No se escribió nada; reintentá en unos minutos.";
+    await abrir(preview([fila(1)]));
+    fetchMock.mockReturnValueOnce(json(503, { error: ocupado }));
+    await act(async () => button(/Importar 1 comprobante/)!.click());
+    await flush();
+    expect(container.textContent).toContain(ocupado);
+    fetchMock.mockReturnValueOnce(ok(1, { pendientes: 0 }));
+    await act(async () => button(/Reintentar 1 comprobante/)!.click());
+    await flush();
+    expect(claves(2)).toEqual([CLAVE(1)]);
+    expect(container.textContent).toContain("Importación terminada");
+  });
+});
+
 describe("Compras · «Falta asiento» (CC-F6-05b)", () => {
   const compraExistente: CompraReparable = {
     id: "recCOMPRA0000001",

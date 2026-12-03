@@ -4,12 +4,12 @@ import { getAirtableClient, type Fields } from "@/lib/airtable/client";
 import { TABLES } from "@/lib/airtable/schema";
 import type { VentaReparable } from "@/lib/ventas-compras/types";
 
-import type { CuentaContable } from "../asientos";
 import { ventasConAsientoVigente } from "../integridad";
 import { cuentasCategoriaVentas, type AsientoVenta } from "../ventas";
-import type { ContextoContableVentas, CuentaOpcion } from "../ventas-importacion";
+import type { ContextoContableVentas } from "../ventas-importacion";
 import { leerPorIds, type Actor, type Deps, type FalloAsiento } from "./asientos";
 import { asientosQueQuedanDe, borrarNuevosDe, conAsientoVigenteDe, guardarAsientosDe, revertirAsientosPropiosDe } from "./importacion-asientos";
+import { cargarCuentasVentas } from "./cuentas-ventas";
 import { leerCuentasPorDefecto } from "./parametros-cuentas";
 
 /**
@@ -18,7 +18,6 @@ import { leerCuentasPorDefecto } from "./parametros-cuentas";
  * «Categoría cuenta» y «Cuenta Otros Tributos» de Ventas y los asientos se escriben solo desde acá.
  */
 
-const P = TABLES.planDeCuentas;
 const V = TABLES.ventas;
 
 export const VENTAS_IMPORTACION_MESSAGES = {
@@ -30,20 +29,7 @@ const text = (v: unknown) => (typeof v === "string" ? v.trim() : "");
 
 /** El Plan de cuentas con nombres (una lectura) y la cuenta de ingresos por defecto, para la vista previa y la confirmación. */
 export async function cargarContextoContableVentas(): Promise<ContextoContableVentas> {
-  const F = P.fields;
-  const registros = await getAirtableClient().list(P.id, { fields: [F.codigo, F.nombre, F.imputable, F.estado, F.moneda, F.requiereUn, F.requiereProyecto] });
-  const plan: CuentaOpcion[] = registros
-    .map((r) => ({
-      id: r.id,
-      codigo: text(r.fields[F.codigo]),
-      nombre: text(r.fields[F.nombre]),
-      imputable: r.fields[F.imputable] === true,
-      estado: r.fields[F.estado] === "Activa" ? ("Activa" as const) : ("Inactiva" as const),
-      moneda: text(r.fields[F.moneda]) as CuentaContable["moneda"],
-      requiereUN: r.fields[F.requiereUn] === true,
-      requiereProyecto: r.fields[F.requiereProyecto] === true,
-    }))
-    .sort((a, b) => a.codigo.localeCompare(b.codigo, "es", { numeric: true }));
+  const plan = (await cargarCuentasVentas()).sort((a, b) => a.codigo.localeCompare(b.codigo, "es", { numeric: true }));
   const { ingresos } = await leerCuentasPorDefecto(plan);
   if (!ingresos.cuenta) return { plan, cuentaPorDefecto: null, avisoPorDefecto: ingresos.aviso };
   const sirve = cuentasCategoriaVentas(plan).some((c) => c.id === ingresos.cuenta!.id);

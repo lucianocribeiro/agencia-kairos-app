@@ -107,6 +107,7 @@ describe("ComprobantesManager", () => {
 
 describe("CC-F6-04c · Ventas: cuenta contable en la edición y columnas de la lista", () => {
   const cuenta = (id: string, codigo: string, nombre: string, extra: Partial<{ requiereUN: boolean; requiereProyecto: boolean; estado: "Activa" | "Inactiva" }> = {}) => ({
+    regularizadora: false,
     id,
     codigo,
     nombre,

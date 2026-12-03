@@ -10,8 +10,8 @@
  * edición a medias (la Venta cambió y el asiento no, o al revés) o una edición a mano.
  *
  * No vuelve a correr las reglas de las cuentas sobre el pasado: una cuenta que después se pasó a
- * Inactiva, dejó de ser imputable o empezó a pedir UN o Proyecto NO es una diferencia (está permitido a
- * propósito, ver «Motor contable»). Solo se comparan importes y links.
+ * Inactiva, dejó de ser imputable, empezó a pedir UN o Proyecto o pasó a Regularizadora NO es una
+ * diferencia (está permitido a propósito, ver «Motor contable»). Solo se comparan importes y links.
  */
 import { toCents } from "@/lib/ventas-compras/money";
 import { calcularImportes, tcAplicado } from "@/lib/ventas-compras/rules";
@@ -57,7 +57,7 @@ const texto = (v: unknown) => (v === null || v === undefined || v === "" ? "(vac
 /** Las líneas que la Venta debería tener, o el motivo por el que no se pueden armar. */
 export function lineasEsperadasVenta(v: VentaGuardadaContable, cuentas: readonly CuentaContable[]): { ok: true; lineas: Linea[] } | { ok: false; error: string } {
   // Las reglas de las cuentas (Activa, imputable, Requiere UN/Proyecto) no se vuelven a exigir sobre el pasado.
-  const neutras = cuentas.map((c) => ({ ...c, imputable: true, estado: "Activa" as const, requiereUN: false, requiereProyecto: false }));
+  const neutras = cuentas.map((c) => ({ ...c, imputable: true, estado: "Activa" as const, requiereUN: false, requiereProyecto: false, regularizadora: false }));
   const tc = tcAplicado(num(v.datos.tipoCambio));
   const importes = calcularImportes(num(v.datos.impTotal), num(v.datos.totalIva), num(v.datos.otrosTributos), tc, v.signo);
   const proyecto = v.proyecto ? ({ id: v.proyecto } as ProyectoCtx) : null;

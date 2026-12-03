@@ -19,6 +19,7 @@ import {
   monedaYTcDeVenta,
   motivoCategoriaVenta,
   VENTAS_CONTABLE_MESSAGES as M,
+  type CuentaVenta,
   type VentaParaAsiento,
 } from "@/lib/contabilidad/ventas";
 import { calcularImportes, tcAplicado } from "@/lib/ventas-compras/rules";
@@ -26,12 +27,12 @@ import { calcularImportes, tcAplicado } from "@/lib/ventas-compras/rules";
 // ── Plan de cuentas real (CSV) ───────────────────────────────────────────────
 
 const idDe = (codigo: string) => `rec${codigo.replaceAll(".", "x")}`.padEnd(17, "0").slice(0, 17);
-const PLAN: CuentaContable[] = readFileSync("scripts/data/plan-de-cuentas.csv", "utf8")
+const PLAN: CuentaVenta[] = readFileSync("scripts/data/plan-de-cuentas.csv", "utf8")
   .trim()
   .split("\n")
   .slice(1)
   .map((line) => {
-    const [codigo, , , imputable, , requiereUn, requiereProyecto, moneda, , estado] = line.split("|");
+    const [codigo, , , imputable, , requiereUn, requiereProyecto, moneda, regularizadora, estado] = line.split("|");
     return {
       id: idDe(codigo),
       codigo,
@@ -40,6 +41,7 @@ const PLAN: CuentaContable[] = readFileSync("scripts/data/plan-de-cuentas.csv", 
       moneda: moneda as CuentaContable["moneda"],
       requiereUN: requiereUn === "S",
       requiereProyecto: requiereProyecto === "S",
+      regularizadora: regularizadora === "S",
     };
   });
 const porCodigo = (codigo: string) => PLAN.find((c) => c.codigo === codigo)!;
@@ -52,7 +54,7 @@ const PERCEPCION_IIBB = porCodigo(CUENTAS_SISTEMA.otrosTributosVentas[4]);
 /** Extras para los rechazos (no están en el plan real). */
 const INACTIVA = { ...HONORARIOS, id: "recINACTIVA000001", codigo: "4.1.1.98", estado: "Inactiva" as const };
 const SOLO_USD = { ...OTROS_INGRESOS, id: "recSOLOUSD0000001", codigo: "4.2.1.97", moneda: "USD" as const };
-const CUENTAS: CuentaContable[] = [...PLAN, INACTIVA, SOLO_USD];
+const CUENTAS: CuentaVenta[] = [...PLAN, INACTIVA, SOLO_USD];
 
 const UN = "recUN000000000001";
 const PROYECTO = { id: "recPROYECTO000001", codigo: "P-1", activo: true, cliente: null, unidadNegocio: UN };
@@ -104,6 +106,19 @@ describe("cuentas que puede usar una venta", () => {
     expect(motivoCategoriaVenta(porCodigo("4.1"))).toBe(M.categoriaNoImputable("4.1"));
     expect(motivoCategoriaVenta(INACTIVA)).toBe(M.categoriaInactiva("4.1.1.98"));
     expect(motivoCategoriaVenta(SOLO_USD)).toBe(M.categoriaSoloUsd("4.2.1.97"));
+  });
+
+  it("CC-F6-06a · Regularizadora: marcada o sin la marca leída (undefined, null) nunca sirve; solo exactamente false", () => {
+    const marcada: CuentaVenta = { ...OTROS_INGRESOS, regularizadora: true };
+    expect(motivoCategoriaVenta(marcada)).toBe(M.categoriaRegularizadora("4.2.1.03"));
+    for (const regularizadora of [undefined, null, "false", 0]) {
+      const sinMarca = { ...OTROS_INGRESOS, regularizadora } as unknown as CuentaVenta;
+      expect(motivoCategoriaVenta(sinMarca)).toBe(M.categoriaSinMarcaRegularizadora("4.2.1.03"));
+    }
+    expect(motivoCategoriaVenta({ ...OTROS_INGRESOS, regularizadora: false })).toBeNull();
+    expect(cuentasCategoriaVentas([marcada, HONORARIOS]).map((c) => c.codigo)).toEqual(["4.1.1.01"]);
+    const r = armarAsientoVenta(venta({ total: 1000, categoria: marcada.id }), [marcada, DEUDORES, IVA]);
+    expect(r).toEqual({ ok: false, error: M.categoriaRegularizadora("4.2.1.03") });
   });
 
   it("Otros Tributos: exactamente los 7 de CUENTAS_SISTEMA.otrosTributosVentas", () => {

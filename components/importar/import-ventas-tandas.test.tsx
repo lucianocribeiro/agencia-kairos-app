@@ -8,7 +8,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { CONTROL_VENTA_MESSAGES, type ContextoContableVentas, type CuentaOpcion } from "@/lib/contabilidad/ventas-importacion";
+import { CONTROL_VENTA_MESSAGES, type ContextoContableVentas, type CuentaOpcion, type CuentaOpcionVenta } from "@/lib/contabilidad/ventas-importacion";
 import { MENSAJES } from "@/lib/ventas-compras/rules";
 import type { FilaBase, Preview } from "@/lib/ventas-compras/types";
 
@@ -17,7 +17,7 @@ const { ImportManager, TANDAS_UI_MESSAGES } = await import("./import-manager");
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 // El Plan real (CSV del setup: codigo|cuenta|tipo|imputable|rubro_er|requiere_un|requiere_proyecto|moneda|regularizadora|estado).
-const PLAN: CuentaOpcion[] = readFileSync(join(process.cwd(), "scripts/data/plan-de-cuentas.csv"), "utf8")
+const PLAN: CuentaOpcionVenta[] = readFileSync(join(process.cwd(), "scripts/data/plan-de-cuentas.csv"), "utf8")
   .trim()
   .split("\n")
   .slice(1)
@@ -30,6 +30,7 @@ const PLAN: CuentaOpcion[] = readFileSync(join(process.cwd(), "scripts/data/plan
     estado: estado.trim() === "Activa" ? "Activa" : "Inactiva",
     moneda: moneda as CuentaOpcion["moneda"],
     requiereUN: requiereUn === "S",
+    regularizadora: false,
     requiereProyecto: requiereProyecto === "S",
   }));
 const id = (codigo: string) => PLAN.find((c) => c.codigo === codigo)!.id;

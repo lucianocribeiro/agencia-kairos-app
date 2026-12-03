@@ -7,6 +7,9 @@ import { rejectCrossOrigin } from "@/lib/ventas-compras/server/upload";
 
 type Context = { params: Promise<{ id: string }> };
 
+/** Registra Venta, Horas y asiento (33 a 68 pedidos a Airtable en los tests). */
+export const maxDuration = 120;
+
 /**
  * POST /api/admin/facturas/:id/completar · JSON {} · «Completar registro» de una factura
  * Autorizada en Producción: crea lo que falte en Ventas y Horas (idempotente). No-store.

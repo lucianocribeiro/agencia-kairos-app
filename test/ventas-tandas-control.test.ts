@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
-import { CONTROL_VENTA_MESSAGES, controlVenta, cuentasDeFila, etiquetaCuenta, type ContextoContableVentas, type CuentaOpcion } from "@/lib/contabilidad/ventas-importacion";
+import { CONTROL_VENTA_MESSAGES, controlVenta, cuentasDeFila, etiquetaCuenta, type ContextoContableVentas, type CuentaOpcionVenta } from "@/lib/contabilidad/ventas-importacion";
 import { VENTAS_CONTABLE_MESSAGES } from "@/lib/contabilidad/ventas";
 import { MENSAJES, evaluar } from "@/lib/ventas-compras/rules";
 import { confirmarEnTandas, dividirEnTandas, progresoTexto, TANDA_MAX, type RespuestaTanda } from "@/lib/ventas-compras/tandas";
@@ -72,7 +72,7 @@ describe("tandas: confirmar en secuencia", () => {
 
 // ── Control de Ventas ─────────────────────────────────────────────────────────
 
-const PLAN: CuentaOpcion[] = readFileSync(join(ROOT, "scripts/data/plan-de-cuentas.csv"), "utf8")
+const PLAN: CuentaOpcionVenta[] = readFileSync(join(ROOT, "scripts/data/plan-de-cuentas.csv"), "utf8")
   .trim()
   .split("\n")
   .slice(1)
@@ -83,8 +83,9 @@ const PLAN: CuentaOpcion[] = readFileSync(join(ROOT, "scripts/data/plan-de-cuent
     nombre,
     imputable: imputable === "S",
     estado: estado.trim() === "Activa" ? ("Activa" as const) : ("Inactiva" as const),
-    moneda: moneda as CuentaOpcion["moneda"],
+    moneda: moneda as CuentaOpcionVenta["moneda"],
     requiereUN: requiereUn === "S",
+    regularizadora: false,
     requiereProyecto: requiereProyecto === "S",
   }));
 const id = (codigo: string) => PLAN.find((c) => c.codigo === codigo)!.id;

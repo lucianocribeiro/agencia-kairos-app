@@ -274,9 +274,9 @@ describe("Plan de cuentas · ABM", () => {
   it("config: tabla, todos los campos por ID, Código único, borrado bloqueado con líneas de asiento (CC-F6-02b)", async () => {
     const c = MAESTRO_CONFIGS[SLUG];
     expect(c.table).toBe("planDeCuentas");
-    // Todos los campos propios; los inversos «Líneas de asiento» (CC-F6-02a), los de Ventas (CC-F6-04a) y los de Compras (CC-F6-05a) nunca entran al ABM.
-    const { lineasDeAsiento, ventasCategoria, ventasOtrosTributos, comprasCategoria, comprasFormaDePago, comprasOtrosTributos, ...propios } = F;
-    for (const inverso of [lineasDeAsiento, ventasCategoria, ventasOtrosTributos, comprasCategoria, comprasFormaDePago, comprasOtrosTributos]) expect(Object.values(c.fieldIds)).not.toContain(inverso);
+    // Todos los campos propios; los inversos «Líneas de asiento» (CC-F6-02a), los de Ventas (CC-F6-04a), los de Compras (CC-F6-05a) y el de Tesorería (CC-F6-06a) nunca entran al ABM.
+    const { lineasDeAsiento, ventasCategoria, ventasOtrosTributos, comprasCategoria, comprasFormaDePago, comprasOtrosTributos, tesoreriaCuentaContable, ...propios } = F;
+    for (const inverso of [lineasDeAsiento, ventasCategoria, ventasOtrosTributos, comprasCategoria, comprasFormaDePago, comprasOtrosTributos, tesoreriaCuentaContable]) expect(Object.values(c.fieldIds)).not.toContain(inverso);
     expect(Object.values(c.fieldIds).sort()).toEqual(Object.values(propios).sort());
     expect(c.unique).toEqual(["codigo"]);
     expect(c.bloqueoDeBorrado).toBe(bloqueoBorradoCuenta);

@@ -14,7 +14,7 @@ import type { Contexto, Dato, Ediciones, FilaBase, Importes, Ref } from "@/lib/v
 
 import type { CuentaContable } from "./asientos";
 import { esTcValido } from "./tipo-cambio";
-import { armarAsientoVenta, cuentasCategoriaVentas, cuentasOtrosTributosVentas, monedaYTcDeVenta, type AsientoVenta } from "./ventas";
+import { armarAsientoVenta, cuentasCategoriaVentas, cuentasOtrosTributosVentas, monedaYTcDeVenta, type AsientoVenta, type CuentaVenta } from "./ventas";
 
 export const CONTROL_VENTA_MESSAGES = {
   faltaCuenta: "Falta cuenta",
@@ -34,9 +34,12 @@ export interface CuentaOpcion extends CuentaContable {
   nombre: string;
 }
 
+/** Una cuenta del Plan para Ventas: con su nombre y la marca Regularizadora (CC-F6-06a). */
+export type CuentaOpcionVenta = CuentaOpcion & CuentaVenta;
+
 /** Lo contable que la vista previa de Ventas necesita (Admin): el plan y la cuenta de ingresos por defecto. */
 export interface ContextoContableVentas {
-  plan: CuentaOpcion[];
+  plan: CuentaOpcionVenta[];
   /** ID de la «Cuenta de ingresos por defecto» si es válida y se puede usar en una venta; si no, null. */
   cuentaPorDefecto: string | null;
   /** Aviso si el Parámetro tiene un Valor que no sirve (vacío → null). */

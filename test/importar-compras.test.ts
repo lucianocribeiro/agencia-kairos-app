@@ -414,15 +414,31 @@ describe("CC-F6-05b · «Falta asiento» y reintento idempotente", () => {
     expect((await conf(muchas(1), { claves: [clave(1)] })).json).toMatchObject({ reparadas: 1 });
   });
 
-  it("dos reparaciones de la misma Compra a la vez (barrera) → exactamente un Vigente; la 2.ª cuenta «ya tenía asiento»", async () => {
+  // CC-F6-05b-FIX1: en el mismo proceso el candado por CUIT serializa las dos tandas (la barrera ya no puede
+  // juntarlas); la 2.ª lee el contexto después y ve la Compra reparada como «ya importada».
+  it("dos reparaciones de la misma Compra a la vez (mismo proceso) → el candado por CUIT las serializa: exactamente un Vigente; la 2.ª la cuenta «ya importada»", async () => {
     const c1 = compraSinAsiento(1);
-    fake.barrier("create", T.compras.id, 2);
     const [a, b] = await Promise.all([conf(muchas(3), { claves: [clave(1), clave(2)] }), conf(muchas(3), { claves: [clave(1), clave(3)] })]);
     expect([a.status, b.status]).toEqual([200, 200]);
-    expect([a.json.reparadas, b.json.reparadas].sort()).toEqual([0, 1]);
-    expect([a.json.yaTeniaAsiento, b.json.yaTeniaAsiento].sort()).toEqual([0, 1]);
+    // Cualquiera de las dos puede tomar el candado primero.
+    const [primera, segunda] = a.json.reparadas === 1 ? [a, b] : [b, a];
+    expect(primera.json).toMatchObject({ reparadas: 1, importadas: 1, yaTeniaAsiento: 0 });
+    expect(segunda.json).toMatchObject({ reparadas: 0, importadas: 1, yaImportadas: 1, yaTeniaAsiento: 0 });
     expect(vigentesDeCompra(fake, c1)).toHaveLength(1);
     expect(fake.calls.some((c) => c.method === "delete" && c.tableId === A.id)).toBe(false);
+    expect(comprasSinUnAsiento(fake)).toEqual([]);
+  });
+
+  it("otra instancia repara la misma Compra mientras tanto (409 yaTieneAsiento) → cuenta «ya tenía asiento» y no falla la tanda", async () => {
+    const c1 = compraSinAsiento(1);
+    let otro = "";
+    fake.alterarAlCrear(T.compras.id, (fields) => {
+      otro ||= asientoAjeno(c1);
+      return fields;
+    });
+    const a = await conf(muchas(2), { claves: [clave(1), clave(2)] });
+    expect(a).toMatchObject({ status: 200, json: { reparadas: 0, yaTeniaAsiento: 1, importadas: 1 } });
+    expect(vigentesDeCompra(fake, c1).map((x) => x.id)).toEqual([otro]);
     expect(comprasSinUnAsiento(fake)).toEqual([]);
   });
 
@@ -545,5 +561,216 @@ describe("CC-F6-05b · guardas temporales (GUARDA_ASIENTO_COMPRAS_05B, se sacan 
   it("sin asiento (Compra vieja) la edición de Proyecto sigue permitida", async () => {
     const vieja = fake.seed(T.compras.id, { [C.claveArca]: clave(60), [C.numeroDesde]: 60, [C.fecha]: "2026-10-15" });
     expect((await patch(vieja, { proyecto: ids.proyecto })).status).toBe(200);
+  });
+});
+
+// ── CC-F6-05b-FIX1 · compensación de proveedores (B-01, B-02, L-01) ───────────────────────────────
+
+describe("CC-F6-05b-FIX1 · proveedores nuevos en el rollback", () => {
+  const PR = T.proveedores.fields;
+  const nueva = (n: number) => fila(n, { nroDocEmisor: CUIT_NUEVO, denominacionEmisor: "QA Nuevo" });
+  const claveN = (n: number) => clave(n, CUIT_NUEVO);
+  const provNuevos = () => fake.rows(T.proveedores.id).filter((p) => p.fields[PR.cuit] === CUIT_NUEVO);
+  const callsDe = (method: string, tableId: string) => fake.calls.filter((c) => c.method === method && c.tableId === tableId);
+  /** Hook: corre `fn` UNA vez cuando se borra la 1.ª Compra del rollback (la ventana entre instancias). */
+  const alBorrarCompras = (fn: () => void) => {
+    let hecho = false;
+    fake.failWhen((call) => {
+      if (!hecho && call.method === "delete" && call.tableId === T.compras.id) {
+        hecho = true;
+        fn();
+      }
+      return false;
+    });
+  };
+  beforeEach(async () => {
+    await loginAs(ids.admin);
+    // Como Airtable: Compras.Proveedor ↔ Proveedores.Compras (el inverso que relee la regla de B-01).
+    fake.linkInverse(T.compras.id, C.proveedor, T.proveedores.id, PR.compras);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.stubEnv("NODE_ENV", "development");
+  });
+
+  it("(1) otra instancia vincula una Compra al proveedor nuevo mientras A revierte → el proveedor se conserva y el link de B queda intacto", async () => {
+    let compraB = "";
+    alBorrarCompras(() => {
+      const prov = provNuevos()[0].id;
+      compraB = fake.seed(T.compras.id, { [C.claveArca]: claveN(50), [C.numeroDesde]: 50, [C.nroDocEmisor]: CUIT_NUEVO, [C.proveedor]: [prov] });
+    });
+    vi.stubEnv("KAIROS_FAULT_INJECTION", "import:compras:asiento:1");
+    const r = await conf(archivo([nueva(1), nueva(2)]), { claves: [claveN(1), claveN(2)] });
+    expect(r.status).toBe(503);
+    expect(r.json.error).toMatch(/^No se pudo registrar el asiento de la fila .*podés reintentar\.$/);
+    const [prov] = provNuevos();
+    expect(prov).toBeDefined();
+    expect(fake.rows(T.compras.id).map((c) => [c.id, c.fields[C.proveedor]])).toEqual([[compraB, [prov.id]]]);
+    expect(prov.fields[PR.compras]).toEqual([compraB]);
+    expect(callsDe("delete", T.proveedores.id)).toHaveLength(0);
+    expect(fake.rows(A.id)).toHaveLength(0);
+  });
+
+  it("(2) sin otra instancia: el proveedor nuevo se borra, verificado releyéndolo por ID; nada queda", async () => {
+    vi.stubEnv("KAIROS_FAULT_INJECTION", "import:compras:asiento:1");
+    const r = await conf(archivo([nueva(1), nueva(2)]), { claves: [claveN(1), claveN(2)] });
+    expect(r.status).toBe(503);
+    expect(provNuevos()).toHaveLength(0);
+    expect(fake.rows(T.compras.id)).toHaveLength(0);
+    expect(fake.rows(A.id)).toHaveLength(0);
+    expect(fake.rows(L.id)).toHaveLength(0);
+    // Antes del DELETE se relee con TODOS los links; después, se verifica por ID con un campo real.
+    const iDelete = fake.calls.findIndex((c) => c.method === "delete" && c.tableId === T.proveedores.id);
+    const lecturas = fake.calls.map((c, i) => ({ c, i })).filter(({ c }) => c.method === "list" && c.tableId === T.proveedores.id && String((c.options as { filterByFormula?: string }).filterByFormula ?? "").startsWith("RECORD_ID()"));
+    const { CAMPOS_VINCULOS_PROVEEDOR } = await import("@/lib/contabilidad/server/compras-importacion");
+    expect(lecturas.some(({ c, i }) => i < iDelete && CAMPOS_VINCULOS_PROVEEDOR.every((f) => (c.options as { fields: string[] }).fields.includes(f)))).toBe(true);
+    expect(lecturas.some(({ i }) => i > iDelete)).toBe(true);
+  });
+
+  it("los links que se releen son TODOS los de Proveedores en el esquema (Compras, Tesorería, Líneas de asiento, Categoría por defecto)", async () => {
+    const { CAMPOS_VINCULOS_PROVEEDOR } = await import("@/lib/contabilidad/server/compras-importacion");
+    expect([...CAMPOS_VINCULOS_PROVEEDOR].sort()).toEqual([PR.compras, PR.tesoreria, PR.lineasDeAsiento, PR.categoriaPorDefecto].sort());
+  });
+
+  it("(3) alta de proveedores ambigua (aplicada y falla la respuesta) → ningún proveedor se borra; 500 con los CUITs; el reintento lo reutiliza sin duplicar", async () => {
+    const { IMPORT_MESSAGES } = await import("@/lib/ventas-compras/server/service");
+    fake.failAfter((call) => call.method === "create" && call.tableId === T.proveedores.id, "todo", new Error("respuesta perdida"));
+    const file = archivo([nueva(1)]);
+    const r = await conf(file, { claves: [claveN(1)] });
+    expect(r).toEqual({ status: 500, json: { error: IMPORT_MESSAGES.proveedoresAmbiguos([CUIT_NUEVO]) } });
+    expect(callsDe("delete", T.proveedores.id)).toHaveLength(0);
+    expect(provNuevos()).toHaveLength(1);
+    expect(fake.rows(T.compras.id)).toHaveLength(0);
+    const quedo = provNuevos()[0].id;
+    const r2 = await conf(file, { claves: [claveN(1)] });
+    expect(r2).toMatchObject({ status: 200, json: { importadas: 1, proveedoresCreados: [] } });
+    expect(provNuevos().map((p) => p.id)).toEqual([quedo]);
+    expect(fake.rows(T.compras.id).map((c) => c.fields[C.proveedor])).toEqual([[quedo]]);
+    expect(comprasSinUnAsiento(fake)).toEqual([]);
+  });
+
+  it("(3b) alta de proveedores que falla ANTES de aplicarse → se relee por CUIT, no quedó ninguno → 503 normal", async () => {
+    vi.stubEnv("KAIROS_FAULT_INJECTION", "import:proveedores:0");
+    const r = await conf(archivo([nueva(1)]), { claves: [claveN(1)] });
+    expect(r).toEqual({ status: 503, json: { error: "No pudimos completar el cambio. No se modificó nada; probá de nuevo." } });
+    expect(provNuevos()).toHaveLength(0);
+    expect(callsDe("delete", T.proveedores.id)).toHaveLength(0);
+  });
+
+  it("(4) alta de Compras ambigua con proveedor nuevo → las Compras se resuelven por Clave y se borran; el proveedor, sin links, se borra al final", async () => {
+    fake.failAfter((call) => call.method === "create" && call.tableId === T.compras.id, "todo", new Error("respuesta perdida"));
+    const r = await conf(archivo([nueva(1), nueva(2)]), { claves: [claveN(1), claveN(2)] });
+    expect(r).toEqual({ status: 503, json: { error: "No pudimos completar el cambio. No se modificó nada; probá de nuevo." } });
+    expect(fake.rows(T.compras.id)).toHaveLength(0);
+    expect(provNuevos()).toHaveLength(0);
+    // Las Compras se borraron ANTES de decidir el proveedor.
+    const ultimaCompra = fake.calls.map((c) => c.method === "delete" && c.tableId === T.compras.id).lastIndexOf(true);
+    const delProv = fake.calls.findIndex((c) => c.method === "delete" && c.tableId === T.proveedores.id);
+    expect(ultimaCompra).toBeGreaterThanOrEqual(0);
+    expect(delProv).toBeGreaterThan(ultimaCompra);
+  });
+
+  it("(4b) alta de Compras ambigua y una Compra ajena vinculada al proveedor nuevo → el proveedor se conserva y el link sigue válido", async () => {
+    fake.failAfter((call) => call.method === "create" && call.tableId === T.compras.id, "todo", new Error("respuesta perdida"));
+    let ajena = "";
+    alBorrarCompras(() => {
+      ajena = fake.seed(T.compras.id, { [C.claveArca]: claveN(70), [C.numeroDesde]: 70, [C.nroDocEmisor]: CUIT_NUEVO, [C.proveedor]: [provNuevos()[0].id] });
+    });
+    const r = await conf(archivo([nueva(1)]), { claves: [claveN(1)] });
+    expect(r.status).toBe(503);
+    const [prov] = provNuevos();
+    expect(fake.rows(T.compras.id).map((c) => [c.id, c.fields[C.proveedor]])).toEqual([[ajena, [prov.id]]]);
+    expect(callsDe("delete", T.proveedores.id)).toHaveLength(0);
+  });
+
+  it("(5) alta de Compras ambigua que no se puede resolver (relecturas caídas) → se conservan TODOS los proveedores; 500 con Claves y CUITs", async () => {
+    const { IMPORT_MESSAGES } = await import("@/lib/ventas-compras/server/service");
+    let armado = false;
+    fake.alterarAlCrear(T.compras.id, (fields) => {
+      armado = true;
+      return fields;
+    });
+    fake.failAfter((call) => call.method === "create" && call.tableId === T.compras.id, "todo", new Error("respuesta perdida"));
+    fake.failWhen((call) => armado && call.method === "list" && call.tableId === T.compras.id, new Error("caída"));
+    const claves = [claveN(1), clave(2)];
+    const r = await conf(archivo([nueva(1), fila(2)]), { claves });
+    expect(r).toEqual({ status: 500, json: { error: IMPORT_MESSAGES.loteSinVerificarCompras(claves, [CUIT_NUEVO]) } });
+    expect(r.json.error).toContain(claveN(1));
+    expect(r.json.error).toContain(CUIT_NUEVO);
+    expect(provNuevos()).toHaveLength(1);
+    expect(callsDe("delete", T.proveedores.id)).toHaveLength(0);
+  }, 10_000);
+
+  it("(6) una Línea de asiento ajena apunta al proveedor nuevo durante el rollback → el proveedor se conserva", async () => {
+    let linea = "";
+    alBorrarCompras(() => {
+      linea = fake.seed(L.id, { [L.fields.cuenta]: [cuentas["2.1.1.01"]], [L.fields.debe]: 0, [L.fields.haber]: 100, [L.fields.orden]: 1, [L.fields.proveedor]: [provNuevos()[0].id] });
+    });
+    vi.stubEnv("KAIROS_FAULT_INJECTION", "import:compras:asiento:0");
+    const r = await conf(archivo([nueva(1)]), { claves: [claveN(1)] });
+    expect(r.status).toBe(503);
+    const [prov] = provNuevos();
+    expect(prov.fields[PR.lineasDeAsiento]).toEqual([linea]);
+    expect(fake.rows(T.compras.id)).toHaveLength(0);
+    expect(callsDe("delete", T.proveedores.id)).toHaveLength(0);
+  });
+
+  it("(7) candado por CUIT: dos tandas con CUITs distintos corren en paralelo (barrera en el alta de Compras); las del mismo CUIT, una después de la otra", async () => {
+    fake.barrier("create", T.compras.id, 2); // si se serializaran, ninguna pasaría la barrera
+    const [a, b] = await Promise.all([conf(archivo([fila(1)]), { claves: [clave(1)] }), conf(archivo([nueva(2)]), { claves: [claveN(2)] })]);
+    expect([a.status, b.status]).toEqual([200, 200]);
+    const { cuitsOcupados } = await import("@/lib/ventas-compras/server/candado-cuit");
+    expect(cuitsOcupados()).toBe(0);
+    // Mismo CUIT: la 2.ª escribe recién cuando la 1.ª terminó (sus escrituras no se intercalan).
+    const antes = fake.calls.length;
+    const [c, d] = await Promise.all([conf(archivo([fila(3)]), { claves: [clave(3)] }), conf(archivo([fila(4)]), { claves: [clave(4)] })]);
+    expect([c.status, d.status]).toEqual([200, 200]);
+    const compras = fake.calls.slice(antes).map((x, i) => ({ x, i })).filter(({ x }) => x.method === "create" && x.tableId === T.compras.id).map(({ i }) => i);
+    const asientos = fake.calls.slice(antes).map((x, i) => ({ x, i })).filter(({ x }) => x.method === "create" && x.tableId === A.id).map(({ i }) => i);
+    expect(compras).toHaveLength(2);
+    expect(asientos[0]).toBeLessThan(compras[1]); // el asiento de la 1.ª antes de la Compra de la 2.ª
+    expect(cuitsOcupados()).toBe(0);
+  });
+
+  it("(8a) L-01: las líneas del asiento de un proveedor nuevo llevan su ID real", async () => {
+    const r = await conf(archivo([nueva(1)]), { claves: [claveN(1)] });
+    expect(r.status).toBe(200);
+    const [prov] = provNuevos();
+    const conProveedor = fake.rows(L.id).filter((l) => l.fields[L.fields.cuenta]?.toString() === cuentas["2.1.1.01"]);
+    expect(conProveedor.map((l) => l.fields[L.fields.proveedor])).toEqual([[prov.id]]);
+    expect(prov.fields[PR.lineasDeAsiento]).toEqual([conProveedor[0].id]);
+  });
+
+  it("(8b) L-01: si el ID real ya no es válido al registrar el asiento → el asiento falla y la tanda se revierte", async () => {
+    // Al registrar el asiento el proveedor ya no existe (ID inválido): Airtable descarta el link y el motor lo detecta.
+    fake.alterarAlCrear(A.id, (fields) => {
+      const lista = fake.rows(T.proveedores.id);
+      const i = lista.findIndex((p) => p.fields[PR.cuit] === CUIT_NUEVO);
+      if (i >= 0) lista.splice(i, 1);
+      return fields;
+    });
+    const r = await conf(archivo([nueva(1)]), { claves: [claveN(1)] });
+    expect(r.status).toBe(503);
+    expect(r.json.error).toMatch(/^No se pudo registrar el asiento de la fila /);
+    expect(fake.rows(T.compras.id)).toHaveLength(0);
+    expect(fake.rows(A.id)).toHaveLength(0);
+    expect(fake.rows(L.id)).toHaveLength(0);
+  });
+
+  it("(8c) L-01: sin ID real (el marcador reemplazado por null) → guardarAsiento lo rechaza por la regla 8", async () => {
+    const { conProveedorReal } = await import("@/lib/ventas-compras/server/service");
+    const { PROVEEDOR_A_CREAR } = await import("@/lib/contabilidad/compras-importacion");
+    const { guardarAsiento } = await import("@/lib/contabilidad/server/asientos");
+    const compra = fake.seed(T.compras.id, { [C.claveArca]: claveN(80), [C.numeroDesde]: 80 });
+    const linea = (orden: number, cuenta: string, debe: number, haber: number, proveedor: string | null) => ({
+      cuenta, debe, haber, monedaOriginal: "ARS" as const, importeOriginal: debe || haber, tc: 1, unidadNegocio: null, proyecto: null, cliente: null, proveedor, orden,
+    });
+    const armado = { fecha: "2026-10-15", concepto: "QA", origen: { origen: "Compra" as const }, lineas: [linea(1, cuentas["5.2.1.04"], 1000, 0, null), linea(2, cuentas["2.1.1.01"], 0, 1000, PROVEEDOR_A_CREAR)] };
+    const real = conProveedorReal(armado, "recPROVREAL0000001");
+    expect(real.lineas.map((l) => l.proveedor)).toEqual([null, "recPROVREAL0000001"]);
+    const sinId = conProveedorReal(armado, null);
+    expect(sinId.lineas[1].proveedor).toBeNull();
+    const g = await guardarAsiento({ ...sinId, vinculos: { venta: [], compra: [compra], tesoreria: [] } }, { email: "ana@kairos.test" });
+    expect(g.ok).toBe(false);
+    if (!g.ok) expect(g.error).toMatch(/las líneas de Proveedores exigen Proveedor/);
+    expect(fake.rows(A.id)).toHaveLength(0);
   });
 });

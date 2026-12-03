@@ -2,7 +2,7 @@ import "server-only";
 
 import { getAirtableClient, type Fields } from "@/lib/airtable/client";
 import { eq, or } from "@/lib/airtable/formula";
-import { TABLES } from "@/lib/airtable/schema";
+import { REFERENCE_FIELDS, TABLES } from "@/lib/airtable/schema";
 import { TANDA_MAX } from "@/lib/ventas-compras/tandas";
 import type { CompraReparable } from "@/lib/ventas-compras/types";
 
@@ -222,3 +222,87 @@ export const asientosQueQuedanCompras = (compraIds: readonly string[]) => asient
 
 /** ¿La Compra tiene un asiento Vigente? null = no se pudo leer (fail-closed). Para las guardas de CC-F6-05b. */
 export const compraConAsientoVigente = (id: string) => conAsientoVigenteDe("compras", id);
+
+// ── Proveedores nuevos de una tanda (CC-F6-05b-FIX1) ─────────────────────────────────────────────
+
+const PR = TABLES.proveedores;
+
+/**
+ * TODOS los links de un Proveedor (leídos del esquema, no adivinados): los inversos que `REFERENCE_FIELDS`
+ * usa para no dejar borrar un proveedor en uso (Compras, Tesorería, Líneas de asiento) y su único link
+ * propio, «Categoría por defecto». Un proveedor creado por la importación nace solo con Nombre y CUIT.
+ */
+export const CAMPOS_VINCULOS_PROVEEDOR: readonly string[] = Object.freeze([...REFERENCE_FIELDS.proveedores, PR.fields.categoriaPorDefecto]);
+
+export interface ResultadoBorradoProveedores {
+  /** Borrados y verificados por ID (o que ya no estaban). */
+  borrados: string[];
+  /** Conservados: al releerlos tenían algún link (una Compra, una Línea de asiento, un movimiento…). */
+  conVinculos: string[];
+  /** No se pudieron releer o borrar: se conservan y se informan. */
+  sinVerificar: string[];
+}
+
+const tieneVinculos = (fields: Fields) => CAMPOS_VINCULOS_PROVEEDOR.some((f) => Array.isArray(fields[f]) && (fields[f] as unknown[]).length > 0);
+
+/**
+ * B-01: borra un proveedor creado por ESTE pedido solo si, releído recién (con todos sus campos de link,
+ * después de que las Compras y asientos propios se borraron y verificaron), no lo vincula NADA. Con
+ * cualquier link se conserva («proveedor conservado: tiene compras ajenas») sin hacer fallar el rollback del
+ * resto. Cada borrado se verifica releyendo por ID con un campo real (reintenta una vez). Nunca lanza.
+ * Se llama con el candado de su CUIT tomado (`enExclusivaDeCuits`); entre instancias queda la ventana
+ * residual entre la relectura y el DELETE (ver AGENTS.md).
+ */
+export async function borrarProveedoresSinVinculos(ids: readonly string[]): Promise<ResultadoBorradoProveedores> {
+  const client = getAirtableClient();
+  const out: ResultadoBorradoProveedores = { borrados: [], conVinculos: [], sinVerificar: [] };
+  const sigue = async (id: string): Promise<boolean | null> => {
+    try {
+      return (await client.get(PR.id, id, { fields: [PR.fields.cuit] })) !== null;
+    } catch {
+      return null;
+    }
+  };
+  for (const id of ids) {
+    let leido;
+    try {
+      leido = await client.get(PR.id, id, { fields: [PR.fields.cuit, ...CAMPOS_VINCULOS_PROVEEDOR] });
+    } catch {
+      out.sinVerificar.push(id);
+      continue;
+    }
+    if (leido === null) {
+      out.borrados.push(id);
+      continue;
+    }
+    if (tieneVinculos(leido.fields)) {
+      out.conVinculos.push(id);
+      continue;
+    }
+    let presente: boolean | null = true;
+    for (let intento = 0; intento < 2 && presente !== false; intento++) {
+      try {
+        await client.delete(PR.id, [id]);
+      } catch {
+        // se verifica abajo
+      }
+      presente = await sigue(id);
+    }
+    (presente === false ? out.borrados : out.sinVerificar).push(id);
+  }
+  return out;
+}
+
+/**
+ * B-02a: los proveedores que existen con esos CUITs (relectura de la tabla, CUIT normalizado a dígitos).
+ * LANZA si no se puede leer (el que llama reintenta).
+ */
+export async function proveedoresPorCuits(cuits: readonly string[]): Promise<Map<string, string[]>> {
+  const buscados = new Set(cuits);
+  const out = new Map<string, string[]>();
+  for (const r of await getAirtableClient().list(PR.id, { fields: [PR.fields.cuit] })) {
+    const cuit = String(r.fields[PR.fields.cuit] ?? "").replace(/\D/g, "");
+    if (buscados.has(cuit)) out.set(cuit, [...(out.get(cuit) ?? []), r.id]);
+  }
+  return out;
+}

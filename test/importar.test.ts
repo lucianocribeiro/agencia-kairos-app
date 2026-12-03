@@ -485,15 +485,30 @@ describe("confirmar · rollback y carreras", () => {
     expect(fake.rows(T.asientos.id).filter((a) => a.fields[T.asientos.fields.estado] === "Vigente")).toHaveLength(3);
   });
 
-  it("carrera de proveedor: dos importaciones crean el mismo proveedor → la que pierde se deshace entera (409)", async () => {
-    fake.barrier("create", T.proveedores.id, 2);
+  // CC-F6-05b-FIX1: en el mismo proceso, el candado por CUIT serializa las dos tandas (la 2.ª lee el contexto
+  // cuando la 1.ª terminó y reutiliza su proveedor). La carrera de proveedor solo queda entre instancias.
+  it("mismo proceso: dos importaciones con el mismo proveedor nuevo → el candado por CUIT las serializa; la 2.ª lo reutiliza", async () => {
     const fileA = arcaXlsx("compras", [factura({ numeroDesde: 1, nroDocEmisor: CUIT_PROV_NUEVO })]);
     const fileB = arcaXlsx("compras", [factura({ numeroDesde: 2, nroDocEmisor: CUIT_PROV_NUEVO })]);
     const results = await Promise.all([conf("compras", fileA), conf("compras", fileB)]);
-    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
-    expect(results.find((r) => r.status === 409)!.json.error).toMatch(/Otra importación creó al mismo tiempo el proveedor/);
-    expect(fake.rows(T.proveedores.id).filter((p) => p.fields[T.proveedores.fields.cuit] === CUIT_PROV_NUEVO)).toHaveLength(1);
-    expect(fake.rows(T.compras.id)).toHaveLength(1);
+    expect(results.map((r) => r.status)).toEqual([200, 200]);
+    const provs = fake.rows(T.proveedores.id).filter((p) => p.fields[T.proveedores.fields.cuit] === CUIT_PROV_NUEVO);
+    expect(provs).toHaveLength(1);
+    expect(fake.rows(T.compras.id).map((c) => c.fields[C.proveedor])).toEqual([[provs[0].id], [provs[0].id]]);
+  });
+
+  it("carrera de proveedor entre instancias (otra instancia crea el mismo CUIT a la vez) → la que pierde se deshace entera (409)", async () => {
+    let gemelo = "";
+    fake.alterarAlCrear(T.proveedores.id, (fields) => {
+      gemelo = fake.seed(T.proveedores.id, { [T.proveedores.fields.nombre]: "Otra instancia", [T.proveedores.fields.cuit]: CUIT_PROV_NUEVO });
+      fake.setCreatedTime(T.proveedores.id, gemelo, "2020-01-01T00:00:00.000Z");
+      return fields;
+    });
+    const res = await conf("compras", arcaXlsx("compras", [factura({ numeroDesde: 1, nroDocEmisor: CUIT_PROV_NUEVO })]));
+    expect(res.status).toBe(409);
+    expect(res.json.error).toMatch(/Otra importación creó al mismo tiempo el proveedor/);
+    expect(fake.rows(T.proveedores.id).filter((p) => p.fields[T.proveedores.fields.cuit] === CUIT_PROV_NUEVO).map((p) => p.id)).toEqual([gemelo]);
+    expect(fake.rows(T.compras.id)).toHaveLength(0);
   });
 });
 

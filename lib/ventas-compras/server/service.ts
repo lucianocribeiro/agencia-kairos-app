@@ -4,7 +4,7 @@ import { getAirtableClient, type Fields } from "@/lib/airtable/client";
 import { findUniqueRaceLosers, losesUniqueRace } from "@/lib/airtable/integrity";
 import { invalidFieldIds } from "@/lib/airtable/payload";
 import { TABLES } from "@/lib/airtable/schema";
-import { Compensation, rollbackAndLog, WRITE_MESSAGES } from "@/lib/abm/server/compensation";
+import { BATCH_SIZE, Compensation, rollbackAndLog, WRITE_MESSAGES } from "@/lib/abm/server/compensation";
 import { injectFault } from "@/lib/abm/server/fault-injection";
 import type { ServiceResult } from "@/lib/abm/types";
 import { cuentasCategoriaCompras, cuentasFormaDePago, cuentasOtrosTributosCompras } from "@/lib/contabilidad/compras";
@@ -12,11 +12,14 @@ import { controlCompra, edicionesEfectivasCompra, esAsignacion, PROVEEDOR_A_CREA
 import { monedaDeComprobante } from "@/lib/contabilidad/moneda-comprobante";
 import type { Actor, Deps } from "@/lib/contabilidad/server/asientos";
 import {
+  borrarComprasNuevas,
+  borrarProveedoresSinVinculos,
   camposContablesCompra,
   cargarContextoContableCompras,
   estadoDeClavesCompras,
   faltaAsientoCompra,
   leerComprasImportadas,
+  proveedoresPorCuits,
   reparableDeCompra,
 } from "@/lib/contabilidad/server/compras-importacion";
 import { asientosQueQuedanDe, borrarNuevosDe, guardarAsientosDe, revertirAsientosPropiosDe, type AsientoArmado } from "@/lib/contabilidad/server/importacion-asientos";
@@ -29,6 +32,7 @@ import { calcularImportes, evaluar, soloDigitos, tcAplicado, type Evaluacion } f
 import { buildRows, findHeader, proveedoresNuevos, resumir, type Cell, type Source } from "../rows";
 import { TANDA_MAX } from "../tandas";
 import { EDICION_KEYS, OBSERVACIONES_MAX, type Contexto, type Ediciones, type FilaBase, type Preview, type ResultadoImportacion } from "../types";
+import { cuitsDeClaves, enExclusivaDeCuits } from "./candado-cuit";
 import { loadImportContext } from "./context";
 
 /**
@@ -64,6 +68,18 @@ export const IMPORT_MESSAGES = {
   yaImportadaDistinta: (clave: string) => `La clave ${clave} ya está importada con datos distintos a los del archivo. No se modificó nada.`,
   loteSinVerificar: (claves: readonly string[]) =>
     `El cambio quedó incompleto y no pudimos verificar qué se guardó. Avisá a un administrador. Volvé a cargar la vista previa del archivo: los comprobantes afectados aparecen «Falta asiento» o «Nueva». Claves ARCA de la tanda: ${claves.join(", ")}.`,
+  /** CC-F6-05b-FIX1 (B-02a): el alta de proveedores falló y alguno quedó creado (nunca se borra). */
+  proveedoresAmbiguos: (cuits: readonly string[]) =>
+    `No se importó ningún comprobante de esta tanda, pero pueden haber quedado creados proveedores nuevos (sin compras) con CUIT ${cuits.join(", ")}. Al reintentar se reutilizan; si el problema sigue, avisá a un administrador.`,
+  /** CC-F6-05b-FIX1 (B-02a): no se pudo releer qué proveedores se crearon. */
+  proveedoresSinVerificar: (cuits: readonly string[]) =>
+    `No se importó ningún comprobante de esta tanda y no pudimos verificar si se crearon los proveedores con CUIT ${cuits.join(", ")}. Avisá a un administrador. Al reintentar, un proveedor que haya quedado creado se reutiliza.`,
+  /** CC-F6-05b-FIX1 (B-02b): el alta de Compras falló y no se pudo resolver qué se guardó. */
+  loteSinVerificarCompras: (claves: readonly string[], cuits: readonly string[]) =>
+    `El cambio quedó incompleto y no pudimos verificar qué se guardó. Avisá a un administrador. Volvé a cargar la vista previa del archivo: los comprobantes afectados aparecen «Falta asiento» o «Nueva». Claves ARCA de la tanda: ${claves.join(", ")}.${cuits.length ? ` Se conservaron los proveedores nuevos con CUIT ${cuits.join(", ")}.` : ""}`,
+  /** CC-F6-05b-FIX1 (B-02b): el alta de Compras falló y alguna Compra aplicada no se pudo borrar. */
+  comprasAplicadasSinBorrar: (ids: readonly string[], claves: readonly string[], cuits: readonly string[]) =>
+    `El cambio quedó incompleto. Avisá a un administrador. Compras que se guardaron y no se pudieron borrar (aparecen «Falta asiento» al volver a cargar el archivo): ${ids.join(", ")}. Claves ARCA de la tanda: ${claves.join(", ")}.${cuits.length ? ` Se conservaron los proveedores nuevos con CUIT ${cuits.join(", ")}.` : ""}`,
   tandaIncompleta: (sinAsiento: readonly string[], asientoTrabado: readonly string[], noRevertidas: readonly string[] = [], kind: Kind = "ventas", proveedoresSinBorrar: readonly string[] = []) => {
     const P = kind === "ventas" ? "Ventas" : "Compras";
     return `El cambio quedó incompleto. Avisá a un administrador.${sinAsiento.length ? ` ${P} sin asiento (aparecen «Falta asiento» al volver a cargar el archivo): ${sinAsiento.join(", ")}.` : ""}${asientoTrabado.length ? ` ${P} cuyo asiento no se pudo sacar (no se borraron): ${asientoTrabado.join(", ")}.` : ""}${noRevertidas.length ? ` ${P} no revertidas (apareció un asiento ajeno): ${noRevertidas.join(", ")}.` : ""}${proveedoresSinBorrar.length ? ` Proveedores nuevos que no se pudieron borrar: ${proveedoresSinBorrar.join(", ")}.` : ""}`;
@@ -284,7 +300,7 @@ export interface OpcionesConfirmacion {
 }
 
 export async function confirmImport(kind: Kind, file: Uint8Array, edicionesRaw: unknown, opciones: OpcionesConfirmacion): Promise<ServiceResult<ResultadoImportacion>> {
-  const r = await confirmParsed(kind, await parse(kind, file), edicionesRaw, "excel", opciones);
+  const r = await conCandadoDeCuits(kind, opciones.claves, async () => confirmParsed(kind, await parse(kind, file), edicionesRaw, "excel", opciones));
   if (r.ok) delete r.data.clavesArchivo;
   return r;
 }
@@ -301,7 +317,16 @@ export async function confirmSheet(
   invalidas: ReadonlyMap<number, string> | undefined,
   opciones: OpcionesConfirmacion,
 ): Promise<ServiceResult<ResultadoImportacion & { clavesArchivo?: ReadonlySet<string> }>> {
-  return confirmParsed(kind, await parseSheet(kind, sheet, source, invalidas), edicionesRaw, source, opciones);
+  return conCandadoDeCuits(kind, opciones.claves, async () => confirmParsed(kind, await parseSheet(kind, sheet, source, invalidas), edicionesRaw, source, opciones));
+}
+
+/**
+ * Compras (CC-F6-05b-FIX1, B-01b/c): toda la confirmación de una tanda — la lectura del contexto que decide
+ * «el proveedor con este CUIT existe», el alta de proveedores y Compras, los asientos y el rollback — corre
+ * con el candado de cada CUIT de la tanda (`enExclusivaDeCuits`, en orden). Ventas no cambia.
+ */
+function conCandadoDeCuits<T>(kind: Kind, claves: unknown, fn: () => Promise<T>): Promise<T> {
+  return kind === "compras" ? enExclusivaDeCuits(cuitsDeClaves(claves), fn) : fn();
 }
 
 /** Las Claves de la tanda: lista de 1 a TANDA_MAX textos, sin repetir (el formato; la elegibilidad, después). */
@@ -433,16 +458,31 @@ async function confirmParsed(
     return fail(500, IMPORT_MESSAGES.error);
   }
 
+  // CC-F6-05b-FIX1 (B-01/B-02): los proveedores nuevos se crean FUERA del registro de compensación: nunca
+  // quedan anotados «para borrar». Si hay que deshacer la tanda, la decisión de borrar cada uno se toma AL
+  // FINAL, releyéndolo (`borrarProveedoresSinVinculos`), después de resolver y borrar las Compras.
   const tx = new Compensation();
   let proveedorIds: string[] = [];
   let ids: string[];
   const provPorCuit = new Map<string, string>();
+  const cuitsNuevos = provNuevos.map((p) => p.cuit);
   try {
-    proveedorIds = await tx.createMany(P.id, provFields, (i) => injectFault(`import:proveedores:${i}`));
-    provNuevos.forEach((p, i) => provPorCuit.set(p.cuit, proveedorIds[i]));
+    proveedorIds = await crearProveedores(provFields);
+  } catch {
+    return proveedoresFallidos(cuitsNuevos, opciones.deps?.sleep);
+  }
+  provNuevos.forEach((p, i) => provPorCuit.set(p.cuit, proveedorIds[i]));
+  /** Deshace los proveedores nuevos con la regla de B-01 (solo sin links). Nunca lanza. */
+  const proveedoresAlFinal = async () => {
+    const r = await borrarProveedoresSinVinculos(proveedorIds);
+    if (r.conVinculos.length) console.error("[importar] compras: proveedor conservado: tiene compras ajenas", { proveedores: r.conVinculos });
+    return r;
+  };
+  try {
     const rows = evaluadas.map((a) => camposCompletos(a, proveedorDeFila(a.fila, provPorCuit)));
     ids = await tx.createMany(table.id, rows, (i) => injectFault(`import:${kind}:${i}`));
   } catch {
+    if (kind === "compras") return comprasFallidas(tx, nuevas.map((f) => f.clave!), proveedorIds, cuitsNuevos, proveedoresAlFinal, opciones.deps?.sleep);
     const undone = await rollbackAndLog(tx, `importar ${kind}`);
     if (nuevas.length > 0) {
       const claves = nuevas.map((f) => f.clave!);
@@ -453,13 +493,24 @@ async function confirmParsed(
     return undone ? fail(503, IMPORT_MESSAGES.revertido) : fail(500, IMPORT_MESSAGES.incompleto);
   }
 
+  /** Deshace la tanda antes de los asientos: las Compras/Ventas anotadas y, al final, los proveedores (B-01). */
+  const deshacerSinAsientos = async () => {
+    const undone = await tx.rollback();
+    if (proveedorIds.length === 0) return undone;
+    if (!undone) {
+      console.error("[importar] compras: proveedores conservados (no se pudieron borrar todas las compras)", { proveedores: proveedorIds });
+      return false;
+    }
+    return (await proveedoresAlFinal()).sinVerificar.length === 0;
+  };
+
   // Verificación posterior (fail-closed): proveedores (carrera → se deshace todo) y Claves ARCA
   // (las filas propias que pierden contra otra importación se borran y se informan).
   let losers: string[] = [];
   try {
     for (const [i, p] of provNuevos.entries()) {
       if (await losesUniqueRace(P.id, P.fields.cuit, p.cuit, proveedorIds[i], "create")) {
-        const undone = await tx.rollback();
+        const undone = await deshacerSinAsientos();
         console.error("[importar] Carrera de proveedor", { tabla: kind, id: proveedorIds[i], rollback: undone ? "ok" : "fallido" });
         return undone ? fail(409, IMPORT_MESSAGES.proveedorEnParalelo(p.nombre)) : fail(500, IMPORT_MESSAGES.incompleto);
       }
@@ -470,8 +521,8 @@ async function confirmParsed(
       console.error("[importar] Claves ARCA importadas en paralelo: se descartan las propias", { tabla: kind, ids: losers });
     }
   } catch {
-    const undone = await tx.rollback();
-    console.error("[importar] Verificación posterior fallida", { tabla: kind, ids: tx.recordIds, rollback: undone ? "ok" : "fallido" });
+    const undone = await deshacerSinAsientos();
+    console.error("[importar] Verificación posterior fallida", { tabla: kind, ids: [...tx.recordIds, ...proveedorIds], rollback: undone ? "ok" : "fallido" });
     return undone ? fail(503, IMPORT_MESSAGES.noVerificado) : fail(500, IMPORT_MESSAGES.incompleto);
   }
 
@@ -511,18 +562,17 @@ async function confirmParsed(
     const sinAsiento = borrado.inciertas;
     const trabadas = [...fallidas, ...borrado.conAsientoPropio];
     const noRevertidas = borrado.conAsientoAjeno;
-    // Compras: los proveedores nuevos de esta tanda se borran (verificados) solo si no queda ninguna Compra de
-    // la tanda que los pueda vincular; si alguna quedó, se conservan y se informan.
+    // Compras (CC-F6-05b-FIX1, B-01): los proveedores nuevos se deciden AL FINAL, releídos: solo si todas
+    // las Compras de la tanda se borraron y, releído, el proveedor no tiene ningún link. Con un link (una
+    // Compra o Línea de asiento ajena) se conserva sin hacer fallar el rollback del resto.
     const proveedoresSinBorrar: string[] = [];
+    const proveedoresConservados: string[] = [];
     if (proveedorIds.length > 0) {
       if (borrado.borradas.length === creadas.length) {
-        try {
-          proveedoresSinBorrar.push(...(await tx.discardVerified(P.id, proveedorIds, P.fields.cuit)));
-        } catch {
-          proveedoresSinBorrar.push(...proveedorIds);
-        }
+        const rp = await proveedoresAlFinal();
+        proveedoresSinBorrar.push(...rp.sinVerificar);
+        proveedoresConservados.push(...rp.conVinculos);
       } else {
-        tx.forgetCreated(P.id, proveedorIds);
         proveedoresSinBorrar.push(...proveedorIds);
       }
     }
@@ -534,6 +584,7 @@ async function confirmParsed(
         reparaciones: [...deReparacion],
         [`${plural}NoRevertidasAsientoAjeno`]: noRevertidas,
         ...(proveedoresSinBorrar.length ? { proveedoresConservados: proveedoresSinBorrar } : {}),
+        ...(proveedoresConservados.length ? { proveedoresConservadosConVinculos: proveedoresConservados } : {}),
       });
       return fail(503, IMPORT_MESSAGES.asientoRevertido(fila, motivo, source, noRevertidas, kind));
     }
@@ -544,6 +595,7 @@ async function confirmParsed(
       asientosRevertidos: revertidos,
       asientos: await asientosQueQuedanDe(kind, trabadas),
       ...(proveedoresSinBorrar.length ? { proveedoresSinBorrar } : {}),
+      ...(proveedoresConservados.length ? { proveedoresConservadosConVinculos: proveedoresConservados } : {}),
     });
     return fail(500, IMPORT_MESSAGES.tandaIncompleta(sinAsiento, trabadas, noRevertidas, kind, noRevertidas.length > 0 ? [] : proveedoresSinBorrar));
   }
@@ -558,12 +610,105 @@ async function confirmParsed(
   return { ok: true, data: await conPendientes(kind, resultado, filas) };
 }
 
+/**
+ * Alta de proveedores nuevos en lotes de 10, SIN registro de compensación (CC-F6-05b-FIX1, B-02c): un
+ * proveedor nunca queda anotado «para borrar». `import:proveedores:<i>` corre antes del lote i. Lanza si
+ * un lote falla (el que llama relee por CUIT).
+ */
+async function crearProveedores(campos: readonly Fields[]): Promise<string[]> {
+  const ids: string[] = [];
+  for (let i = 0; i < campos.length; i += BATCH_SIZE) {
+    injectFault(`import:proveedores:${i / BATCH_SIZE}`);
+    const creados = await getAirtableClient().create(TABLES.proveedores.id, campos.slice(i, i + BATCH_SIZE), { returnFields: [] });
+    ids.push(...creados.map((r) => r.id));
+  }
+  return ids;
+}
+
+const dormir = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/**
+ * B-02a: el alta de proveedores falló (puede haberse aplicado y fallado la respuesta). Todavía no hay
+ * Compras ni asientos: no hay nada más que deshacer. NUNCA se borra un proveedor por este camino: se relee
+ * por CUIT hasta 3 veces. Si no quedó ninguno → 503 (rollback normal); si quedó alguno o no se pudo releer →
+ * 500 con los CUITs y log. Un proveedor que quedó sin Compras no molesta: el reintento lo encuentra por CUIT
+ * y lo reutiliza.
+ */
+async function proveedoresFallidos(cuits: readonly string[], sleep: (ms: number) => Promise<void> = dormir): Promise<ServiceResult<never>> {
+  for (let intento = 1; intento <= 3; intento++) {
+    try {
+      const quedaron = await proveedoresPorCuits(cuits);
+      if (quedaron.size === 0) {
+        console.error("[importar] compras: falló el alta de proveedores; no quedó ninguno", { cuits });
+        return fail(503, IMPORT_MESSAGES.revertido);
+      }
+      console.error("[importar] compras: alta de proveedores ambigua; se conservan (se reutilizan al reintentar)", {
+        cuits,
+        proveedores: Object.fromEntries(quedaron),
+      });
+      return fail(500, IMPORT_MESSAGES.proveedoresAmbiguos(cuits));
+    } catch {
+      if (intento < 3) await sleep(500 * intento);
+    }
+  }
+  console.error("[importar] compras: no se pudo verificar el alta de proveedores (3 intentos)", { cuits });
+  return fail(500, IMPORT_MESSAGES.proveedoresSinVerificar(cuits));
+}
+
+/**
+ * B-02b: el alta de Compras falló (lote aplicado y respuesta fallida, o a medias). Orden: (1) resolver por
+ * Clave qué Compras de la tanda existen (`aplicadasSinRegistro`, 3 relecturas), además de las anotadas;
+ * (2) todavía no hay asientos propios (van después): nada que revertir; (3) borrar esas Compras bajo el
+ * candado del origen, releyendo sus asientos antes; (4) RECIÉN AHÍ, los proveedores nuevos con la regla
+ * de B-01. Si alguna Compra no se pudo resolver o borrar, se conservan TODOS los proveedores nuevos → 500
+ * con las Claves y los CUITs.
+ */
+async function comprasFallidas(
+  tx: Compensation,
+  claves: readonly string[],
+  proveedorIds: readonly string[],
+  cuits: readonly string[],
+  proveedoresAlFinal: () => Promise<{ sinVerificar: string[] }>,
+  sleep?: (ms: number) => Promise<void>,
+): Promise<ServiceResult<never>> {
+  const T = TABLES.compras;
+  const anotadas = tx.recordIds;
+  tx.forgetCreated(T.id, anotadas);
+  const aplicadas = claves.length ? await aplicadasSinRegistro("compras", claves, sleep, false) : [];
+  if (aplicadas === null) {
+    console.error("[importar] compras: lote fallido sin verificar; se conservan los proveedores nuevos", { claves, compras: anotadas, proveedores: proveedorIds, cuits });
+    return fail(500, IMPORT_MESSAGES.loteSinVerificarCompras(claves, proveedorIds.length ? cuits : []));
+  }
+  const aBorrar = [...new Set([...anotadas, ...aplicadas])];
+  const borrado = await borrarComprasNuevas(aBorrar, new Set(), async (id) => {
+    try {
+      return (await tx.discardVerified(T.id, [id], T.fields.claveArca)).length === 0;
+    } catch {
+      return false;
+    }
+  });
+  const quedan = aBorrar.filter((id) => !borrado.borradas.includes(id));
+  if (quedan.length > 0) {
+    console.error("[importar] compras: TANDA INCOMPLETA (lote aplicado sin poder borrar); se conservan los proveedores nuevos", {
+      compras: quedan,
+      claves,
+      proveedores: proveedorIds,
+      cuits,
+    });
+    return fail(500, IMPORT_MESSAGES.comprasAplicadasSinBorrar(quedan, claves, proveedorIds.length ? cuits : []));
+  }
+  const rp = proveedorIds.length ? await proveedoresAlFinal() : { sinVerificar: [] };
+  console.error("[importar] compras: cambio revertido (alta de compras fallida)", { compras: aBorrar, proveedores: proveedorIds });
+  if (rp.sinVerificar.length > 0) return fail(500, IMPORT_MESSAGES.tandaIncompleta([], [], [], "compras", rp.sinVerificar));
+  return fail(503, IMPORT_MESSAGES.revertido);
+}
+
 /** El ID del proveedor de una fila de Compras: el existente o el creado en esta tanda (por CUIT). */
 const proveedorDeFila = (f: FilaBase, provPorCuit: ReadonlyMap<string, string>): string | null =>
   f.proveedor?.id ?? (f.proveedor ? (provPorCuit.get(f.proveedor.cuit) ?? null) : null);
 
 /** El asiento con el ID real del proveedor creado en esta tanda en lugar de `PROVEEDOR_A_CREAR` (Compras). */
-function conProveedorReal(asiento: AsientoArmado, proveedorId: string | null): AsientoArmado {
+export function conProveedorReal(asiento: AsientoArmado, proveedorId: string | null): AsientoArmado {
   if (!asiento.lineas.some((l) => l.proveedor === PROVEEDOR_A_CREAR)) return asiento;
   return { ...asiento, lineas: asiento.lineas.map((l) => (l.proveedor === PROVEEDOR_A_CREAR ? { ...l, proveedor: proveedorId } : l)) };
 }
@@ -671,14 +816,19 @@ async function conPendientes<R extends ResultadoImportacion & { clavesArchivo?: 
  * pedido y no otra importación en paralelo. La relectura se intenta hasta 3 veces (CC-F6-04b-FIX2); si no
  * se puede, null: el llamador responde 500 con las Claves ARCA de la tanda (nunca éxito, nunca borra).
  */
-async function aplicadasSinRegistro(kind: Kind, claves: readonly string[], sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms))): Promise<string[] | null> {
+async function aplicadasSinRegistro(
+  kind: Kind,
+  claves: readonly string[],
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
+  quedanFaltaAsiento = true,
+): Promise<string[] | null> {
   for (let intento = 1; intento <= 3; intento++) {
     try {
       const ids =
         kind === "ventas"
           ? [...(await leerVentasImportadas(new Set(claves))).values()].filter(faltaAsiento).map((v) => v.id)
           : [...(await leerComprasImportadas(new Set(claves))).values()].filter(faltaAsientoCompra).map((c) => c.id);
-      if (ids.length > 0) console.error(`[importar] ${kind}: lote aplicado sin registrar (quedan «Falta asiento»)`, { [kind]: ids });
+      if (ids.length > 0 && quedanFaltaAsiento) console.error(`[importar] ${kind}: lote aplicado sin registrar (quedan «Falta asiento»)`, { [kind]: ids });
       return ids;
     } catch {
       if (intento < 3) await sleep(500 * intento);

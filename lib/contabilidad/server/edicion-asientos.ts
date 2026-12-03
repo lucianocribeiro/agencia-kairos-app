@@ -25,7 +25,7 @@ function normal(v: unknown): string | null {
 }
 
 /** ¿El registro releído tiene exactamente lo que se mandó (cada clave)? */
-const coincide = (enviado: Fields, leido: Fields) => Object.keys(enviado).every((k) => normal(enviado[k]) === normal(leido[k]));
+export const mismosCampos = (enviado: Fields, leido: Fields) => Object.keys(enviado).every((k) => normal(enviado[k]) === normal(leido[k]));
 
 /**
  * PATCH del comprobante y relectura por ID: OK solo si quedó exactamente lo que se mandó. Un PATCH que
@@ -42,7 +42,7 @@ export async function escribirVerificado(tableId: string, id: string, fields: Fi
     try {
       const r = await client.get(tableId, id, { fields: Object.keys(fields) });
       if (!r) return false;
-      if (coincide(fields, r.fields)) return true;
+      if (mismosCampos(fields, r.fields)) return true;
     } catch {
       // ilegible: otro intento
     }

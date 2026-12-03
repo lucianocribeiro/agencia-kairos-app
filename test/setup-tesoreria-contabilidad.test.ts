@@ -58,12 +58,15 @@ const PESOS_FACTURA = "recTIPOFACTURA001";
 const NOTA_CREDITO = "recTIPONOTACRED01";
 const CAJA = "recCUENTACAJA0001";
 const PROVEEDORES = "recCUENTAPROV0001";
+const DEUDORES = "recCUENTADEUD0001";
+const RETENCION = "recCUENTARETE0001";
 const venta = (id: string, over: Record<string, unknown> = {}): Rec => ({ id, fields: { [V.impTotal]: 10_000_000, [V.moneda]: "$", [V.tipoComprobante]: [PESOS_FACTURA], ...over } });
 const compra = (id: string, over: Record<string, unknown> = {}): Rec => ({ id, fields: { [C.impTotal]: 1000, [C.moneda]: "$", [C.tipoComprobante]: [PESOS_FACTURA], ...over } });
 interface Datos {
   ventas?: Rec[];
   compras?: Rec[];
   asientos?: Rec[];
+  lineas?: Rec[];
 }
 
 function fakeAirtable(tables: Table[], opts: Datos & { movimientos?: Rec[]; aplicaciones?: Rec[]; pagina?: number; rechazar?: (method: string) => boolean } = {}) {
@@ -71,8 +74,14 @@ function fakeAirtable(tables: Table[], opts: Datos & { movimientos?: Rec[]; apli
     [TABLES.ventas.id]: opts.ventas ?? [venta("recV")],
     [TABLES.compras.id]: opts.compras ?? [compra("recCo")],
     [TABLES.asientos.id]: opts.asientos ?? [],
+    [TABLES.lineasAsiento.id]: opts.lineas ?? [],
     [TC.id]: [{ id: PESOS_FACTURA, fields: { [TC.fields.signo]: 1 } }, { id: NOTA_CREDITO, fields: { [TC.fields.signo]: -1 } }],
-    [PC.id]: [{ id: CAJA, fields: { [PC.fields.codigo]: "1.1.1.01" } }, { id: PROVEEDORES, fields: { [PC.fields.codigo]: "2.1.1.01" } }],
+    [PC.id]: [
+      { id: CAJA, fields: { [PC.fields.codigo]: "1.1.1.01", [PC.fields.moneda]: "ARS" } },
+      { id: PROVEEDORES, fields: { [PC.fields.codigo]: "2.1.1.01", [PC.fields.moneda]: "Ambas" } },
+      { id: DEUDORES, fields: { [PC.fields.codigo]: "1.1.2.01", [PC.fields.moneda]: "Ambas" } },
+      { id: RETENCION, fields: { [PC.fields.codigo]: "1.1.3.12", [PC.fields.moneda]: "ARS" } },
+    ],
   };
   const calls: { method: string; url: string; body?: Record<string, unknown>; at: number }[] = [];
   let seq = 0;
@@ -319,5 +328,60 @@ describe("setup:tesoreria-contabilidad · cruces entre Aplicaciones y comprobant
     expect(salida.trim()).toBe("function");
     const pkg = JSON.parse(read("package.json")) as { scripts: Record<string, string> };
     expect(pkg.scripts["setup:tesoreria-contabilidad"]).toContain("--import ./scripts/lib/ts-paths.mjs");
+  });
+});
+
+describe("setup:tesoreria-contabilidad · cobranzas (CC-F6-06c1)", () => {
+  const L = TABLES.lineasAsiento.fields;
+  /** Una cobranza de $ 100 con $ 10 de retención, como la deja el servicio. */
+  function datos(cambios: { movimiento?: Record<string, unknown>; asiento?: Record<string, unknown>; deudores?: number } = {}) {
+    const linea = (id: string, orden: number, cuenta: string, debe: number, haber: number, over: Record<string, unknown> = {}): Rec => ({
+      id,
+      fields: { [L.asiento]: ["recAS"], [L.orden]: orden, [L.cuenta]: [cuenta], [L.debe]: debe, [L.haber]: haber, [L.monedaOriginal]: "ARS", [L.importeMonedaOriginal]: debe + haber, [L.tc]: 1, ...over },
+    });
+    return {
+      movimientos: [{ id: "recM", fields: { [T.fields.tipoContable]: "Cobranza", [T.fields.movimiento]: "Cobranza", [T.fields.fecha]: "2026-10-20", [T.fields.importe]: 90, [T.fields.cliente]: ["recCLI"], [T.fields.cuentaContable]: [CAJA], ...cambios.movimiento } }],
+      ventas: [venta("recV", { [V.impTotal]: 100, [V.cliente]: ["recCLI"], [V.categoriaCuenta]: [CAJA] })],
+      aplicaciones: [fila("recAP", { [AP.fields.importeAplicado]: 100 })],
+      asientos: [
+        { id: "recASVENTA", fields: { [AS.fields.estado]: "Vigente", [AS.fields.venta]: ["recV"] } },
+        { id: "recAS", fields: { [AS.fields.estado]: "Vigente", [AS.fields.origen]: "Tesorería", [AS.fields.fecha]: "2026-10-20", [AS.fields.tesoreria]: ["recM"], ...cambios.asiento } },
+      ],
+      lineas: [linea("recL1", 1, CAJA, 90, 0), linea("recL2", 2, RETENCION, 10, 0), linea("recL3", 3, DEUDORES, 0, cambios.deudores ?? 100, { [L.cliente]: ["recCLI"] })],
+    };
+  }
+
+  it("una cobranza sana → 0, solo GET, y las líneas se leen por páginas", async () => {
+    const f = fakeAirtable(base(true), { ...datos(), pagina: 1 });
+    const r = await correr("verify", f);
+    expect(r.err).toBe("");
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("✔ Cobranzas: 1,");
+    expect(f.calls.filter((c) => c.url.includes(`/${TABLES.lineasAsiento.id}?`))).toHaveLength(3);
+    expect(escrituras(f)).toEqual([]);
+  });
+
+  it.each<[string, Parameters<typeof datos>[0], string]>([
+    ["sin asiento Vigente", { asiento: { [AS.fields.estado]: "Anulado" } }, "no tiene asiento Vigente"],
+    ["sin Cliente", { movimiento: { [T.fields.cliente]: [] } }, "no tiene un Cliente"],
+    ["dos cuentas", { movimiento: { [T.fields.cuentaContable]: [CAJA, DEUDORES] } }, "más de una «Cuenta contable»"],
+    ["Deudores por otro importe", { deudores: 99 }, "no coincide con lo acreditado en Deudores (99.00)"],
+    ["importe del movimiento distinto", { movimiento: { [T.fields.importe]: 80 } }, "no se puede armar el asiento"],
+  ])("%s → 1 con los IDs", async (_n, cambios, texto) => {
+    const f = fakeAirtable(base(true), datos(cambios));
+    const r = await correr("verify", f);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("✖ Cobranzas:");
+    expect(r.err).toContain("recM");
+    expect(r.err).toContain(texto);
+    expect(escrituras(f)).toEqual([]);
+  });
+
+  it("un movimiento sin «Tipo contable» (los de siempre) no se revisa y no lee las líneas", async () => {
+    const f = fakeAirtable(base(true), { movimientos: [mov("recVIEJO", [])] });
+    const r = await correr("verify", f);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("✔ Cobranzas: 0,");
+    expect(f.calls.filter((c) => c.url.includes(`/${TABLES.lineasAsiento.id}?`))).toHaveLength(0);
   });
 });

@@ -21,11 +21,15 @@
  * contado, a un comprobante que no existe o cuyo Total no se puede determinar; un comprobante nuevo (con
  * «Categoría cuenta», o Venta de una Factura A) aplicado y sin asiento Vigente.
  *
+ * CC-F6-06c1: cada movimiento con «Tipo contable» = Cobranza (lib/contabilidad/verificar-cobranzas.ts): un
+ * asiento Vigente igual al que arma `armarAsientoCobranza`, su «Cuenta contable», Cliente y Aplicaciones.
+ *
  * Nunca imprime el token. Pedidos espaciados (≤ 4 por segundo; el límite de Airtable es 5).
  */
 import { leerFilaGuardada } from "../../lib/contabilidad/aplicaciones.ts";
 // CC-F6-06b: los cruces usan el mismo saldo que la app (alias `@/` y sin extensión: scripts/lib/ts-paths.mjs).
 import { problemasDeAplicaciones } from "../../lib/contabilidad/verificar-aplicaciones.ts";
+import { problemasDeCobranzas } from "../../lib/contabilidad/verificar-cobranzas.ts";
 import { schemaTable } from "./schema-ids.mjs";
 
 export const UPDATE_SCHEMA_MESSAGE = "Actualizá schema.ts con estos IDs antes de usar la app.";
@@ -207,7 +211,7 @@ export async function setupTesoreriaContabilidad({ token, baseId, mode = "dry-ru
   }
   const request = makeRequester(fetchImpl, token, sleep);
   const meta = `https://api.airtable.com/v0/meta/bases/${baseId}/tables`;
-  const schemas = Object.fromEntries(["tesoreria", "planDeCuentas", "aplicaciones", "ventas", "compras", "tiposComprobante", "asientos"].map((k) => [k, schemaTable(k, schemaSource)]));
+  const schemas = Object.fromEntries(["tesoreria", "planDeCuentas", "aplicaciones", "ventas", "compras", "tiposComprobante", "asientos", "lineasAsiento"].map((k) => [k, schemaTable(k, schemaSource)]));
   const ids = { ...Object.fromEntries(Object.entries(schemas).map(([k, s]) => [k, s.id])), tesoreriaAsientos: schemas.tesoreria.fields.asientos };
 
   let tables;
@@ -284,7 +288,8 @@ export async function setupTesoreriaContabilidad({ token, baseId, mode = "dry-ru
   const AP = schemas.aplicaciones.fields;
   const cuentaContable = schemas.tesoreria.fields.cuentaContable;
   try {
-    movimientos = await readRecords(request, baseId, ids.tesoreria, [cuentaContable]);
+    const M = schemas.tesoreria.fields;
+    movimientos = await readRecords(request, baseId, ids.tesoreria, [cuentaContable, M.tipoContable, M.tcAsignado, M.cliente, M.fecha, M.importe, M.movimiento]);
     filas = await readRecords(request, baseId, ids.aplicaciones, [AP.importeAplicado, AP.movimientoTesoreria, AP.venta, AP.compra]);
   } catch (err) {
     error(`✖ No se pudieron leer los datos: ${err instanceof Error ? err.message : String(err)}`);
@@ -301,11 +306,13 @@ export async function setupTesoreriaContabilidad({ token, baseId, mode = "dry-ru
   if (malas.length > 0) error(`✖ Filas de Aplicaciones sin exactamente un movimiento, exactamente una Venta o Compra y un importe mayor a 0 en centavos: ${malas.join(", ")}`);
   // Cruces con los comprobantes (solo las filas bien formadas; las otras ya se informaron).
   let cruces;
+  let cobranzas = [];
+  const sanas = leidas.flatMap((l) => (l.fila ? [l.fila] : []));
+  const deCobranza = movimientos.filter((r) => r.fields?.[schemas.tesoreria.fields.tipoContable] === "Cobranza");
   try {
-    cruces = problemasDeAplicaciones(
-      leidas.flatMap((l) => (l.fila ? [l.fila] : [])),
-      await leerComprobantes(request, baseId, schemas),
-    );
+    const comprobantes = await leerComprobantes(request, baseId, schemas);
+    cruces = problemasDeAplicaciones(sanas, comprobantes);
+    if (deCobranza.length > 0) cobranzas = await revisarCobranzas(request, baseId, schemas, deCobranza, sanas, comprobantes);
   } catch (err) {
     error(`✖ No se pudieron leer los comprobantes: ${err instanceof Error ? err.message : String(err)}`);
     return 1;
@@ -314,9 +321,14 @@ export async function setupTesoreriaContabilidad({ token, baseId, mode = "dry-ru
     error("✖ Cruces de Aplicaciones:");
     for (const p of cruces) error(`  - ${p}`);
   }
-  if (multiples.length > 0 || malas.length > 0 || cruces.length > 0) return 1;
+  if (cobranzas.length > 0) {
+    error("✖ Cobranzas:");
+    for (const p of cobranzas) error(`  - ${p}`);
+  }
+  if (multiples.length > 0 || malas.length > 0 || cruces.length > 0 || cobranzas.length > 0) return 1;
   log(`✔ Datos: ${movimientos.length} movimientos, ninguno con más de una «Cuenta contable»; ${filas.length} aplicaciones, todas bien formadas.`);
   log("✔ Cruces: ningún comprobante aplicado de más, ningún movimiento que mezcle ventas y compras o monedas, ninguna aplicación a una nota de crédito, a una compra de contado o a un comprobante sin su asiento.");
+  log(`✔ Cobranzas: ${deCobranza.length}, cada una con un asiento Vigente que coincide con el movimiento y sus Aplicaciones.`);
   return 0;
 }
 
@@ -328,6 +340,7 @@ async function leerComprobantes(request, baseId, schemas) {
   const { ventas, compras, tiposComprobante, planDeCuentas, asientos } = schemas;
   const leer = (schema, claves) => readRecords(request, baseId, schema.id, claves.map((k) => schema.fields[k]));
   const comunes = ["impTotal", "moneda", "tipoCambio", "tipoComprobante", "categoriaCuenta"];
+  const ventasDeCliente = ventas.fields.cliente;
   const tipos = new Map((await leer(tiposComprobante, ["signo"])).map((r) => [r.id, r.fields?.[tiposComprobante.fields.signo]]));
   const codigos = new Map((await leer(planDeCuentas, ["codigo"])).map((r) => [r.id, String(r.fields?.[planDeCuentas.fields.codigo] ?? "").trim()]));
   const conVigente = new Set();
@@ -342,7 +355,7 @@ async function leerComprobantes(request, baseId, schemas) {
     ["compra", compras, "formaDePago"],
   ]) {
     const F = schema.fields;
-    for (const r of await leer(schema, [...comunes, extra])) {
+    for (const r of await leer(schema, [...comunes, extra, ...(tipo === "venta" ? ["cliente"] : [])])) {
       const f = r.fields ?? {};
       const conCuenta = hay(f[F.categoriaCuenta]);
       const forma = tipo === "compra" ? primero(f[F.formaDePago]) : null;
@@ -355,6 +368,7 @@ async function leerComprobantes(request, baseId, schemas) {
         impTotal: f[F.impTotal],
         signo: typeof signo === "number" ? signo : 0,
         conCuenta,
+        cliente: tipo === "venta" ? primero(f[ventasDeCliente]) : null,
         formaDePago: forma ? { codigo: codigos.get(forma) ?? null } : null,
         requiereAsiento: conCuenta || (tipo === "venta" && hay(f[F.comprobantesEmitidos])),
         vigente: conVigente.has(r.id),
@@ -362,4 +376,44 @@ async function leerComprobantes(request, baseId, schemas) {
     }
   }
   return salida;
+}
+
+/** Las cobranzas (CC-F6-06c1): lee el Plan, los asientos de Tesorería y sus líneas (solo GET, por páginas). */
+async function revisarCobranzas(request, baseId, schemas, movimientos, aplicaciones, comprobantes) {
+  const { tesoreria, planDeCuentas, asientos, lineasAsiento } = schemas;
+  const leer = (schema, claves) => readRecords(request, baseId, schema.id, claves.map((k) => schema.fields[k]));
+  const P = planDeCuentas.fields;
+  const cuentas = (await leer(planDeCuentas, ["codigo", "moneda"])).map((r) => ({ id: r.id, codigo: String(r.fields?.[P.codigo] ?? "").trim(), moneda: r.fields?.[P.moneda] ?? "" }));
+  const M = tesoreria.fields;
+  const A = asientos.fields;
+  const L = lineasAsiento.fields;
+  const lineas = new Map();
+  for (const r of await leer(lineasAsiento, ["asiento", "orden", "cuenta", "debe", "haber", "monedaOriginal", "importeMonedaOriginal", "tc", "unidadNegocio", "proyecto", "cliente", "proveedor"])) {
+    const f = r.fields ?? {};
+    const asiento = primero(f[L.asiento]);
+    if (!asiento) continue;
+    if (!lineas.has(asiento)) lineas.set(asiento, []);
+    lineas.get(asiento).push({
+      orden: f[L.orden] ?? null,
+      cuenta: primero(f[L.cuenta]),
+      debe: f[L.debe] ?? null,
+      haber: f[L.haber] ?? null,
+      monedaOriginal: f[L.monedaOriginal] ?? null,
+      importeOriginal: f[L.importeMonedaOriginal] ?? null,
+      tc: f[L.tc] ?? null,
+      unidadNegocio: primero(f[L.unidadNegocio]),
+      proyecto: primero(f[L.proyecto]),
+      cliente: primero(f[L.cliente]),
+      proveedor: primero(f[L.proveedor]),
+    });
+  }
+  const propios = new Set(movimientos.map((r) => r.id));
+  const deMovimientos = (await leer(asientos, ["estado", "fecha", "origen", "tesoreria"])).flatMap((r) => {
+    const movimiento = (r.fields?.[A.tesoreria] ?? []).find((id) => propios.has(id));
+    return movimiento ? [{ id: r.id, movimiento, fecha: r.fields[A.fecha], origen: r.fields[A.origen], estado: r.fields[A.estado], lineas: lineas.get(r.id) ?? [] }] : [];
+  });
+  return problemasDeCobranzas(
+    movimientos.map((r) => ({ id: r.id, fecha: r.fields?.[M.fecha], movimiento: r.fields?.[M.movimiento], importe: r.fields?.[M.importe], tcAsignado: r.fields?.[M.tcAsignado], cuentaContable: r.fields?.[M.cuentaContable] ?? [], cliente: r.fields?.[M.cliente] ?? [] })),
+    { aplicaciones, ventas: comprobantes.filter((c) => c.tipo === "venta"), asientos: deMovimientos, cuentas },
+  );
 }

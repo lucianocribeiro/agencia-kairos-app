@@ -450,6 +450,207 @@ describe("propiedad: cualquier combinación coherente arma un asiento válido y 
   });
 });
 
+describe("propiedad: los límites de la tolerancia, construidos (CC-F6-06a-FIX)", () => {
+  let semilla = 0x06af1;
+  const rnd = () => {
+    semilla |= 0;
+    semilla = (semilla + 0x6d2b79f5) | 0;
+    let t = Math.imul(semilla ^ (semilla >>> 15), 1 | semilla);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const entero = (min: number, max: number) => min + Math.floor(rnd() * (max - min + 1));
+
+  // Aritmética de referencia, independiente del código: TC en diezmilésimos y redondeo «mitad lejos del cero».
+  const UNO = BigInt(10_000);
+  const t4 = (tc: number) => BigInt(Math.round(tc * 10_000));
+  const redondear = (x4: bigint) => {
+    const abs = x4 < BigInt(0) ? -x4 : x4;
+    const q = Number((abs * BigInt(2) + UNO) / (UNO * BigInt(2)));
+    return x4 < BigInt(0) ? -q : q;
+  };
+  const enPesos = (usd: number, tc: number) => redondear(BigInt(usd) * t4(tc));
+  const esEmpate = (x4: bigint) => (x4 < BigInt(0) ? -x4 : x4) % UNO === UNO / BigInt(2);
+  /** ROUND(medio centavo de dólar × TC) en centavos de pesos. */
+  const tolerancia = (tc: number) => Number((t4(tc) + BigInt(10_000)) / BigInt(20_000));
+
+  // Tolerancia que redondea para arriba (1033,3333; 999,9999; 1001: empate), para abajo (1000,0001; 1000,4001;
+  // 1000,01) y TC «x,5», que producen empates exactos al convertir importes impares.
+  const TCS = [1033.3333, 999.9999, 1001, 1000.0001, 1000.4001, 1000.01, 1000.5, 999.5, 1450.5, 137.7777];
+  const tcDe = (i: number) => (i % 3 === 2 ? entero(1_000_000, 30_000_000) / 10_000 : TCS[entero(0, TCS.length - 1)]);
+
+  it("la tolerancia de los TC elegidos redondea para arriba y para abajo", () => {
+    expect([1033.3333, 999.9999, 1001, 1000.0001, 1000.4001, 1000.01, 1000.5].map(toleranciaRedondeo)).toEqual([517, 500, 501, 500, 500, 500, 500]);
+    for (const tc of TCS) expect(toleranciaRedondeo(tc)).toBe(tolerancia(tc));
+  });
+
+  /** Parte `total` en `n` importes positivos. */
+  const partir = (total: number, n: number) => {
+    const partes: number[] = [];
+    let queda = total;
+    for (let i = n; i > 1; i--) {
+      const p = entero(1, Math.floor(queda / i));
+      partes.push(p);
+      queda -= p;
+    }
+    return [...partes, queda];
+  };
+
+  interface Caso {
+    operacion: "cobranza" | "pago";
+    monedaC: MonedaLinea;
+    monedaD: MonedaLinea;
+    tc: number;
+    dinero: number;
+    retenciones: number[];
+    aplicados: number[];
+    libros: number[];
+  }
+  const armar = (c: Caso) => {
+    const comprobantes = c.aplicados.map((total, i) => comprobante({ tipo: c.operacion === "cobranza" ? "venta" : "compra", moneda: c.monedaC, total, tcLibros: c.libros[i] }));
+    const [r1, r2] = c.operacion === "cobranza" ? [RET_IVA, RET_GAN] : [RETP_IVA, RETP_GAN];
+    const mov: Mov = { moneda: c.monedaD, importe: c.dinero, tc: c.monedaC === "USD" || c.monedaD === "USD" ? c.tc : null, retenciones: c.retenciones.map((x, i) => [i % 2 ? r2 : r1, x]), comprobantes };
+    return c.operacion === "cobranza" ? cobranza(mov) : pago(mov);
+  };
+
+  /** En el límite: aceptado, balanceado, pasa validarAsiento y la diferencia tiene el importe, la cuenta y el lado correctos. */
+  function aceptado(c: Caso, resto: number) {
+    const r = ok(armar(c));
+    expect(r.resto).toBe(resto);
+    const caja = c.monedaD === "ARS" ? c.dinero : enPesos(c.dinero, c.tc);
+    const valor = caja + c.retenciones.reduce((s, x) => s + x, 0);
+    const cancelado = c.aplicados.reduce((s, x, i) => s + (c.monedaC === "ARS" ? x : enPesos(x, c.libros[i])), 0);
+    const ganancia = c.operacion === "cobranza" ? valor - cancelado : cancelado - valor;
+    if (c.monedaC === "ARS") expect(ganancia).toBe(c.operacion === "cobranza" ? -resto || 0 : resto);
+    const lineas = r.asiento.lineas.filter((l) => [GANANCIA, PERDIDA].includes(codigoDe(l.cuenta) as typeof GANANCIA));
+    if (ganancia === 0) {
+      expect(lineas).toEqual([]);
+      expect(r.diferencia).toBeNull();
+    } else {
+      expect(r.diferencia).toEqual({ importe: Math.abs(ganancia), lado: ganancia > 0 ? "ganancia" : "perdida" });
+      expect(resumen(lineas)).toEqual([[ganancia > 0 ? GANANCIA : PERDIDA, ganancia > 0 ? 0 : -ganancia, ganancia > 0 ? ganancia : 0, "ARS", Math.abs(ganancia), 1]]);
+    }
+  }
+  const rechazado = (c: Caso, resto: number) => {
+    const conTc = c.monedaC === "USD" || c.monedaD === "USD";
+    expect(armar(c)).toEqual({ ok: false, error: CANCELACION_MESSAGES.noCoincide(resto, conTc ? tolerancia(c.tc) : 0) });
+  };
+
+  const COMBINACIONES = (["cobranza", "pago"] as const).flatMap((o) =>
+    (["ARS", "USD"] as const).flatMap((c) => (["ARS", "USD"] as const).flatMap((d) => [false, true].map((ret) => [o, c, d, ret ? "con retenciones" : "sin retenciones"] as const))),
+  );
+
+  it.each(COMBINACIONES)("%s · comprobante %s con dinero %s · %s", (operacion, monedaC, monedaD, retTexto) => {
+    const conRet = retTexto === "con retenciones";
+    let empates = 0;
+    for (let i = 0; i < 90; i++) {
+      const n = 1 + (i % 3);
+      const tc = tcDe(i);
+      const tol = tolerancia(tc);
+      const impar = (x: number) => (i % 2 ? x | 1 : x);
+      const libros = (cantidad: number) => Array.from({ length: cantidad }, (_, j) => (monedaC === "ARS" ? 1 : (i + j) % 2 ? tc : tcDe(j)));
+      const retenciones = () => (conRet ? Array.from({ length: 1 + (i % 2) }, () => entero(1, 5_000)) : []);
+      const total = (xs: number[]) => xs.reduce((s, x) => s + x, 0);
+      const base = { operacion, monedaC, monedaD, tc };
+
+      if (monedaC === "ARS" && monedaD === "ARS") {
+        // Pesos con pesos: el límite es la igualdad exacta.
+        const aplicados = Array.from({ length: n }, () => entero(10_000, 90_000_000));
+        const r = retenciones();
+        const exacto: Caso = { ...base, dinero: total(aplicados) - total(r), retenciones: r, aplicados, libros: libros(n) };
+        aceptado(exacto, 0);
+        rechazado({ ...exacto, dinero: exacto.dinero - 1 }, 1);
+        rechazado({ ...exacto, dinero: exacto.dinero + 1 }, -1);
+      } else if (monedaC === "ARS") {
+        // Saldo en pesos cobrado en dólares: el saldo queda a exactamente ±tolerancia del banco más retenciones.
+        const dinero = impar(entero(1_000, 90_000));
+        const r = retenciones();
+        if (esEmpate(BigInt(dinero) * t4(tc))) empates++;
+        const valor = enPesos(dinero, tc) + total(r);
+        for (const lado of [1, -1]) {
+          const caso = (resto: number): Caso => ({ ...base, dinero, retenciones: r, aplicados: partir(valor + resto, n), libros: libros(n) });
+          aceptado(caso(lado * tol), lado * tol);
+          rechazado(caso(lado * (tol + 1)), lado * (tol + 1));
+        }
+      } else if (monedaD === "ARS") {
+        // Dólares cobrados en pesos: el menor y el mayor importe en pesos aceptados, y un centavo más allá.
+        const a = impar(entero(1_000, 90_000));
+        const aplicados = partir(a, n);
+        const r = retenciones();
+        const exacto4 = BigInt(a) * t4(tc) - BigInt(total(r)) * UNO;
+        if (esEmpate(exacto4)) empates++;
+        const restoCon = (pesos: number) => redondear(exacto4 - BigInt(pesos) * UNO);
+        const centro = redondear(exacto4);
+        let menor = centro - tol - 3;
+        while (restoCon(menor) > tol) menor++;
+        let mayor = centro + tol + 3;
+        while (restoCon(mayor) < -tol) mayor--;
+        expect([restoCon(menor), restoCon(mayor)]).toEqual([tol, -tol]);
+        const l = libros(n);
+        const caso = (dinero: number): Caso => ({ ...base, dinero, retenciones: r, aplicados, libros: l });
+        aceptado(caso(menor), tol);
+        aceptado(caso(mayor), -tol);
+        rechazado(caso(menor - 1), tol + 1);
+        rechazado(caso(mayor + 1), -tol - 1);
+      } else if (!conRet) {
+        // Dólares con dólares sin retenciones: solo el importe exacto; un centavo de dólar de más o de menos ya no entra.
+        const a = impar(entero(1_000, 90_000));
+        const aplicados = partir(a, n);
+        const caso = (dinero: number): Caso => ({ ...base, dinero, retenciones: [], aplicados, libros: libros(n) });
+        const l = caso(a);
+        aceptado(l, 0);
+        for (const d of [-1, 1]) rechazado({ ...l, dinero: a + d }, redondear(BigInt(-d) * t4(tc)));
+      } else {
+        // Dólares con dólares y retenciones en pesos: la retención lleva el resto a ±tolerancia, y un centavo de peso más allá.
+        const k = impar(entero(2, 60));
+        const a = entero(1_000, 90_000);
+        const aplicados = partir(a, n);
+        const exacto4 = BigInt(k) * t4(tc);
+        if (esEmpate(exacto4)) empates++;
+        const restoCon = (ret: number) => redondear(exacto4 - BigInt(ret) * UNO);
+        const l = libros(n);
+        for (const lado of [1, -1]) {
+          let ret = redondear(exacto4) - lado * tol - lado * 3;
+          while (lado * restoCon(ret) < tol) ret -= lado;
+          while (lado * restoCon(ret) > tol) ret += lado;
+          const caso = (x: number): Caso => {
+            const primera = i % 2 ? entero(1, x - 1) : null;
+            return { ...base, dinero: a - k, retenciones: primera === null ? [x] : [primera, x - primera], aplicados, libros: l };
+          };
+          aceptado(caso(ret), lado * tol);
+          rechazado(caso(ret - lado), lado * (tol + 1));
+        }
+      }
+    }
+    // Donde puede haber empates exactos de redondeo, la corrida los ejercitó.
+    const puedeEmpatar = monedaC !== monedaD || (monedaC === "USD" && conRet);
+    if (puedeEmpatar) expect(empates).toBeGreaterThan(0);
+  });
+
+  it("empates exactos (TC 1.000,5, tolerancia $ 5,00): a ±499,5 se redondea a ±500 y entra; a ±500,5 se rechaza", () => {
+    const tc = 1000.5;
+    const base = { operacion: "cobranza" as const, tc, retenciones: [], libros: [1000] };
+    // Dólares en pesos: USD 100,01 × 1.000,5 = 10.006.000,5 centavos.
+    const usd: Omit<Caso, "dinero"> = { ...base, monedaC: "USD", monedaD: "ARS", aplicados: [10_001] };
+    aceptado({ ...usd, dinero: 10_005_501 }, 500);
+    aceptado({ ...usd, dinero: 10_006_500 }, -500);
+    rechazado({ ...usd, dinero: 10_005_500 }, 501);
+    rechazado({ ...usd, dinero: 10_006_501 }, -501);
+    // Pesos en dólares: el banco es ROUND(10.006.000,5) = 10.006.001.
+    const ars = (saldo: number): Caso => ({ ...base, monedaC: "ARS", monedaD: "USD", dinero: 10_001, aplicados: [saldo], libros: [1] });
+    aceptado(ars(10_006_501), 500);
+    aceptado(ars(10_005_501), -500);
+    rechazado(ars(10_006_502), 501);
+    rechazado(ars(10_005_500), -501);
+    // Dólares con dólares: un centavo de dólar (1.000,5 centavos de peso) cubierto con retención.
+    const conRet = (ret: number): Caso => ({ ...base, monedaC: "USD", monedaD: "USD", dinero: 9_999, retenciones: [ret], aplicados: [10_000] });
+    aceptado(conRet(501), 500);
+    aceptado(conRet(1_500), -500);
+    rechazado(conRet(500), 501);
+    rechazado(conRet(1_501), -501);
+  });
+});
+
 // ── Otros ────────────────────────────────────────────────────────────────────
 
 const manual = (cuenta: string, lado: "debe" | "haber", importe: number, over: Record<string, unknown> = {}) => ({ cuenta: id(cuenta), lado, moneda: "ARS" as const, importe, tc: null, ...over });

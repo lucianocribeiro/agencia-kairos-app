@@ -14,7 +14,8 @@
  * Modos: como setup:compras-contabilidad (dry-run, --apply, --verify). `--verify` solo hace GET.
  * ✖ (→ 1): un campo que falta, con otro tipo, destino, opciones o decimales, sin inverso o con otro ID que
  * schema.ts; un campo «Asiento» en Tesorería; un movimiento con más de una «Cuenta contable»; una fila de
- * Aplicaciones sin exactamente un movimiento y exactamente una Venta o una Compra, o sin importe mayor a 0.
+ * Aplicaciones sin exactamente un movimiento y exactamente una Venta o una Compra, con un link que no es una
+ * lista, o con un «Importe aplicado» que no es un número finito, mayor a 0 y en centavos enteros.
  *
  * Nunca imprime el token. Pedidos espaciados (≤ 4 por segundo; el límite de Airtable es 5).
  */
@@ -90,6 +91,21 @@ async function readRecords(request, baseId, tableId, fieldIds) {
 }
 
 const nombresDeOpciones = (f) => (f.options?.choices ?? []).map((c) => c.name);
+
+/** Cantidad de registros de un link: Airtable omite el vacío (0); cualquier otra cosa que no sea una lista → null. */
+const cantidadDeLinks = (v) => (v === undefined ? 0 : Array.isArray(v) ? v.length : null);
+
+/** ¿Es un «Importe aplicado» válido? Un número finito, mayor a 0 y en centavos enteros (como mucho 2 decimales). */
+const esImporteAplicado = (v) => typeof v === "number" && Number.isFinite(v) && v > 0 && Number(v.toFixed(2)) === v;
+
+/** Fail closed: exactamente un movimiento, exactamente una Venta o una Compra (nunca ambas) y un importe válido. */
+function filaBienFormada(campos, AP) {
+  const movimiento = cantidadDeLinks(campos?.[AP.movimientoTesoreria]);
+  const venta = cantidadDeLinks(campos?.[AP.venta]);
+  const compra = cantidadDeLinks(campos?.[AP.compra]);
+  if (movimiento === null || venta === null || compra === null) return false;
+  return movimiento === 1 && venta + compra === 1 && esImporteAplicado(campos?.[AP.importeAplicado]);
+}
 
 /** Diferencias de un campo existente contra el spec (sin contar el ID ni el inverso). */
 function revisarCampo(where, f, spec, destinoId, problems) {
@@ -284,11 +300,9 @@ export async function setupTesoreriaContabilidad({ token, baseId, mode = "dry-ru
   }
   const cuantos = (r, f) => (r.fields?.[f] ?? []).length;
   const multiples = movimientos.filter((r) => cuantos(r, cuentaContable) > 1).map((r) => r.id);
-  const malas = filas
-    .filter((r) => cuantos(r, AP.movimientoTesoreria) !== 1 || cuantos(r, AP.venta) + cuantos(r, AP.compra) !== 1 || !(r.fields?.[AP.importeAplicado] > 0))
-    .map((r) => r.id);
+  const malas = filas.filter((r) => !filaBienFormada(r.fields, AP)).map((r) => r.id);
   if (multiples.length > 0) error(`✖ Movimientos con más de una «Cuenta contable»: ${multiples.join(", ")}`);
-  if (malas.length > 0) error(`✖ Filas de Aplicaciones sin exactamente un movimiento, exactamente una Venta o Compra y un importe mayor a 0: ${malas.join(", ")}`);
+  if (malas.length > 0) error(`✖ Filas de Aplicaciones sin exactamente un movimiento, exactamente una Venta o Compra y un importe mayor a 0 en centavos: ${malas.join(", ")}`);
   if (multiples.length > 0 || malas.length > 0) return 1;
   log(`✔ Datos: ${movimientos.length} movimientos, ninguno con más de una «Cuenta contable»; ${filas.length} aplicaciones, todas bien formadas.`);
   return 0;

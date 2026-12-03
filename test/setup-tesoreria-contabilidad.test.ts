@@ -177,6 +177,50 @@ describe("setup:tesoreria-contabilidad (CC-F6-06a)", () => {
     expect(escrituras(f)).toEqual([]);
   });
 
+  const AI = AP.fields.importeAplicado;
+  it.each<[string, Record<string, unknown>]>([
+    ["importe «10» como texto", { [AI]: "10" }],
+    ["importe 0", { [AI]: 0 }],
+    ["importe negativo", { [AI]: -5 }],
+    ["importe null (lo que JSON hace con NaN)", { [AI]: Number.NaN }],
+    ["sin importe", { [AI]: undefined }],
+    ["importe con 3 decimales (10.005)", { [AI]: 10.005 }],
+    ["importe como lista", { [AI]: [10] }],
+    ["Movimiento como texto", { [AP.fields.movimientoTesoreria]: "x" }],
+    ["Venta como texto", { [AP.fields.venta]: "x" }],
+    ["Venta como objeto {}", { [AP.fields.venta]: {} }],
+    ["Venta null", { [AP.fields.venta]: null }],
+    ["Compra como texto junto a una Venta válida", { [AP.fields.compra]: "x" }],
+    ["Compra como objeto {} junto a una Venta válida", { [AP.fields.compra]: {} }],
+    ["dos movimientos", { [AP.fields.movimientoTesoreria]: ["recM", "recN"] }],
+  ])("--verify fail closed: %s → 1 con el ID de la fila, solo GET", async (_n, cambio) => {
+    const f = fakeAirtable(base(true), { aplicaciones: [fila("recSANA"), fila("recMALA", cambio)] });
+    const r = await correr("verify", f);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("en centavos: recMALA");
+    expect(r.err).not.toContain("recSANA");
+    expect(escrituras(f)).toEqual([]);
+  });
+
+  it("--verify: un importe infinito (1e999 en el JSON) → 1", async () => {
+    const f = fakeAirtable(base(true), { aplicaciones: [fila("recINF", { [AI]: 123456 })] });
+    const crudo = (async (input: string | URL | Request, init?: RequestInit) => {
+      const res = await f.fetch(input, init);
+      return new Response((await res.text()).replace("123456", "1e999"), { headers: { "Content-Type": "application/json" } });
+    }) as typeof fetch;
+    const r = await correr("verify", { ...f, fetch: crudo });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("recINF");
+  });
+
+  it("--verify: filas válidas pasan (con Venta o con Compra; importes con centavos que no son exactos en binario)", async () => {
+    const importes = [10, 0.01, 0.29, 1.15, 10.07, 1234567.89];
+    const aplicaciones = [...importes.map((x, i) => fila(`recOK${i}`, { [AI]: x })), fila("recCOMPRA", { [AP.fields.venta]: undefined, [AP.fields.compra]: ["recCo"] })];
+    const r = await correr("verify", fakeAirtable(base(true), { aplicaciones }));
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(`${importes.length + 1} aplicaciones, todas bien formadas`);
+  });
+
   it("--verify con datos sanos → 0", async () => {
     const r = await correr("verify", fakeAirtable(base(true), { movimientos: [mov("recA", [])], aplicaciones: [fila("recB")] }));
     expect(r.code).toBe(0);

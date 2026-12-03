@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import { adminRoute, readJsonBody } from "@/lib/auth/api";
 import { toRawValues, toResponse } from "@/lib/abm/server/http";
 import { isKind } from "@/lib/ventas-compras/columns";
-import { COMPROBANTE_INPUT_KEYS, deleteComprobante, updateComprobante } from "@/lib/ventas-compras/server/comprobantes";
+import { clavesDePatch, deleteComprobante, updateComprobante } from "@/lib/ventas-compras/server/comprobantes";
 
 type Context = { params: Promise<{ tabla: string; id: string }> };
 
@@ -15,7 +15,7 @@ export const PATCH = adminRoute<Context>(async (request, user, { params }) => {
   if (!isKind(tabla)) return notFound();
   const body = await readJsonBody(request);
   if (body instanceof Response) return body;
-  return toResponse(await updateComprobante(tabla, id, toRawValues(body, COMPROBANTE_INPUT_KEYS[tabla]), { email: user.email }));
+  return toResponse(await updateComprobante(tabla, id, toRawValues(body, clavesDePatch(tabla)), { email: user.email }));
 });
 
 /** DELETE /api/admin/comprobantes/:tabla/:id · borra un comprobante (el proveedor queda). Ventas: con su asiento. */

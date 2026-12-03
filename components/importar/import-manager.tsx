@@ -22,6 +22,8 @@ import {
 } from "@/components/ui";
 import { MES_ANIO_MESSAGES, MesAnioInput } from "@/components/ui/mes-anio-select";
 import { cn } from "@/lib/cn";
+import { cuentasCategoriaCompras, cuentasFormaDePago, cuentasOtrosTributosCompras } from "@/lib/contabilidad/compras";
+import { ASIGNACIONES, controlCompra, cuentasDeFilaCompra, edicionesEfectivasCompra } from "@/lib/contabilidad/compras-importacion";
 import { cuentasCategoriaVentas, cuentasOtrosTributosVentas } from "@/lib/contabilidad/ventas";
 import { controlVenta, cuentasDeFila, edicionesEfectivas, etiquetaCuenta } from "@/lib/contabilidad/ventas-importacion";
 import { formatCuit } from "@/lib/cuit";
@@ -50,9 +52,10 @@ export const ARCA_UI_MESSAGES = {
 
 /** Cada cuánto consulta el navegador el estado de la sincronización. */
 export const POLL_MS = 5000;
-/** Ventas (CC-F6-04b): textos de la confirmación en tandas. */
+/** Ventas (CC-F6-04b) y Compras (CC-F6-05b): textos de la confirmación en tandas. */
 export const TANDAS_UI_MESSAGES = {
   sinCuentaPorDefecto: "No hay una «Cuenta de ingresos por defecto» válida en Parámetros: elegí la cuenta de cada fila.",
+  sinCuentaPorDefectoCompras: "No hay una «Cuenta de egresos por defecto» válida en Parámetros: elegí la Categoría de cada fila.",
   bloqueadas: (n: number) =>
     n === 1
       ? "1 comprobante nuevo está bloqueado por el Control: no se importa hasta que lo resuelvas."
@@ -67,17 +70,25 @@ export const TANDAS_UI_MESSAGES = {
   terminar: "Terminar",
   bloqueadasResultado: "Bloqueadas por el Control (no se importaron)",
   reparadas: "Ventas existentes a las que se les registró el asiento («Falta asiento»)",
+  reparadasCompras: "Compras existentes a las que se les registró el asiento («Falta asiento»)",
   yaEstaban: "Ya estaban importadas (pedidas de nuevo, p. ej. al reintentar)",
   totalConfirmado: "Total confirmado en la base",
   cuentaGuardada: "Cuenta guardada en la venta (no se cambia desde acá)",
+  cuentaGuardadaCompra: "Guardado en la compra (no se cambia desde acá)",
   pendientes: (n: number, sync: boolean) =>
     `${n === 1 ? "Queda 1 comprobante" : `Quedan ${n} comprobantes`} de este ${sync ? "período" : "archivo"} sin importar (bloqueados por el Control o sin asiento).${sync ? " La sincronización sigue abierta: podés volver a importarlos." : " Podés volver a cargar el archivo para importarlos."}`,
   faltaAsientoInfo:
     "«Falta asiento»: la venta ya existe pero no tiene su asiento contable (una importación anterior no terminó). Al importar no se crea otra venta: solo se registra su asiento, con el Proyecto y la UN que ya tiene.",
   guardadoEnVenta: "Lo guardado en la venta",
+  guardadoEnCompra: "Lo guardado en la compra",
+  faltaAsientoInfoCompras:
+    "«Falta asiento»: la compra ya existe pero no tiene su asiento contable (una importación anterior no terminó). Al importar no se crea otra compra: solo se registra su asiento, con las cuentas, la Forma de pago, el Proyecto, la UN y el Proveedor que ya tiene.",
   tituloConPendientes: "Se importó lo confirmado; quedan comprobantes",
   progreso: "Progreso de la importación",
 } as const;
+
+/** Lo acumulado por las tandas que ya salieron bien (para reintentar lo que falta). */
+type Acumulado = { importadas: number; reparadas: number; yaEstaban: number; yaImportadas: number; enParalelo: number; proveedoresCreados: { nombre: string; cuit: string }[] };
 
 /** Fallas transitorias (503) seguidas antes de dejar de consultar. */
 const MAX_POLL_FAILURES = 5;
@@ -172,7 +183,7 @@ export function ImportManager({
   /** Ventas: progreso de la confirmación en tandas. */
   const [progreso, setProgreso] = useState<ProgresoTanda | null>(null);
   /** Ventas: una tanda falló (las anteriores quedaron importadas). */
-  const [parcial, setParcial] = useState<{ importadas: number; reparadas: number; yaEstaban: number; yaImportadas: number; enParalelo: number; error: string; desde: number; hasta: number; total: number; restantes: string[] } | null>(null);
+  const [parcial, setParcial] = useState<(Acumulado & { error: string; desde: number; hasta: number; total: number; restantes: string[] }) | null>(null);
   /** Ventas: filas bloqueadas por el Control al confirmar (para el informe). */
   const [bloqueadasAlConfirmar, setBloqueadasAlConfirmar] = useState<{ fila: number; motivo: string }[]>([]);
 
@@ -261,40 +272,45 @@ export function ImportManager({
     if (source === "excel" && !file) return;
     if (source === "arca" && !sync) return;
     if (mesIncompleto.size > 0) return setError(MES_ANIO_MESSAGES.incompletoFilas);
-    if (kind === "ventas") return confirmarVentas(confirmables.map((r) => r.f.clave!), { importadas: 0, reparadas: 0, yaEstaban: 0, yaImportadas: 0, enParalelo: 0 });
-    setError(null);
-    setBusy("confirm");
-    const res =
-      source === "arca"
-        ? await requestJson<ResultadoImportacion & { ok: true }>(`/api/admin/arca/${kind}/confirmar`, { syncId: sync!.id, payload: sync!.payload, ediciones: edits })
-        : await postForm<ResultadoImportacion & { ok: true }>(`/api/admin/importar/${kind}/confirmar`, form(edits));
-    setBusy(null);
-    if (!res.ok) return setError(res.error);
-    setResult(res.data);
-    setPreview(null);
-    setSync(null);
+    return confirmarTandas(confirmables.map((r) => r.f.clave!), { importadas: 0, reparadas: 0, yaEstaban: 0, yaImportadas: 0, enParalelo: 0, proveedoresCreados: [] });
   }
 
   /**
-   * Ventas (CC-F6-04b): manda las filas confirmables en tandas de `tandaTamano`, en secuencia. Cada tanda
-   * es todo o nada en el servidor. Corta en la primera que falla y ofrece reintentar lo que falta.
+   * Ventas (CC-F6-04b) y Compras (CC-F6-05b): manda las filas confirmables en tandas de `tandaTamano`, en
+   * secuencia. Cada tanda es todo o nada en el servidor. Corta en la primera que falla y ofrece reintentar
+   * lo que falta (un reintento de algo ya importado vuelve como «ya estaban»: éxito).
    */
-  async function confirmarVentas(claves: string[], previo: { importadas: number; reparadas: number; yaEstaban: number; yaImportadas: number; enParalelo: number }) {
+  async function confirmarTandas(claves: string[], previo: Acumulado) {
     if (!preview || !ctx) return;
     setError(null);
     setParcial(null);
     setBusy("confirm");
     // Se mandan las cuentas efectivas (también la por defecto) para que el servidor use exactamente lo que se ve.
-    // «Falta asiento» (CC-F6-04b-FIX2): no se manda nada; el servidor usa solo lo guardado en la Venta.
+    // «Falta asiento» (CC-F6-04b-FIX2): no se manda nada; el servidor usa solo lo guardado en el comprobante.
     const ediciones: Record<string, Ediciones> = { ...edits };
     for (const r of rows) {
       if (r.f.clave && r.f.estado === "falta_asiento") {
         delete ediciones[r.f.clave];
         continue;
       }
-      if (!r.f.clave || !claves.includes(r.f.clave) || !ctx.contable) continue;
-      const c = cuentasDeFila(r.f, r.ed, ctx.contable);
-      ediciones[r.f.clave] = { ...r.ed, ...(c.categoria ? { cuenta: c.categoria } : {}), ...(c.otrosTributos ? { cuentaOt: c.otrosTributos } : {}) };
+      if (!r.f.clave || !claves.includes(r.f.clave)) continue;
+      if (kind === "ventas" && ctx.contable) {
+        const c = cuentasDeFila(r.f, r.ed, ctx.contable);
+        ediciones[r.f.clave] = { ...r.ed, ...(c.categoria ? { cuenta: c.categoria } : {}), ...(c.otrosTributos ? { cuentaOt: c.otrosTributos } : {}) };
+      } else if (kind === "compras" && ctx.contableCompras) {
+        // Compras: la Categoría vieja y el socio no se mandan (el socio sale de la Asignación en el servidor).
+        const { socio: _socio, categoria: _categoria, ...resto } = r.ed;
+        void _socio;
+        void _categoria;
+        const c = cuentasDeFilaCompra(r.f, r.ed, ctx.contableCompras);
+        ediciones[r.f.clave] = {
+          ...resto,
+          ...(c.categoria ? { cuenta: c.categoria } : {}),
+          ...(c.otrosTributos ? { cuentaOt: c.otrosTributos } : {}),
+          ...(c.formaDePago ? { formaDePago: c.formaDePago } : {}),
+          asignacion: edits[r.f.clave]?.asignacion || "Corporativo",
+        };
+      }
     }
     const enviar = async (tanda: string[], p: ProgresoTanda) => {
       const res =
@@ -312,6 +328,7 @@ export function ImportManager({
       yaEstaban: previo.yaEstaban + r.yaEstaban,
       yaImportadas: previo.yaImportadas + r.yaImportadas,
       enParalelo: previo.enParalelo + r.enParalelo,
+      proveedoresCreados: [...previo.proveedoresCreados, ...r.proveedoresCreados],
     };
     if (r.fallo) {
       setParcial({ ...acumulado, error: r.fallo.error, desde: r.fallo.desde, hasta: r.fallo.hasta, total: r.fallo.total, restantes: r.restantes });
@@ -324,7 +341,7 @@ export function ImportManager({
       yaImportadas: acumulado.yaEstaban,
       omitidas: { yaImportadas: preview.resumen.yaImportadas + acumulado.yaImportadas, duplicadasEnArchivo: preview.resumen.duplicadas, enParalelo: acumulado.enParalelo },
       conError: preview.filas.filter((f) => f.estado === "error").map((f) => ({ fila: f.fila, motivo: f.error ?? "" })),
-      proveedoresCreados: [],
+      proveedoresCreados: acumulado.proveedoresCreados,
       ...(r.pendientesArchivo !== null ? { pendientes: r.pendientesArchivo } : {}),
       ...(r.avisos.length ? { avisoRegistro: r.avisos.join(" ") } : {}),
     });
@@ -353,35 +370,51 @@ export function ImportManager({
     preview && ctx
       ? preview.filas.map((f) => {
           const propias = (f.clave && edits[f.clave]) || {};
-          // «Falta asiento» (CC-F6-04b-FIX): la Venta existente manda (Proyecto y UN guardados); solo cuentan las cuentas.
-          const ed = kind === "ventas" ? edicionesEfectivas(f, propias) : propias;
+          // «Falta asiento» (CC-F6-04b-FIX): el comprobante existente manda (Proyecto y UN guardados).
+          const ed = kind === "ventas" ? edicionesEfectivas(f, propias) : edicionesEfectivasCompra(f, propias, ctx.contableCompras);
           const ev = evaluar(kind, f, ed, ctx);
-          // Ventas (CC-F6-04b): el Control de una fila nueva es el contable (el mismo que corre el servidor) y bloquea.
+          // Ventas (CC-F6-04b) y Compras (CC-F6-05b): el Control de una fila importable es el contable (el mismo
+          // que corre el servidor) y bloquea.
           const importable = f.estado === "nueva" || f.estado === "falta_asiento";
-          const cv = kind === "ventas" && importable && ctx.contable ? controlVenta(f, ed, ev, ctx.contable) : null;
+          const cv = !importable
+            ? null
+            : kind === "ventas"
+              ? ctx.contable
+                ? controlVenta(f, ed, ev, ctx.contable)
+                : null
+              : ctx.contableCompras
+                ? controlCompra(f, ed, ev, ctx.contableCompras)
+                : null;
           const control = cv ? (cv.ok ? MENSAJES.ok : cv.control) : ev.control;
           return { f, ed, ev, control };
         })
       : [];
   const nuevas = preview?.resumen.nuevas ?? 0;
   const nuevasFilas = rows.filter((r) => (r.f.estado === "nueva" || r.f.estado === "falta_asiento") && !!r.f.clave);
-  const confirmables = kind === "ventas" ? nuevasFilas.filter((r) => r.control === MENSAJES.ok) : nuevasFilas;
-  const bloqueadas = kind === "ventas" ? nuevasFilas.filter((r) => r.control !== MENSAJES.ok) : [];
-  const aImportar = kind === "ventas" ? confirmables.length : nuevas;
+  const confirmables = nuevasFilas.filter((r) => r.control === MENSAJES.ok);
+  const bloqueadas = nuevasFilas.filter((r) => r.control !== MENSAJES.ok);
+  const aImportar = confirmables.length;
   const faltaAsiento = preview?.resumen.faltaAsiento ?? 0;
-  /** «código nombre» de una cuenta del Plan (incluidas las inactivas), para mostrar la guardada en una Venta. */
+  /** «código nombre» de una cuenta del Plan (incluidas las inactivas), para mostrar la guardada en una Venta o Compra. */
   const cuentaGuardadaLabel = (id: string | null) => {
     if (!id) return "Sin cuenta guardada";
-    const c = ctx?.contable?.plan.find((x) => x.id === id);
+    const c = (kind === "ventas" ? ctx?.contable?.plan : ctx?.contableCompras?.plan)?.find((x) => x.id === id);
     return c ? etiquetaCuenta(c) : "Cuenta inexistente";
   };
-  const cuentaOpts = ctx?.contable ? cuentasCategoriaVentas(ctx.contable.plan).map((c) => ({ value: c.id, label: etiquetaCuenta(c) })) : [];
-  const cuentaOtOpts = ctx?.contable ? cuentasOtrosTributosVentas(ctx.contable.plan).map((c) => ({ value: c.id, label: etiquetaCuenta(c) })) : [];
+  const opciones = (cuentas: readonly { id: string; codigo: string; nombre: string }[]) => cuentas.map((c) => ({ value: c.id, label: etiquetaCuenta(c) }));
+  // Compras (CC-F6-05b): las cuentas salen SOLO de `cargarCuentasCompras` (contexto del servidor); una
+  // regularizadora (p. ej. 1.2.1.99) nunca se ofrece como Categoría.
+  const planCompras = ctx?.contableCompras?.plan;
+  const cuentaOpts =
+    kind === "ventas" ? (ctx?.contable ? opciones(cuentasCategoriaVentas(ctx.contable.plan)) : []) : planCompras ? opciones(cuentasCategoriaCompras(planCompras)) : [];
+  const cuentaOtOpts =
+    kind === "ventas" ? (ctx?.contable ? opciones(cuentasOtrosTributosVentas(ctx.contable.plan)) : []) : planCompras ? opciones(cuentasOtrosTributosCompras(planCompras)) : [];
+  const formaDePagoOpts = planCompras ? opciones(cuentasFormaDePago(planCompras)) : [];
+  const asignacionOpts = ASIGNACIONES.map((a) => ({ value: a, label: a }));
+  const cuentaPorDefecto = kind === "ventas" ? ctx?.contable?.cuentaPorDefecto : ctx?.contableCompras?.cuentaPorDefecto;
 
   const proyectoOpts = (ctx?.proyectos ?? []).filter((p) => p.activo).map((p) => ({ value: p.id, label: p.codigo }));
   const unidadOpts = (ctx?.unidades ?? []).map((u) => ({ value: u.id, label: u.nombre }));
-  const categoriaOpts = (ctx?.categorias ?? []).filter((c) => c.tipo === "Gasto").map((c) => ({ value: c.id, label: c.nombre }));
-  const socioOpts = (ctx?.socios ?? []).map((s) => ({ value: s.id, label: s.nombre }));
   const nombreDe = (list: { id: string; nombre: string }[] | undefined, id: string | null) => (id ? (list?.find((x) => x.id === id)?.nombre ?? "") : "");
 
   return (
@@ -410,7 +443,7 @@ export function ImportManager({
               </li>
               {(result.reparadas ?? 0) > 0 && (
                 <li>
-                  {TANDAS_UI_MESSAGES.reparadas}: <strong className="text-strong tabular-nums">{result.reparadas}</strong>
+                  {kind === "ventas" ? TANDAS_UI_MESSAGES.reparadas : TANDAS_UI_MESSAGES.reparadasCompras}: <strong className="text-strong tabular-nums">{result.reparadas}</strong>
                 </li>
               )}
               {(result.yaImportadas ?? 0) > 0 && (
@@ -581,8 +614,14 @@ export function ImportManager({
               {ctx.contable.avisoPorDefecto && <span className="block">{ctx.contable.avisoPorDefecto}</span>}
             </InlineMessage>
           )}
-          {kind === "ventas" && faltaAsiento > 0 && <InlineMessage tone="info">{TANDAS_UI_MESSAGES.faltaAsientoInfo}</InlineMessage>}
-          {kind === "ventas" && bloqueadas.length > 0 && <InlineMessage tone="danger">{TANDAS_UI_MESSAGES.bloqueadas(bloqueadas.length)}</InlineMessage>}
+          {kind === "compras" && ctx.contableCompras && !ctx.contableCompras.cuentaPorDefecto && (
+            <InlineMessage tone="info">
+              {TANDAS_UI_MESSAGES.sinCuentaPorDefectoCompras}
+              {ctx.contableCompras.avisoPorDefecto && <span className="block">{ctx.contableCompras.avisoPorDefecto}</span>}
+            </InlineMessage>
+          )}
+          {faltaAsiento > 0 && <InlineMessage tone="info">{kind === "ventas" ? TANDAS_UI_MESSAGES.faltaAsientoInfo : TANDAS_UI_MESSAGES.faltaAsientoInfoCompras}</InlineMessage>}
+          {bloqueadas.length > 0 && <InlineMessage tone="danger">{TANDAS_UI_MESSAGES.bloqueadas(bloqueadas.length)}</InlineMessage>}
           {progreso && (
             <div className="flex flex-col gap-2" aria-live="polite">
               <p className="text-sm text-strong">{progresoTexto(progreso)}</p>
@@ -609,7 +648,7 @@ export function ImportManager({
                 <InlineMessage tone="danger">{TANDAS_UI_MESSAGES.tandaFallida(parcial.desde, parcial.hasta, parcial.total, parcial.error)}</InlineMessage>
                 <p className="text-muted">{TANDAS_UI_MESSAGES.reintentoSeguro}</p>
                 <div className="flex flex-wrap gap-3">
-                  <Button onClick={() => confirmarVentas(parcial.restantes, parcial)} disabled={busy !== null}>
+                  <Button onClick={() => confirmarTandas(parcial.restantes, parcial)} disabled={busy !== null}>
                     {TANDAS_UI_MESSAGES.reintentar(parcial.restantes.length)}
                   </Button>
                   <Button variant="secondary" onClick={reset} disabled={busy !== null}>
@@ -639,23 +678,27 @@ export function ImportManager({
                 <TableHeaderCell>Proyecto</TableHeaderCell>
                 <TableHeaderCell>Unidad de negocio</TableHeaderCell>
                 <TableHeaderCell>Categoría</TableHeaderCell>
-                {kind === "compras" && <TableHeaderCell>Imputar a socio</TableHeaderCell>}
+                {kind === "compras" && <TableHeaderCell>Forma de pago</TableHeaderCell>}
+                {kind === "compras" && <TableHeaderCell>Asignación</TableHeaderCell>}
                 <TableHeaderCell>Observaciones</TableHeaderCell>
               </tr>
             </TableHead>
             <TableBody>
               {rows.length === 0 ? (
-                <TableEmpty colSpan={kind === "ventas" ? 18 : 20}>{source === "arca" ? "ARCA no devolvió comprobantes." : "El archivo no tiene comprobantes."}</TableEmpty>
+                <TableEmpty colSpan={kind === "ventas" ? 18 : 21}>{source === "arca" ? "ARCA no devolvió comprobantes." : "El archivo no tiene comprobantes."}</TableEmpty>
               ) : (
                 rows.map(({ f, ed, ev, control }) => {
                   const editable = (f.estado === "nueva" || f.estado === "falta_asiento") && !!f.clave && busy === null && parcial === null;
-                  // «Falta asiento»: la Venta ya existe y no se toca; solo se eligen las cuentas.
+                  // «Falta asiento»: el comprobante ya existe y no se toca; su asiento usa lo guardado (solo lectura).
                   const soloCuentas = f.estado === "falta_asiento";
                   const d = f.datos;
                   const doc = String(kind === "ventas" ? (d.nroDocReceptor ?? "") : (d.nroDocEmisor ?? ""));
                   const contraparte = String(kind === "ventas" ? (d.denominacionReceptor ?? "") : (d.denominacionEmisor ?? ""));
                   const sel = (key: keyof Ediciones) => (v: string) => setEdit(f.clave!, key, v);
                   const fixed = "min-w-40";
+                  const existente = f.ventaExistente ?? f.compraExistente;
+                  const guardadoEn = kind === "ventas" ? TANDAS_UI_MESSAGES.guardadoEnVenta : TANDAS_UI_MESSAGES.guardadoEnCompra;
+                  const cuentaGuardadaTexto = kind === "ventas" ? TANDAS_UI_MESSAGES.cuentaGuardada : TANDAS_UI_MESSAGES.cuentaGuardadaCompra;
                   return (
                     <TableRow key={`${f.fila}`}>
                       <TableCell className="tabular-nums text-muted">{f.fila}</TableCell>
@@ -701,24 +744,38 @@ export function ImportManager({
                       {editable && soloCuentas ? (
                         <>
                           <TableCell colSpan={3} className="min-w-60 text-sm text-muted">
-                            {TANDAS_UI_MESSAGES.guardadoEnVenta}: {ev.proyecto ? `Proyecto ${ev.proyecto.codigo}` : "sin proyecto"}
+                            {guardadoEn}: {ev.proyecto ? `Proyecto ${ev.proyecto.codigo}` : "sin proyecto"}
                             {ev.unidadNegocio ? ` · UN ${nombreDe(ctx.unidades, ev.unidadNegocio)}` : ""}
                           </TableCell>
                           <TableCell className="min-w-40">
-                            {/* CC-F6-04b-FIX2: solo lectura. La Venta ya existe y su asiento usa las cuentas guardadas. */}
-                            <div className="flex min-w-64 flex-col gap-1 text-sm" title={TANDAS_UI_MESSAGES.cuentaGuardada}>
+                            {/* CC-F6-04b-FIX2 / CC-F6-05b: solo lectura. El comprobante ya existe y su asiento usa lo guardado. */}
+                            <div className="flex min-w-64 flex-col gap-1 text-sm" title={cuentaGuardadaTexto}>
                               <span data-cuenta-guardada={`Categoría, ${filaLabel(f.fila)}`} className="text-strong">
-                                {cuentaGuardadaLabel(f.ventaExistente?.cuenta ?? null)}
+                                {cuentaGuardadaLabel(existente?.cuenta ?? null)}
                               </span>
                               {f.importes.otros !== 0 && (
                                 <span data-cuenta-guardada={`Cuenta Otros Tributos, ${filaLabel(f.fila)}`} className="text-strong">
-                                  {cuentaGuardadaLabel(f.ventaExistente?.cuentaOt ?? null)}
+                                  {cuentaGuardadaLabel(existente?.cuentaOt ?? null)}
                                 </span>
                               )}
-                              <span className="text-xs text-muted">{TANDAS_UI_MESSAGES.cuentaGuardada}</span>
+                              <span className="text-xs text-muted">{cuentaGuardadaTexto}</span>
                             </div>
                           </TableCell>
-                          <TableCell className="min-w-48 text-sm text-muted">{TANDAS_UI_MESSAGES.guardadoEnVenta}</TableCell>
+                          {kind === "compras" && (
+                            <>
+                              <TableCell className="min-w-40 text-sm">
+                                <span data-cuenta-guardada={`Forma de pago, ${filaLabel(f.fila)}`} className="text-strong">
+                                  {cuentaGuardadaLabel(f.compraExistente?.formaDePago ?? null)}
+                                </span>
+                              </TableCell>
+                              <TableCell className="min-w-32 text-sm">
+                                <span data-cuenta-guardada={`Asignación, ${filaLabel(f.fila)}`} className="text-strong">
+                                  {f.compraExistente?.asignacion || "Corporativo"}
+                                </span>
+                              </TableCell>
+                            </>
+                          )}
+                          <TableCell className="min-w-48 text-sm text-muted">{guardadoEn}</TableCell>
                         </>
                       ) : editable ? (
                         <>
@@ -743,39 +800,45 @@ export function ImportManager({
                             />
                           </TableCell>
                           <TableCell className={fixed}>
-                            {kind === "ventas" ? (
-                              <div className="flex min-w-64 flex-col gap-2">
-                                <Select
-                                  aria-label={`Categoría, ${filaLabel(f.fila)}`}
-                                  value={ed.cuenta ?? ctx.contable?.cuentaPorDefecto ?? ""}
-                                  onChange={(e) => sel("cuenta")(e.target.value)}
-                                  placeholder="Elegí una cuenta"
-                                  options={cuentaOpts}
-                                />
-                                {f.importes.otros !== 0 && (
-                                  <Select
-                                    aria-label={`Cuenta Otros Tributos, ${filaLabel(f.fila)}`}
-                                    value={ed.cuentaOt ?? ""}
-                                    onChange={(e) => sel("cuentaOt")(e.target.value)}
-                                    placeholder="Elegí la cuenta de Otros Tributos"
-                                    options={cuentaOtOpts}
-                                  />
-                                )}
-                              </div>
-                            ) : (
+                            <div className="flex min-w-64 flex-col gap-2">
                               <Select
                                 aria-label={`Categoría, ${filaLabel(f.fila)}`}
-                                value={ed.categoria ?? f.proveedor?.categoriaPorDefecto ?? ""}
-                                onChange={(e) => sel("categoria")(e.target.value)}
-                                placeholder="Sin categoría"
-                                options={categoriaOpts}
+                                value={ed.cuenta ?? cuentaPorDefecto ?? ""}
+                                onChange={(e) => sel("cuenta")(e.target.value)}
+                                placeholder="Elegí una cuenta"
+                                options={cuentaOpts}
                               />
-                            )}
+                              {f.importes.otros !== 0 && (
+                                <Select
+                                  aria-label={`Cuenta Otros Tributos, ${filaLabel(f.fila)}`}
+                                  value={ed.cuentaOt ?? ""}
+                                  onChange={(e) => sel("cuentaOt")(e.target.value)}
+                                  placeholder="Elegí la cuenta de Otros Tributos"
+                                  options={cuentaOtOpts}
+                                />
+                              )}
+                            </div>
                           </TableCell>
                           {kind === "compras" && (
-                            <TableCell className={fixed}>
-                              <Select aria-label={`Imputar a socio, ${filaLabel(f.fila)}`} value={ed.socio ?? ""} onChange={(e) => sel("socio")(e.target.value)} placeholder="No" options={socioOpts} />
-                            </TableCell>
+                            <>
+                              <TableCell className={fixed}>
+                                <Select
+                                  aria-label={`Forma de pago, ${filaLabel(f.fila)}`}
+                                  value={ed.formaDePago ?? ctx.contableCompras?.formaDePagoPorDefecto ?? ""}
+                                  onChange={(e) => sel("formaDePago")(e.target.value)}
+                                  placeholder="Elegí la forma de pago"
+                                  options={formaDePagoOpts}
+                                />
+                              </TableCell>
+                              <TableCell className="min-w-32">
+                                <Select
+                                  aria-label={`Asignación, ${filaLabel(f.fila)}`}
+                                  value={ed.asignacion ?? "Corporativo"}
+                                  onChange={(e) => sel("asignacion")(e.target.value)}
+                                  options={asignacionOpts}
+                                />
+                              </TableCell>
+                            </>
                           )}
                           <TableCell className="min-w-48">
                             <Input
@@ -787,7 +850,7 @@ export function ImportManager({
                           </TableCell>
                         </>
                       ) : (
-                        <TableCell colSpan={kind === "ventas" ? 5 : 6} className="text-muted">
+                        <TableCell colSpan={kind === "ventas" ? 5 : 7} className="text-muted">
                           {f.estado === "nueva" ? "" : "No se importa"}
                         </TableCell>
                       )}
@@ -809,7 +872,7 @@ export function ImportManager({
               </Button>
             )}
             {nuevas === 0 && <p className="text-sm text-muted">No hay comprobantes nuevos para importar.</p>}
-            {kind === "ventas" && nuevas > 0 && aImportar === 0 && <p className="text-sm text-muted">{TANDAS_UI_MESSAGES.todasBloqueadas}</p>}
+            {nuevas + faltaAsiento > 0 && aImportar === 0 && <p className="text-sm text-muted">{TANDAS_UI_MESSAGES.todasBloqueadas}</p>}
           </div>
         </section>
       )}

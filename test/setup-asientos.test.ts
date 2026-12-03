@@ -64,7 +64,7 @@ type Registro = { id: string; createdTime: string; fields: Record<string, unknow
 function fakeAirtable(
   tables: Table[],
   params: Rec[],
-  opts: { rejectNumberPrimary?: boolean; asientos?: Registro[]; lineas?: Registro[]; ventas?: Registro[]; tipos?: Registro[]; proyectos?: Registro[]; plan?: Registro[] } = {},
+  opts: { rejectNumberPrimary?: boolean; asientos?: Registro[]; lineas?: Registro[]; ventas?: Registro[]; compras?: Registro[]; tipos?: Registro[]; proyectos?: Registro[]; plan?: Registro[] } = {},
 ) {
   const calls: { method: string; url: string; body?: unknown }[] = [];
   const fn = async (input: string | URL | Request, init?: RequestInit) => {
@@ -75,6 +75,7 @@ function fakeAirtable(
     if (method === "GET" && url.includes(`/v0/appxGhn6qLbmWvMke/${TABLES.asientos.id}?`)) return Response.json({ records: opts.asientos ?? [] });
     if (method === "GET" && url.includes(`/v0/appxGhn6qLbmWvMke/${TABLES.lineasAsiento.id}?`)) return Response.json({ records: opts.lineas ?? [] });
     if (method === "GET" && url.includes(`/v0/appxGhn6qLbmWvMke/${TABLES.ventas.id}?`)) return Response.json({ records: opts.ventas ?? [] });
+    if (method === "GET" && url.includes(`/v0/appxGhn6qLbmWvMke/${TABLES.compras.id}?`)) return Response.json({ records: opts.compras ?? [] });
     if (method === "GET" && url.includes(`/v0/appxGhn6qLbmWvMke/${TABLES.tiposComprobante.id}?`)) return Response.json({ records: opts.tipos ?? [] });
     if (method === "GET" && url.includes(`/v0/appxGhn6qLbmWvMke/${TABLES.proyectos.id}?`)) return Response.json({ records: opts.proyectos ?? [] });
     if (method === "GET" && url.includes(`/v0/appxGhn6qLbmWvMke/${TABLES.planDeCuentas.id}?`)) return Response.json({ records: opts.plan ?? [] });
@@ -238,6 +239,39 @@ describe("setup-asientos · --verify", () => {
     it("un Vigente de Migración sin link no es error (no tiene registro de origen)", async () => {
       const r = await run(fakeAirtable(fullBase(), fullParams(), { asientos: [asiento("recM1", "2026-07-01T10:00:00.000Z", "Vigente", [], "Migración")], lineas: pares("recM1") }), true);
       expect(r.code).toBe(0);
+    });
+
+    describe("CC-F6-05b: Compras con «Categoría cuenta» y sin asiento Vigente", () => {
+      const CF = TABLES.compras.fields;
+      const compra = (id: string, clave: string, cuenta: boolean) => ({ id, createdTime: "2026-07-01T10:00:00.000Z", fields: { [CF.claveArca]: clave, ...(cuenta ? { [CF.categoriaCuenta]: ["recCUENTA0000001"] } : {}) } });
+      const deCompra = (id: string, estado: string, compraId: string) => ({ id, createdTime: "2026-07-01T10:00:00.000Z", fields: { [AF.estado]: estado, [AF.origen]: "Compra", [AF.compra]: [compraId] } });
+      const lineas = (asiento: string) =>
+        [1, 2].map((orden) => ({ id: `recL${asiento}${orden}`, createdTime: "2026-07-01T10:00:00.000Z", fields: { [TABLES.lineasAsiento.fields.asiento]: [asiento], [TABLES.lineasAsiento.fields.orden]: orden, [TABLES.lineasAsiento.fields.debe]: orden === 1 ? 1000 : 0, [TABLES.lineasAsiento.fields.haber]: orden === 1 ? 0 : 1000 } }));
+
+      it("una Compra con cuenta y sin Vigente (sin asiento o solo Anulado) → exit 1 con el ID y la Clave; la vieja sin cuenta y la que tiene Vigente no; solo GET", async () => {
+        const compras = [
+          compra("recCSIN0000000001", "11|2|1|30333333338", true),
+          compra("recCANU0000000002", "11|2|2|30333333338", true),
+          compra("recCOK00000000003", "11|2|3|30333333338", true),
+          compra("recCVIEJA00000004", "11|2|4|30333333338", false),
+        ];
+        const asientos = [deCompra("recAANU", "Anulado", "recCANU0000000002"), deCompra("recAOK", "Vigente", "recCOK00000000003")];
+        const r = await run(fakeAirtable(fullBase(), fullParams(), { compras, asientos, lineas: lineas("recAOK") }), true);
+        expect(r.code).toBe(1);
+        expect(r.writes).toEqual([]);
+        expect(r.err).toContain("Compras con «Categoría cuenta» y sin asiento Vigente");
+        expect(r.err).toContain("  - recCSIN0000000001 · Clave ARCA 11|2|1|30333333338");
+        expect(r.err).toContain("  - recCANU0000000002 · Clave ARCA 11|2|2|30333333338");
+        expect(r.err).not.toContain("recCOK00000000003");
+        expect(r.err).not.toContain("recCVIEJA00000004");
+      });
+
+      it("todas con su Vigente o viejas sin cuenta → 0 y lo dice", async () => {
+        const compras = [compra("recCOK00000000003", "11|2|3|30333333338", true), compra("recCVIEJA00000004", "11|2|4|30333333338", false)];
+        const r = await run(fakeAirtable(fullBase(), fullParams(), { compras, asientos: [deCompra("recAOK", "Vigente", "recCOK00000000003")], lineas: lineas("recAOK") }), true);
+        expect(r.code).toBe(0);
+        expect(r.out).toContain("ninguna Compra con «Categoría cuenta» sin asiento Vigente");
+      });
     });
 
     describe("CC-F6-04b-FIX: Ventas con «Categoría cuenta» y sin asiento Vigente", () => {

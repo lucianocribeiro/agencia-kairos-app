@@ -5,7 +5,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { TABLES } from "@/lib/airtable/schema";
 import { afipRow, afipRowVentasReal, createFakeAfipSdk, type AfipRow } from "./afipsdk-fixture";
 import { cuitSintetico } from "./arca-fixture";
-import { sembrarContabilidad, ventasSinUnAsiento } from "./contable-fixture";
+import { comprasSinUnAsiento, sembrarContabilidad, ventasSinUnAsiento } from "./contable-fixture";
 import { createFakeAirtable } from "./fake-airtable";
 
 /**
@@ -122,7 +122,7 @@ const poll = async (id: string, headers?: Record<string, string>) => {
 const conf = (tabla: string, b: unknown, headers?: Record<string, string>) => {
   const o = b as Record<string, unknown> | null;
   const conTanda =
-    tabla === "ventas" && o && typeof o === "object" && "ediciones" in o && !("claves" in o) && typeof o.syncId === "string" && nuevasPorSync.has(o.syncId)
+    (tabla === "ventas" || tabla === "compras") && o && typeof o === "object" && "ediciones" in o && !("claves" in o) && typeof o.syncId === "string" && nuevasPorSync.has(o.syncId)
       ? { ...o, claves: nuevasPorSync.get(o.syncId), final: true }
       : b;
   return call(confirmar.POST as never, `/api/admin/arca/${tabla}/confirmar`, { tabla }, { method: "POST", body: conTanda, headers });
@@ -928,5 +928,89 @@ describe("CC-F6-04b-FIX3: el reintento de la sincronización compara el contenid
     });
     expect(escrituras()).toBe(antes);
     expect(log(syncId)).toMatchObject({ [S.estado]: "Importada", [S.importadas]: 2 });
+  });
+});
+
+describe("CC-F6-05b: Compras desde ARCA en tandas con asiento; el log se cierra según la base", () => {
+  beforeEach(() => loginAs(ids.admin));
+  const filas = (n: number) =>
+    Array.from({ length: n }, (_, i) => afipRow("compras", { "Número Desde": String(i + 1), "Nro. Doc. Emisor": CUIT_PROV_NUEVO, "Denominación Emisor": "QA Proveedor nuevo" }));
+  const clave = (n: number) => `11|2|${n}|${CUIT_PROV_NUEVO}`;
+  const escrituras = () => fake.calls.filter((c) => c.method !== "list").length;
+
+  it("`final: true` con parte de las claves NO cierra el log; `pendientes` lo calcula el servidor; se cierra cuando no queda nada; cada Compra con un Vigente", async () => {
+    const { syncId, payload } = await syncToPreview("compras", filas(3));
+    const t1 = await conf("compras", { syncId, payload, ediciones: {}, claves: [clave(1)], final: true });
+    expect(t1).toMatchObject({ status: 200, json: { importadas: 1, pendientes: 2, proveedoresCreados: [{ cuit: CUIT_PROV_NUEVO }] } });
+    expect(log(syncId)).toMatchObject({ [S.estado]: "Lista para revisar", [S.importadas]: 1 });
+    const t2 = await conf("compras", { syncId, payload, ediciones: {}, claves: [clave(2), clave(3)], final: false });
+    expect(t2).toMatchObject({ status: 200, json: { importadas: 2, pendientes: 0 } });
+    expect(log(syncId)).toMatchObject({ [S.estado]: "Importada", [S.importadas]: 3, [S.finalizada]: expect.any(String) });
+    expect(fake.rows(T.proveedores.id).filter((p) => p.fields[T.proveedores.fields.cuit] === CUIT_PROV_NUEVO)).toHaveLength(1);
+    expect(comprasSinUnAsiento(fake)).toEqual([]);
+  });
+
+  it("una tanda bloqueada por el Control → 400 y el log no cambia", async () => {
+    const { syncId, payload } = await syncToPreview("compras", filas(1));
+    const antes = structuredClone(log(syncId));
+    const r = await conf("compras", { syncId, payload, ediciones: { [clave(1)]: { cuenta: "recNOEXISTE00000X" } }, claves: [clave(1)] });
+    expect(r.status).toBe(400);
+    expect(fake.rows(T.compras.id)).toHaveLength(0);
+    expect(log(syncId)).toEqual(antes);
+  });
+
+  it("log ya «Importada»: reenviar la última tanda → 200 con yaImportadas sin escribir; si una Compra guardada difiere → 400; si alguna se importaría → 409", async () => {
+    const { syncId, payload } = await syncToPreview("compras", filas(2));
+    expect((await conf("compras", { syncId, payload, ediciones: {}, claves: [clave(1), clave(2)] })).json).toMatchObject({ importadas: 2, pendientes: 0 });
+    expect(log(syncId)[S.estado]).toBe("Importada");
+    const antes = escrituras();
+    expect(await conf("compras", { syncId, payload, ediciones: {}, claves: [clave(1), clave(2)] })).toMatchObject({ status: 200, json: { importadas: 0, yaImportadas: 2 } });
+    expect(escrituras()).toBe(antes);
+    const c1 = fake.rows(T.compras.id).find((c) => c.fields[T.compras.fields.numeroDesde] === 1)!;
+    const total = c1.fields[T.compras.fields.impTotal];
+    c1.fields[T.compras.fields.impTotal] = 12345;
+    expect((await conf("compras", { syncId, payload, ediciones: {}, claves: [clave(1)] })).status).toBe(400);
+    c1.fields[T.compras.fields.impTotal] = total;
+    fake.rows(T.compras.id).splice(fake.rows(T.compras.id).findIndex((c) => c.fields[T.compras.fields.numeroDesde] === 2), 1);
+    expect(await conf("compras", { syncId, payload, ediciones: {}, claves: [clave(1), clave(2)] })).toMatchObject({ status: 409, json: { error: SYNC_MESSAGES.importada } });
+    expect(escrituras()).toBe(antes);
+    expect(log(syncId)[S.estado]).toBe("Importada");
+  });
+
+  it("el PATCH del log falla después de importar → 200 con el aviso de Compras y `pendientes`", async () => {
+    const { syncId, payload } = await syncToPreview("compras", filas(2));
+    fake.failWhen((call) => call.method === "update" && call.tableId === T.sincronizacionesArca.id, new Error("caída"));
+    const r = await conf("compras", { syncId, payload, ediciones: {}, claves: [clave(1)] });
+    expect(r).toMatchObject({ status: 200, json: expect.objectContaining({ importadas: 1, pendientes: 1, avisoRegistro: "No se pudo actualizar el registro de la sincronización; las compras se importaron." }) });
+    expect(log(syncId)[S.estado]).toBe("Lista para revisar");
+  });
+});
+
+describe("CC-F6-05b-FIX2: la espera por el candado de CUIT vence en la sincronización y el log no cambia", () => {
+  beforeEach(() => loginAs(ids.admin));
+  const k = `11|2|1|${CUIT_PROV_NUEVO}`;
+
+  it("503 con el mensaje; ninguna escritura (tampoco en el log); al liberarse, reintentar importa y cierra el log", async () => {
+    const { CANDADO_CUIT_MESSAGES, cuitsOcupados, enExclusivaDeCuits } = await import("@/lib/ventas-compras/server/candado-cuit");
+    const { syncId, payload } = await syncToPreview("compras", [afipRow("compras", { "Número Desde": "1", "Nro. Doc. Emisor": CUIT_PROV_NUEVO, "Denominación Emisor": "QA Proveedor nuevo" })]);
+    const antes = structuredClone(log(syncId));
+    const escrituras = () => fake.calls.filter((c) => c.method === "create" || c.method === "update" || c.method === "delete").length;
+    const escritas = escrituras();
+    let soltar!: () => void;
+    const tenedor = enExclusivaDeCuits([CUIT_PROV_NUEVO], () => new Promise<void>((r) => (soltar = r)));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const pedido = conf("compras", { syncId, payload, ediciones: {}, claves: [k] });
+    for (let i = 0; i < 1000 && vi.getTimerCount() === 0; i++) await new Promise<void>((r) => setImmediate(r));
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(await pedido).toMatchObject({ status: 503, json: { error: CANDADO_CUIT_MESSAGES.ocupado }, cacheControl: "no-store" });
+    expect(escrituras()).toBe(escritas);
+    expect(log(syncId)).toEqual(antes);
+    soltar();
+    await tenedor;
+    vi.useRealTimers();
+    expect(await conf("compras", { syncId, payload, ediciones: {}, claves: [k] })).toMatchObject({ status: 200, json: { importadas: 1, pendientes: 0 } });
+    expect(log(syncId)[S.estado]).toBe("Importada");
+    expect(cuitsOcupados()).toBe(0);
   });
 });

@@ -5,6 +5,7 @@ import { NextResponse, type NextRequest } from "next/server";
 
 import { AirtableError, summarizeError } from "@/lib/airtable/errors";
 import { AfipSdkError, afipSdkErrorResponse } from "@/lib/arca/server/afipsdk";
+import { CuitOcupadoError } from "@/lib/ventas-compras/server/candado-cuit";
 import { runInApiContext } from "./api-context";
 import { AuthError, requireAdmin, requireCliente, requireUser } from "./guards";
 import { clearSessionCookie, type SessionUser } from "./session";
@@ -37,6 +38,7 @@ type GuardedHandler<C> = (request: NextRequest, user: SessionUser, context: C) =
  *   errores de red → 503; el resto (incluido 422) → 500 genérico.
  * - AfipSdkError (CC-F5-03): 401/403 de Afip SDK → 503 «no está configurada correctamente»;
  *   400 → 400 con el mensaje (limpio) de Afip SDK; 429/5xx/timeout → 503.
+ * - CuitOcupadoError (CC-F6-05b-FIX2): venció la espera por el candado de CUIT → 503; no se escribió nada.
  * - Cualquier otro error → 500 genérico, sin detalles internos.
  * Los logs solo llevan código/status/tipo: nunca bodies, mensajes de la API ni el token.
  * Las rutas públicas de auth lo usan directo; el resto usa adminRoute / userRoute / clienteRoute.
@@ -71,6 +73,10 @@ async function handle<C>(handler: Handler<C>, request: NextRequest, context: C):
       console.error("[api] Error de Afip SDK", err.toJSON());
       const { status, error } = afipSdkErrorResponse(err);
       return NextResponse.json({ error }, { status });
+    }
+    if (err instanceof CuitOcupadoError) {
+      console.warn("[api] Importación de Compras: venció la espera por el candado de CUIT");
+      return NextResponse.json({ error: err.message }, { status: 503 });
     }
     console.error("[api] Error no controlado", describeError(err));
     return NextResponse.json({ error: API_MESSAGES.error }, { status: 500 });

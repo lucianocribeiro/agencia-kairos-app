@@ -115,13 +115,13 @@ async function send(route: Route, tabla: string, file: Buffer | null, opts: Send
 }
 const prev = (tabla: string, file: Buffer | null, opts?: SendOpts) => send(preview, tabla, file, opts);
 /** Claves ARCA de las filas «nueva» del archivo (por la vista previa). */
-async function clavesNuevas(file: Buffer): Promise<string[]> {
-  const p = await prev("ventas", file);
+async function clavesNuevas(file: Buffer, tabla = "ventas"): Promise<string[]> {
+  const p = await prev(tabla, file);
   return p.status === 200 ? (p.json.filas as Fila[]).filter((f) => f.estado === "nueva" && f.clave).map((f) => f.clave!) : [];
 }
-/** Ventas (CC-F6-04b): si no se pasan claves, se confirman todas las filas nuevas en una tanda. */
+/** Ventas (CC-F6-04b) y Compras (CC-F6-05b): si no se pasan claves, se confirman todas las filas nuevas en una tanda. */
 const conf = async (tabla: string, file: Buffer | null, opts: SendOpts = {}) =>
-  send(confirmar, tabla, file, tabla === "ventas" && file && !("claves" in opts) ? { ...opts, claves: await clavesNuevas(file) } : opts);
+  send(confirmar, tabla, file, (tabla === "ventas" || tabla === "compras") && file && !("claves" in opts) ? { ...opts, claves: await clavesNuevas(file, tabla) } : opts);
 
 type Fila = { fila: number; clave: string | null; estado: string; error: string | null; importes: { total: number; iva: number; neto: number } };
 
@@ -341,41 +341,47 @@ describe("confirmar · escritura", () => {
     expect(ingreso.fields).toMatchObject({ [L.cuenta]: [cuentas["4.1.1.01"]], [L.unidadNegocio]: [ids.un2], [L.proyecto]: [ids.proyecto], [L.haber]: 1000 });
   });
 
-  it("Compras: crea el proveedor nuevo una vez, linkea ambos; categoría por defecto del proveedor existente; socio", async () => {
+  it("Compras: crea el proveedor nuevo una vez, linkea ambos; sin Categoría vieja (CC-F6-05b); Asignación LR → Imputar a socio", async () => {
     const file = arcaXlsx("compras", [
       factura({ numeroDesde: 1, nroDocEmisor: CUIT_PROV_EXISTE }),
       factura({ numeroDesde: 2, nroDocEmisor: CUIT_PROV_NUEVO, denominacionEmisor: "QA Proveedor nuevo" }),
       factura({ numeroDesde: 3, nroDocEmisor: CUIT_PROV_NUEVO, denominacionEmisor: "QA Proveedor nuevo" }),
     ]);
-    const res = await conf("compras", file, { ediciones: { [`11|2|3|${CUIT_PROV_NUEVO}`]: { socio: ids.socio } } });
+    const res = await conf("compras", file, { ediciones: { [`11|2|3|${CUIT_PROV_NUEVO}`]: { asignacion: "LR" } } });
     expect(res.status).toBe(200);
     expect(res.json).toMatchObject({ importadas: 3, proveedoresCreados: [{ nombre: "QA Proveedor nuevo", cuit: CUIT_PROV_NUEVO }] });
     const provs = fake.rows(T.proveedores.id);
     expect(provs).toHaveLength(2);
     const nuevo = provs.find((p) => p.fields[T.proveedores.fields.cuit] === CUIT_PROV_NUEVO)!;
-    expect(nuevo.fields).toEqual({ [T.proveedores.fields.nombre]: "QA Proveedor nuevo", [T.proveedores.fields.cuit]: CUIT_PROV_NUEVO });
+    // Se crea solo con Nombre y CUIT; lo demás es el inverso de las líneas de asiento (2.1.1.01 con este proveedor, regla 8).
+    const { [T.proveedores.fields.lineasDeAsiento]: lineasDelProveedor, ...propios } = nuevo.fields;
+    expect(propios).toEqual({ [T.proveedores.fields.nombre]: "QA Proveedor nuevo", [T.proveedores.fields.cuit]: CUIT_PROV_NUEVO });
+    expect(lineasDelProveedor).toHaveLength(2);
     const by = (n: number) => fake.rows(T.compras.id).find((r) => r.fields[C.numeroDesde] === n)!.fields;
-    expect(by(1)).toMatchObject({ [C.proveedor]: [ids.proveedor], [C.categoria]: [ids.gastoDefault] });
+    // CC-F6-05b: la Categoría vieja ya no se escribe (los reportes la resuelven por el proveedor); van las cuentas.
+    expect(by(1)).toMatchObject({ [C.proveedor]: [ids.proveedor], [C.categoriaCuenta]: [cuentas["5.2.1.06"]], [C.formaDePago]: [cuentas["2.1.1.01"]], [C.asignacion]: "Corporativo" });
+    expect(by(1)).not.toHaveProperty(C.categoria);
+    expect(by(1)).not.toHaveProperty(C.socio);
     expect(by(2)).toMatchObject({ [C.proveedor]: [nuevo.id] });
     expect(by(2)).not.toHaveProperty(C.categoria);
-    expect(by(3)).toMatchObject({ [C.proveedor]: [nuevo.id], [C.socio]: [ids.socio] });
+    expect(by(3)).toMatchObject({ [C.proveedor]: [nuevo.id], [C.socio]: [ids.socio], [C.asignacion]: "LR" });
   });
 
   it.each([
     ["proyecto Cerrado", "ventas", { proyecto: "cerrado" }, /elegí un proyecto activo/],
     ["proyecto inexistente", "ventas", { proyecto: "recNOEXISTE00000X" }, /elegí un proyecto activo/],
     ["categoría de gasto en Ventas", "ventas", { categoria: "gastoDefault" }, /categoría de ingreso/],
-    ["categoría de ingreso en Compras", "compras", { categoria: "ingreso" }, /categoría de gasto/],
+    ["cuenta de ingresos en Compras (CC-F6-05b)", "compras", { cuenta: "4.1.1.01" }, /cuenta de gastos permitida/],
     ["socio en Ventas", "ventas", { socio: "socio" }, /socio válido/],
     ["mes inválido", "ventas", { mesDevengado: "2026-13" }, /mes devengado/],
     ["observaciones muy largas", "ventas", { observaciones: "x".repeat(2001) }, /2000 caracteres/],
     ["clave desconocida dentro de la edición", "ventas", { cliente: "x" }, /formato esperado/],
   ])("edición inválida (%s) → 400 y no se escribe nada", async (_n, tabla, ed, message) => {
     const doc = tabla === "ventas" ? CUIT_CLIENTE : CUIT_PROV_EXISTE;
-    const resolved = Object.fromEntries(Object.entries(ed).map(([k, v]) => [k, ids[v as string] ?? v]));
+    const resolved = Object.fromEntries(Object.entries(ed).map(([k, v]) => [k, ids[v as string] ?? cuentas[v as string] ?? v]));
     const res = await conf(tabla, arcaXlsx(tabla as "ventas", [factura({ numeroDesde: 1, nroDocReceptor: doc, nroDocEmisor: doc })]), {
       ediciones: { [`11|2|1|${doc}`]: resolved },
-      ...(tabla === "ventas" ? { claves: [`11|2|1|${doc}`] } : {}),
+      claves: [`11|2|1|${doc}`],
     });
     expect(res.status).toBe(400);
     expect(res.json.error).toMatch(tabla === "ventas" && "cliente" in ed ? message : new RegExp(`Revisá la fila 4: .*${message.source}`));
@@ -479,15 +485,30 @@ describe("confirmar · rollback y carreras", () => {
     expect(fake.rows(T.asientos.id).filter((a) => a.fields[T.asientos.fields.estado] === "Vigente")).toHaveLength(3);
   });
 
-  it("carrera de proveedor: dos importaciones crean el mismo proveedor → la que pierde se deshace entera (409)", async () => {
-    fake.barrier("create", T.proveedores.id, 2);
+  // CC-F6-05b-FIX1: en el mismo proceso, el candado por CUIT serializa las dos tandas (la 2.ª lee el contexto
+  // cuando la 1.ª terminó y reutiliza su proveedor). La carrera de proveedor solo queda entre instancias.
+  it("mismo proceso: dos importaciones con el mismo proveedor nuevo → el candado por CUIT las serializa; la 2.ª lo reutiliza", async () => {
     const fileA = arcaXlsx("compras", [factura({ numeroDesde: 1, nroDocEmisor: CUIT_PROV_NUEVO })]);
     const fileB = arcaXlsx("compras", [factura({ numeroDesde: 2, nroDocEmisor: CUIT_PROV_NUEVO })]);
     const results = await Promise.all([conf("compras", fileA), conf("compras", fileB)]);
-    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
-    expect(results.find((r) => r.status === 409)!.json.error).toMatch(/Otra importación creó al mismo tiempo el proveedor/);
-    expect(fake.rows(T.proveedores.id).filter((p) => p.fields[T.proveedores.fields.cuit] === CUIT_PROV_NUEVO)).toHaveLength(1);
-    expect(fake.rows(T.compras.id)).toHaveLength(1);
+    expect(results.map((r) => r.status)).toEqual([200, 200]);
+    const provs = fake.rows(T.proveedores.id).filter((p) => p.fields[T.proveedores.fields.cuit] === CUIT_PROV_NUEVO);
+    expect(provs).toHaveLength(1);
+    expect(fake.rows(T.compras.id).map((c) => c.fields[C.proveedor])).toEqual([[provs[0].id], [provs[0].id]]);
+  });
+
+  it("carrera de proveedor entre instancias (otra instancia crea el mismo CUIT a la vez) → la que pierde se deshace entera (409)", async () => {
+    let gemelo = "";
+    fake.alterarAlCrear(T.proveedores.id, (fields) => {
+      gemelo = fake.seed(T.proveedores.id, { [T.proveedores.fields.nombre]: "Otra instancia", [T.proveedores.fields.cuit]: CUIT_PROV_NUEVO });
+      fake.setCreatedTime(T.proveedores.id, gemelo, "2020-01-01T00:00:00.000Z");
+      return fields;
+    });
+    const res = await conf("compras", arcaXlsx("compras", [factura({ numeroDesde: 1, nroDocEmisor: CUIT_PROV_NUEVO })]));
+    expect(res.status).toBe(409);
+    expect(res.json.error).toMatch(/Otra importación creó al mismo tiempo el proveedor/);
+    expect(fake.rows(T.proveedores.id).filter((p) => p.fields[T.proveedores.fields.cuit] === CUIT_PROV_NUEVO).map((p) => p.id)).toEqual([gemelo]);
+    expect(fake.rows(T.compras.id)).toHaveLength(0);
   });
 });
 

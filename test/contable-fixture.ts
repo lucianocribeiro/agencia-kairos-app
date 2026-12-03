@@ -39,7 +39,7 @@ export function registrarInversosContables(fake: Fake) {
  * Siembra el Plan (código → ID), la Fecha de cierre y la «Cuenta de ingresos por defecto» (por defecto
  * 4.2.1.03 «Otros ingresos», que no pide UN ni Proyecto; null = Parámetro vacío).
  */
-export function sembrarContabilidad(fake: Fake, opciones: { cuentaIngresos?: string | null } = {}): Record<string, string> {
+export function sembrarContabilidad(fake: Fake, opciones: { cuentaIngresos?: string | null; cuentaEgresos?: string | null } = {}): Record<string, string> {
   registrarInversosContables(fake);
   const cuentas: Record<string, string> = {};
   for (const row of ROWS) cuentas[row.codigo] = fake.seed(PC.id, rowToFields(row, PC.fields));
@@ -47,12 +47,26 @@ export function sembrarContabilidad(fake: Fake, opciones: { cuentaIngresos?: str
   fake.seed(TABLES.parametros.id, { [P.concepto]: "Fecha de cierre del ejercicio", [P.valor]: "06-30" });
   const valor = opciones.cuentaIngresos === undefined ? "4.2.1.03" : opciones.cuentaIngresos;
   fake.seed(TABLES.parametros.id, { [P.concepto]: "Cuenta de ingresos por defecto", ...(valor ? { [P.valor]: valor } : {}) });
+  // CC-F6-05b: la «Cuenta de egresos por defecto» de los tests de Compras (en la base real hoy está vacía).
+  const egresos = opciones.cuentaEgresos === undefined ? "5.2.1.06" : opciones.cuentaEgresos;
+  fake.seed(TABLES.parametros.id, { [P.concepto]: "Cuenta de egresos por defecto", ...(egresos ? { [P.valor]: egresos } : {}) });
   return cuentas;
 }
 
 /** Asientos Vigentes vinculados con una Venta. */
 export const vigentesDeVenta = (fake: Fake, ventaId: string) =>
   fake.rows(A.id).filter((a) => a.fields[A.fields.estado] === "Vigente" && ((a.fields[A.fields.venta] as string[] | undefined) ?? []).includes(ventaId));
+
+/** Asientos Vigentes vinculados con una Compra (CC-F6-05b). */
+export const vigentesDeCompra = (fake: Fake, compraId: string) =>
+  fake.rows(A.id).filter((a) => a.fields[A.fields.estado] === "Vigente" && ((a.fields[A.fields.compra] as string[] | undefined) ?? []).includes(compraId));
+
+/** Integridad (CC-F6-05b): cada Compra con «Categoría cuenta» tiene exactamente un asiento Vigente. */
+export const comprasSinUnAsiento = (fake: Fake): string[] =>
+  fake
+    .rows(TABLES.compras.id)
+    .filter((c) => ((c.fields[TABLES.compras.fields.categoriaCuenta] as string[] | undefined) ?? []).length > 0 && vigentesDeCompra(fake, c.id).length !== 1)
+    .map((c) => c.id);
 
 /** Las líneas de un asiento, ordenadas. */
 export const lineasDe = (fake: Fake, asientoId: string) =>

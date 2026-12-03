@@ -29,6 +29,7 @@ import { evaluar } from "../rules";
 import { GUARD_MESSAGES, ventaDeFacturaEmitida } from "@/lib/factura/server/guards";
 import { enExclusivaDeOrigen, type Actor } from "@/lib/contabilidad/server/asientos";
 import { asientosVigentesDeVentas, borrarAsientosDeVenta, CAMPOS_CONTABLES_VENTA, contableDeVenta, editarVentaConAsiento, VENTAS_EDICION_MESSAGES } from "@/lib/contabilidad/server/ventas-edicion";
+import { camposAsignacionCompra, compraConAsientoVigente, COMPRAS_IMPORTACION_MESSAGES } from "@/lib/contabilidad/server/compras-importacion";
 import { cargarContextoContableVentas } from "@/lib/contabilidad/server/ventas-importacion";
 import { EDICION_KEYS, type Contexto, type Dato, type Ediciones, type Ref } from "../types";
 import { loadImportContext } from "./context";
@@ -62,8 +63,10 @@ export const COMPROBANTE_MESSAGES = {
  * es de solo lectura en Ventas (también por la API). Compras, sin cuentas y con su Categoría.
  */
 export const COMPROBANTE_INPUT_KEYS: Record<Kind, readonly string[]> = {
-  ventas: EDICION_KEYS.filter((k) => k !== "socio" && k !== "categoria"),
-  compras: EDICION_KEYS.filter((k) => k !== "cuenta" && k !== "cuentaOt"),
+  ventas: EDICION_KEYS.filter((k) => k !== "socio" && k !== "categoria" && k !== "formaDePago" && k !== "asignacion"),
+  // CC-F6-05b: Compras acepta «asignacion» (escribe Asignación e Imputar a socio, coherentes). Las cuentas, la
+  // Forma de pago, el Proyecto y la UN de una Compra con asiento son de CC-F6-05c (ver GUARDA_ASIENTO_COMPRAS_05B).
+  compras: EDICION_KEYS.filter((k) => k !== "cuenta" && k !== "cuentaOt" && k !== "formaDePago"),
 };
 
 const fail = (status: 400 | 404 | 409 | 500 | 503, error: string): ServiceResult<never> => ({ ok: false, status, error });
@@ -231,9 +234,28 @@ async function agregarContable(filas: FilaListado[], records: readonly { id: str
  */
 export async function updateComprobante(kind: Kind, id: string, raw: RawValues, actor: Actor): Promise<ServiceResult<{ id: string; fila: FilaListado }>> {
   if (!RECORD_ID_RE.test(id)) return fail(404, COMPROBANTE_MESSAGES.noEncontrado);
-  if (kind === "ventas") return enExclusivaDeOrigen({ tabla: "ventas", id }, () => actualizar(kind, id, raw, actor));
-  return actualizar(kind, id, raw, actor);
+  // Ventas (CC-F6-04c) y Compras (CC-F6-05b): bajo el candado del origen del motor, así una edición no se
+  // cruza con la reparación de su asiento en esta instancia.
+  return enExclusivaDeOrigen({ tabla: kind, id }, () => actualizar(kind, id, raw, actor));
 }
+
+/**
+ * Guarda TEMPORAL de CC-F6-05b — remove in CC-F6-05c (edición y borrado de Compras con regeneración del
+ * asiento). Con un asiento Vigente, una Compra no cambia lo que va en su asiento: estas claves (si vienen) y
+ * un Proyecto o UN distintos de los guardados → 409; borrarla → 409. La Asignación, el Mes devengado y las
+ * Observaciones siguen editables (no van en el asiento). Sin poder leer el asiento → 503 (fail-closed).
+ */
+export const GUARDA_ASIENTO_COMPRAS_05B = Object.freeze({
+  clavesDelAsiento: Object.freeze(["cuenta", "cuentaOt", "formaDePago", "proveedor"] as const),
+  vinculosDelAsiento: Object.freeze(["proyecto", "unidadNegocio"] as const),
+});
+
+/**
+ * Las claves que el PATCH le pasa al servicio: las editables y, en Compras, las de la guarda temporal (que
+ * nunca se escriben: con asiento Vigente → 409; sin asiento se ignoran, como siempre). Remove in CC-F6-05c.
+ */
+export const clavesDePatch = (kind: Kind): readonly string[] =>
+  kind === "compras" ? [...COMPROBANTE_INPUT_KEYS.compras, ...GUARDA_ASIENTO_COMPRAS_05B.clavesDelAsiento] : COMPROBANTE_INPUT_KEYS.ventas;
 
 async function actualizar(kind: Kind, id: string, raw: RawValues, actor: Actor): Promise<ServiceResult<{ id: string; fila: FilaListado }>> {
   const F = TABLES[kind].fields as Record<string, string>;
@@ -253,6 +275,17 @@ async function actualizar(kind: Kind, id: string, raw: RawValues, actor: Actor):
   // guardada siga siendo válida; si cambia otra cosa del asiento, el Control la revisa igual).
   if (antes && submitted.cuenta === (antes.cuenta ?? "")) delete submitted.cuenta;
   if (antes && submitted.cuentaOt === (antes.cuentaOt ?? "")) delete submitted.cuentaOt;
+  if (kind === "compras") {
+    // GUARDA_ASIENTO_COMPRAS_05B (remove in CC-F6-05c).
+    const G = GUARDA_ASIENTO_COMPRAS_05B;
+    const tocaAsiento =
+      G.clavesDelAsiento.some((k) => k in raw) || G.vinculosDelAsiento.some((k) => k in submitted && (submitted[k] || null) !== (stored[k] ?? null));
+    if (tocaAsiento) {
+      const vigente = await compraConAsientoVigente(id);
+      if (vigente === null) return fail(503, COMPRAS_IMPORTACION_MESSAGES.asientoNoVerificado);
+      if (vigente) return fail(409, COMPRAS_IMPORTACION_MESSAGES.edicionConAsiento);
+    }
+  }
 
   const loaded = await loadRefs(kind);
   if (antes && (antes.cuenta || submitted.cuenta)) loaded.ctx.contable = await cargarContextoContableVentas();
@@ -266,7 +299,15 @@ async function actualizar(kind: Kind, id: string, raw: RawValues, actor: Actor):
   if (has("unidadNegocio")) fields[F.unidadNegocio] = submitted.unidadNegocio ? [submitted.unidadNegocio] : [];
   if (has("categoria")) fields[F.categoria] = submitted.categoria ? [submitted.categoria] : [];
   if (has("observaciones")) fields[F.observaciones] = submitted.observaciones ? submitted.observaciones : null;
-  if (kind === "compras" && has("socio")) fields[F.socio] = submitted.socio ? [submitted.socio] : [];
+  // Compras (CC-F6-05b): Asignación e «Imputar a socio» (legado) siempre coherentes.
+  let socioNuevo: string | null | undefined;
+  if (kind === "compras" && (has("asignacion") || has("socio"))) {
+    const a = await camposAsignacionCompra({ asignacion: submitted.asignacion, socio: submitted.socio });
+    if ("error" in a) return fail(400, COMPROBANTE_MESSAGES.validacion(a.error));
+    Object.assign(fields, a.campos);
+    const link = a.campos[F.socio];
+    socioNuevo = Array.isArray(link) ? ((link[0] as string | undefined) ?? null) : undefined;
+  }
 
   // Lo guardado con lo enviado encima (para el Cliente efectivo y la respuesta).
   const next: ComprobanteGuardado = {
@@ -276,7 +317,7 @@ async function actualizar(kind: Kind, id: string, raw: RawValues, actor: Actor):
     ...(has("unidadNegocio") ? { unidadNegocio: submitted.unidadNegocio || null } : {}),
     ...(has("categoria") ? { categoria: submitted.categoria || null } : {}),
     ...(has("observaciones") ? { observaciones: submitted.observaciones ?? "" } : {}),
-    ...(kind === "compras" && has("socio") ? { socio: submitted.socio || null } : {}),
+    ...(socioNuevo !== undefined ? { socio: socioNuevo } : {}),
   };
   if (kind === "ventas") {
     // Cliente: regla efectiva (proyecto → CUIT único → ninguno), recalculada al guardar.
@@ -330,8 +371,7 @@ async function actualizar(kind: Kind, id: string, raw: RawValues, actor: Actor):
  */
 export async function deleteComprobante(kind: Kind, id: string): Promise<ServiceResult<{ id: string }>> {
   if (!RECORD_ID_RE.test(id)) return fail(404, COMPROBANTE_MESSAGES.noEncontrado);
-  if (kind === "ventas") return enExclusivaDeOrigen({ tabla: "ventas", id }, () => borrarComprobante(kind, id));
-  return borrarComprobante(kind, id);
+  return enExclusivaDeOrigen({ tabla: kind, id }, () => borrarComprobante(kind, id));
 }
 
 async function borrarComprobante(kind: Kind, id: string): Promise<ServiceResult<{ id: string }>> {
@@ -367,6 +407,10 @@ async function borrarComprobante(kind: Kind, id: string): Promise<ServiceResult<
     }
     return { ok: true, data: { id } };
   }
+  // GUARDA_ASIENTO_COMPRAS_05B (remove in CC-F6-05c): una Compra con asiento Vigente no se borra.
+  const vigente = await compraConAsientoVigente(id);
+  if (vigente === null) return fail(503, COMPRAS_IMPORTACION_MESSAGES.asientoNoVerificado);
+  if (vigente) return fail(409, COMPRAS_IMPORTACION_MESSAGES.borradoConAsiento);
   await getAirtableClient().delete(TABLES[kind].id, [id]);
   return { ok: true, data: { id } };
 }

@@ -8,7 +8,8 @@ import type { CuentaContable } from "../asientos";
 import { ventasConAsientoVigente } from "../integridad";
 import { cuentasCategoriaVentas, type AsientoVenta } from "../ventas";
 import type { ContextoContableVentas, CuentaOpcion } from "../ventas-importacion";
-import { borrarAsientoPorId, enExclusivaDeOrigen, guardarAsiento, leerAsientosDeOrigen, leerPorIds, type Actor, type Deps, type FalloAsiento } from "./asientos";
+import { leerPorIds, type Actor, type Deps, type FalloAsiento } from "./asientos";
+import { asientosQueQuedanDe, borrarNuevosDe, conAsientoVigenteDe, guardarAsientosDe, revertirAsientosPropiosDe } from "./importacion-asientos";
 import { leerCuentasPorDefecto } from "./parametros-cuentas";
 
 /**
@@ -75,36 +76,17 @@ export type ResultadoAsientosVentas =
  *
  * CC-F6-04b-FIX2: se anota el ID de cada asiento propio. Un 409 `yaTieneAsiento` (otro pedido le
  * registró el asiento a esa Venta, p. ej. dos reparaciones a la vez) NO es una falla: esa Venta ya está
- * completa, va a `yaTenian`, no se toca y se sigue con la siguiente.
+ * completa, va a `yaTenian`, no se toca y se sigue con la siguiente. CC-F6-05b: el protocolo es el de
+ * `importacion-asientos.ts`, compartido con Compras.
  */
 export async function guardarAsientosDeVentas(
   items: readonly { ventaId: string; asiento: AsientoVenta }[],
   actor: Actor,
   opciones: { antes?: (indice: number) => void; deps?: Deps } = {},
 ): Promise<ResultadoAsientosVentas> {
-  const propios: AsientoPropio[] = [];
-  const yaTenian: string[] = [];
-  for (const [i, { ventaId, asiento }] of items.entries()) {
-    const corte = (fallo: FalloAsiento | { error: string }) => ({ ok: false as const, indice: i, fallo, propios, yaTenian, fallida: ventaId });
-    try {
-      opciones.antes?.(i);
-    } catch {
-      return corte({ error: "falla inyectada" });
-    }
-    let r: Awaited<ReturnType<typeof guardarAsiento>>;
-    try {
-      r = await guardarAsiento({ ...asiento, vinculos: { venta: [ventaId], compra: [], tesoreria: [] } }, actor, opciones.deps);
-    } catch {
-      return corte({ error: "error inesperado" });
-    }
-    if (!r.ok && r.codigo === "yaTieneAsiento") {
-      yaTenian.push(ventaId);
-      continue;
-    }
-    if (!r.ok) return corte(r);
-    propios.push({ ventaId, asientoId: r.data.id });
-  }
-  return { ok: true, propios, yaTenian };
+  const r = await guardarAsientosDe("ventas", items.map((x) => ({ origenId: x.ventaId, asiento: x.asiento })), actor, opciones);
+  const propios = r.propios.map((p) => ({ ventaId: p.origenId, asientoId: p.asientoId }));
+  return r.ok ? { ok: true, propios, yaTenian: r.yaTenian } : { ok: false, indice: r.indice, fallo: r.fallo, propios, yaTenian: r.yaTenian, fallida: r.fallida };
 }
 
 /**
@@ -116,28 +98,11 @@ export async function guardarAsientosDeVentas(
  * Nunca lanza.
  */
 export async function revertirAsientosPropios(propios: readonly AsientoPropio[], deps?: Deps): Promise<{ fallidas: string[]; revertidos: string[] }> {
-  const fallidas: string[] = [];
-  const revertidos: string[] = [];
-  for (const { ventaId, asientoId } of [...propios].reverse()) {
-    try {
-      const r = await borrarAsientoPorId({ tabla: "ventas", id: ventaId }, asientoId, deps);
-      if (r.ok) {
-        revertidos.push(asientoId);
-        continue;
-      }
-      const sigue = (await leerPorIds(TABLES.asientos.id, [asientoId], [TABLES.asientos.fields.estado])).length > 0;
-      if (!sigue) {
-        console.error("[importar] ventas: el motor no respondió OK, pero el asiento propio ya no existe", { venta: ventaId, asiento: asientoId, codigo: r.codigo });
-        revertidos.push(asientoId);
-        continue;
-      }
-      console.error("[importar] ventas: no se pudo revertir el asiento propio", { venta: ventaId, asiento: asientoId, codigo: r.codigo });
-      fallidas.push(ventaId);
-    } catch {
-      fallidas.push(ventaId);
-    }
-  }
-  return { fallidas: fallidas.reverse(), revertidos };
+  return revertirAsientosPropiosDe(
+    "ventas",
+    propios.map((p) => ({ origenId: p.ventaId, asientoId: p.asientoId })),
+    deps,
+  );
 }
 
 /**
@@ -156,27 +121,7 @@ export async function borrarVentasNuevas(
   asientosPropios: ReadonlySet<string>,
   borrar: (ventaId: string) => Promise<boolean>,
 ): Promise<{ borradas: string[]; conAsientoAjeno: string[]; conAsientoPropio: string[]; inciertas: string[] }> {
-  const out = { borradas: [] as string[], conAsientoAjeno: [] as string[], conAsientoPropio: [] as string[], inciertas: [] as string[] };
-  for (const id of ventaIds) {
-    const ref = { tabla: "ventas" as const, id };
-    try {
-      const destino = await enExclusivaDeOrigen(ref, async () => {
-        const asientos = await leerAsientosDeOrigen(ref);
-        if (asientos === null) return "borradas" as const; // ya no existe
-        const ajenos = asientos.filter((a) => !asientosPropios.has(a.id));
-        if (ajenos.length > 0) {
-          console.error("[importar] ventas: no se borra una Venta nueva: apareció un asiento ajeno", { venta: id, asientos: ajenos.map((a) => ({ id: a.id, estado: a.estado })) });
-          return "conAsientoAjeno" as const;
-        }
-        if (asientos.length > 0) return "conAsientoPropio" as const;
-        return (await borrar(id)) ? ("borradas" as const) : ("inciertas" as const);
-      });
-      out[destino].push(id);
-    } catch {
-      out.inciertas.push(id);
-    }
-  }
-  return out;
+  return borrarNuevosDe("ventas", ventaIds, asientosPropios, borrar);
 }
 
 /**
@@ -184,13 +129,7 @@ export async function borrarVentasNuevas(
  * Para las guardas temporales de edición y borrado (CC-F6-04b, se sacan en CC-F6-04c).
  */
 export async function ventaConAsientoVigente(id: string): Promise<boolean | null> {
-  try {
-    const asientos = await leerAsientosDeOrigen({ tabla: "ventas", id });
-    if (asientos === null) return false;
-    return asientos.some((a) => a.estado === "Vigente");
-  } catch {
-    return null;
-  }
+  return conAsientoVigenteDe("ventas", id);
 }
 
 // ── CC-F6-04b-FIX: Ventas ya creadas, con o sin asiento ───────────────────────
@@ -263,13 +202,5 @@ export async function estadoDeClavesVentas(claves: ReadonlySet<string>): Promise
 
 /** Los asientos (cualquier Estado) que todavía vinculan a cada Venta, para el log. Nunca lanza. */
 export async function asientosQueQuedan(ventaIds: readonly string[]): Promise<Record<string, string[] | "ilegible">> {
-  const out: Record<string, string[] | "ilegible"> = {};
-  for (const id of ventaIds) {
-    try {
-      out[id] = ((await leerAsientosDeOrigen({ tabla: "ventas", id })) ?? []).map((a) => a.id);
-    } catch {
-      out[id] = "ilegible";
-    }
-  }
-  return out;
+  return asientosQueQuedanDe("ventas", ventaIds);
 }

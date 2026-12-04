@@ -6,6 +6,15 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  agregarIncierta,
+  CLAVE_INCIERTAS,
+  claseDe409,
+  clasesDe409,
+  escribirInciertas,
+  leerInciertas,
+  MENSAJES_409,
+  parsearRespuestaCobranza,
+  quitarIncierta,
   clasificarRespuesta,
   conservarMarcadas,
   cuentasCaja,
@@ -23,6 +32,7 @@ import type { VentaCobrable } from "@/lib/contabilidad/cobranzas";
 import { CUENTAS_SISTEMA } from "@/lib/contabilidad/cuentas-sistema";
 import { COBRANZA_MESSAGES } from "@/lib/contabilidad/server/cobranzas";
 import { parseNumberInput } from "@/lib/format";
+import { SALDO_NOTAS } from "@/lib/contabilidad/saldo-comprobante";
 import { toCents } from "@/lib/ventas-compras/money";
 
 const c = (id: string, codigo: string, moneda: CuentaPlan["moneda"], extra: Partial<CuentaPlan> = {}): CuentaPlan => ({ id, codigo, nombre: id, moneda, imputable: true, estado: "Activa", requiereUN: false, requiereProyecto: false, ...extra });
@@ -132,12 +142,15 @@ describe("clasificarRespuesta", () => {
   });
 
   it("cada estado", () => {
-    const ok = { ok: true, movimientoId: "recM", asientoId: "recA", moneda: "ARS", ventas: [], diferencia: null };
-    expect(clasificarRespuesta(201, ok)).toEqual({ tipo: "exito", data: { movimientoId: "recM", asientoId: "recA", moneda: "ARS", ventas: [], diferencia: null } });
+    // FIX1 (Fix 3): un 201 válido tiene al menos una venta.
+    const venta = { ventaId: "recV", aplicado: 100, saldo: 0, estado: "Cancelada" };
+    const ok = { ok: true, movimientoId: "recM", asientoId: "recA", moneda: "ARS", ventas: [venta], diferencia: null };
+    expect(clasificarRespuesta(201, ok)).toEqual({ tipo: "exito", data: { movimientoId: "recM", asientoId: "recA", moneda: "ARS", ventas: [venta], diferencia: null } });
     expect(clasificarRespuesta(201, {})).toMatchObject({ tipo: "incierta" });
     expect(clasificarRespuesta(400, { error: "Elegí un cliente." })).toEqual({ tipo: "validacion", mensaje: "Elegí un cliente." });
     expect(clasificarRespuesta(422, {})).toEqual({ tipo: "validacion", mensaje: RESPUESTA_MESSAGES.validacion });
-    expect(clasificarRespuesta(415, { error: "x" })).toMatchObject({ tipo: "validacion" });
+    // FIX1 (Fix 2e): fuera de 400 / 422, un 4xx no listado es incierto.
+    expect(clasificarRespuesta(415, { error: "x" })).toMatchObject({ tipo: "incierta" });
     expect(clasificarRespuesta(401, { error: "Tenés que iniciar sesión." })).toEqual({ tipo: "sesion", mensaje: RESPUESTA_MESSAGES.sesion });
     expect(clasificarRespuesta(403, { error: "Forbidden" })).toEqual({ tipo: "permiso", mensaje: RESPUESTA_MESSAGES.permiso });
     expect(clasificarRespuesta(404, { error: COBRANZA_MESSAGES.ventaNoExiste })).toEqual({ tipo: "conflicto", variante: "saldo", mensaje: COBRANZA_MESSAGES.ventaNoExiste });
@@ -160,5 +173,161 @@ describe("nuevoRequestId", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+// ── CC-F6-06c2-FIX1 ─────────────────────────────────────────────────────────
+
+describe("FIX1 · 409: lista cerrada, fijada contra el servidor", () => {
+  const S = COBRANZA_MESSAGES;
+  const motivos = [...Object.values(SALDO_NOTAS), "Tipo de cambio sin determinar", "Sin saldo pendiente"];
+  /** Todos los 409 que el servidor puede mandar (server/cobranzas.ts), con la clase esperada. */
+  const DEL_SERVIDOR: [string, string][] = [
+    [S.enCurso, "enCurso"],
+    [S.repetido, "repetido"],
+    [S.clienteIncompleto([{ movimientoId: "recM1", motivo: "sin Aplicaciones" }]), "incompleta"],
+    [S.clienteIncompleto([{ movimientoId: "recM1", motivo: "sin asiento Vigente" }, { movimientoId: "recM2", motivo: "lo aplicado no coincide" }]), "incompleta"],
+    [S.ventaDeOtroCliente, "saldo"],
+    [S.superaSaldo("Factura A 00001-00000001"), "saldo"],
+    ...motivos.map((m): [string, string] => [S.ventaNoCobrable("Factura E 00002-00000009", m), "saldo"]),
+  ];
+
+  it("los textos copiados son idénticos a los del servidor", () => {
+    expect(MENSAJES_409.enCurso).toBe(S.enCurso);
+    expect(MENSAJES_409.repetido).toBe(S.repetido);
+    expect(MENSAJES_409.ventaDeOtroCliente).toBe(S.ventaDeOtroCliente);
+    const una = [{ movimientoId: "recM1", motivo: "x" }];
+    const dos = [...una, { movimientoId: "recM2", motivo: "y" }];
+    expect(MENSAJES_409.clienteIncompleto(una)).toBe(S.clienteIncompleto(una));
+    expect(MENSAJES_409.clienteIncompleto(dos)).toBe(S.clienteIncompleto(dos));
+    for (const m of motivos) expect(MENSAJES_409.ventaNoCobrable("Factura A 1", m)).toBe(S.ventaNoCobrable("Factura A 1", m));
+    expect(MENSAJES_409.superaSaldo("Factura A 1")).toBe(S.superaSaldo("Factura A 1"));
+  });
+
+  it.each(DEL_SERVIDOR)("«%s» cae en exactamente una clase (%s)", (texto, clase) => {
+    expect(clasesDe409(texto)).toEqual([clase]);
+  });
+
+  it("escrito distinto: sin tildes, punto final de más o de menos, espacios, mayúsculas", () => {
+    expect(claseDe409("Esta cobranza ya se esta registrando. Espera unos segundos y revisa Tesoreria antes de volver a cargarla.")).toBe("enCurso");
+    expect(claseDe409(S.repetido.replace(/\.$/, ""))).toBe("repetido");
+    expect(claseDe409(`${S.ventaDeOtroCliente}..`)).toBe("saldo");
+    expect(claseDe409(`   ${S.superaSaldo("Factura A 1").replace(/ /g, "   ")}  `)).toBe("saldo");
+    expect(claseDe409(S.enCurso.toUpperCase())).toBe("enCurso");
+  });
+
+  it("un texto desconocido (o recortado) → desconocido → incierto", () => {
+    for (const t of ["Algo nuevo.", "Este cliente tiene una cobranza incompleta.", "", "El importe aplicado supera su saldo pendiente."]) expect(claseDe409(t)).toBe("desconocido");
+    expect(clasificarRespuesta(409, { error: "Algo nuevo." })).toEqual({ tipo: "incierta", mensaje: "Algo nuevo.", sinRespuesta: false });
+    expect(clasificarRespuesta(409, {})).toMatchObject({ tipo: "incierta" });
+  });
+});
+
+describe("FIX1 · tabla de estados", () => {
+  const VENTA = { ventaId: "recV", aplicado: 100, saldo: 0, estado: "Cancelada" };
+  const OK = { ok: true, movimientoId: "recM", asientoId: "recA", moneda: "ARS", ventas: [VENTA], diferencia: null };
+  it.each([
+    [201, OK, "exito"],
+    [201, { ...OK, ok: false }, "incierta"],
+    [200, OK, "incierta"],
+    [202, {}, "incierta"],
+    [204, {}, "incierta"],
+    [301, {}, "incierta"],
+    [302, {}, "incierta"],
+    [400, { error: "x" }, "validacion"],
+    [422, { error: "x" }, "validacion"],
+    [401, {}, "sesion"],
+    [403, {}, "permiso"],
+    [404, { error: "x" }, "conflicto"],
+    [405, {}, "incierta"],
+    [408, {}, "incierta"],
+    [413, {}, "incierta"],
+    [415, {}, "incierta"],
+    [429, {}, "reintentable"],
+    [500, {}, "incierta"],
+    [502, {}, "incierta"],
+    [503, {}, "reintentable"],
+    [504, {}, "incierta"],
+    [0, {}, "incierta"],
+  ])("%s → %s", (status, data, tipo) => expect(clasificarRespuesta(status, data).tipo).toBe(tipo));
+});
+
+describe("FIX1 · parsearRespuestaCobranza (201 estricto)", () => {
+  const base = { ok: true, movimientoId: "recM", asientoId: "recA", moneda: "USD", ventas: [{ ventaId: "recV", aplicado: 4_000, saldo: 6_000, estado: "Pendiente" }], diferencia: { importe: 800_000, lado: "ganancia" } };
+  it("válidos: cada caso de moneda; claves de más se toleran", () => {
+    expect(parsearRespuestaCobranza(base)).toEqual({ movimientoId: "recM", asientoId: "recA", moneda: "USD", ventas: base.ventas, diferencia: base.diferencia });
+    expect(parsearRespuestaCobranza({ ...base, diferencia: { importe: 434, lado: "perdida" } })?.diferencia).toEqual({ importe: 434, lado: "perdida" });
+    expect(parsearRespuestaCobranza({ ...base, moneda: "ARS", diferencia: null, ventas: [{ ventaId: "recV", aplicado: 6_000_000, saldo: 0, estado: "Cancelada" }], extra: 1 })).not.toBeNull();
+  });
+  it.each([
+    ["sin ok", { ...base, ok: undefined }],
+    ["ok false", { ...base, ok: false }],
+    ["movimientoId vacío", { ...base, movimientoId: "" }],
+    ["asientoId vacío", { ...base, asientoId: " " }],
+    ["moneda rara", { ...base, moneda: "EUR" }],
+    ["ventas [{}]", { ...base, ventas: [{}] }],
+    ["ventas vacío", { ...base, ventas: [] }],
+    ["más de 50 ventas", { ...base, ventas: Array.from({ length: 51 }, (_, i) => ({ ...base.ventas[0], ventaId: `recV${i}` })) }],
+    ["aplicado con decimales", { ...base, ventas: [{ ...base.ventas[0], aplicado: 40.5 }] }],
+    ["aplicado 0", { ...base, ventas: [{ ...base.ventas[0], aplicado: 0 }] }],
+    ["aplicado NaN", { ...base, ventas: [{ ...base.ventas[0], aplicado: Number.NaN }] }],
+    ["saldo texto", { ...base, ventas: [{ ...base.ventas[0], saldo: "6000" }] }],
+    ["saldo negativo", { ...base, ventas: [{ ...base.ventas[0], saldo: -1 }] }],
+    ["estado desconocido", { ...base, ventas: [{ ...base.ventas[0], estado: "Parcial" }] }],
+    ["diferencia lado raro", { ...base, diferencia: { importe: 1, lado: "neutro" } }],
+    ["diferencia importe texto", { ...base, diferencia: { importe: "800000", lado: "ganancia" } }],
+    ["diferencia importe 0", { ...base, diferencia: { importe: 0, lado: "ganancia" } }],
+    ["sin diferencia", { ...base, diferencia: undefined }],
+    ["no es JSON (lo que deja callApi)", {}],
+    ["null", null],
+    ["un array", [base]],
+  ])("inválido: %s", (_n, json) => {
+    expect(parsearRespuestaCobranza(json)).toBeNull();
+    expect(clasificarRespuesta(201, json).tipo).toBe("incierta");
+  });
+});
+
+describe("FIX1 · cuentas de retención", () => {
+  it("fuera: inactiva, no imputable, en dólares", () => {
+    const [ret0, ret1, ret2, ret3] = CUENTAS_SISTEMA.retencionesSufridasCobranzas;
+    const plan = [c("rA", ret0, "ARS"), c("rB", ret1, "ARS", { estado: "Inactiva" }), c("rC", ret2, "ARS", { imputable: false }), c("rD", ret3, "USD")];
+    expect(cuentasRetencion(plan).map((x) => x.id)).toEqual(["rA"]);
+  });
+});
+
+describe("FIX1 · registro de operaciones inciertas", () => {
+  const op = (clienteId: string, creadaEn: string, mensaje = "m") => ({ clienteId, clienteNombre: clienteId, creadaEn, mensaje });
+  const memoria = () => {
+    const datos = new Map<string, string>();
+    return { getItem: (k: string) => datos.get(k) ?? null, setItem: (k: string, v: string) => void datos.set(k, v), removeItem: (k: string) => void datos.delete(k), datos };
+  };
+  it("uno por cliente (gana el más nuevo), hasta 50; quitar borra solo ese", () => {
+    let m = agregarIncierta({}, op("A", "2026-12-04T10:00:00Z", "viejo"));
+    m = agregarIncierta(m, op("A", "2026-12-04T11:00:00Z", "nuevo"));
+    expect(Object.values(m)).toEqual([op("A", "2026-12-04T11:00:00Z", "nuevo")]);
+    for (let i = 0; i < 60; i++) m = agregarIncierta(m, op(`C${i}`, new Date(Date.UTC(2026, 11, 5, 0, i)).toISOString()));
+    expect(Object.keys(m)).toHaveLength(50);
+    expect(m.A).toBeUndefined();
+    expect(m.C59).toBeDefined();
+    expect(quitarIncierta(m, "C59").C59).toBeUndefined();
+  });
+  it("guardar y leer; vacío borra la clave", () => {
+    const s = memoria();
+    escribirInciertas(s, { A: op("A", "2026-12-04T10:00:00Z") });
+    expect(leerInciertas(s)).toEqual({ A: op("A", "2026-12-04T10:00:00Z") });
+    escribirInciertas(s, {});
+    expect(s.datos.has(CLAVE_INCIERTAS)).toBe(false);
+  });
+  it("datos rotos o inválidos se ignoran; un almacenamiento que lanza no rompe nada", () => {
+    const s = memoria();
+    for (const crudo of ["{no json", "{}", "42", JSON.stringify([{ clienteId: "A" }, null, op("B", "no es fecha"), op("C", "2026-12-04T10:00:00Z")])]) {
+      s.datos.set(CLAVE_INCIERTAS, crudo);
+      expect(() => leerInciertas(s)).not.toThrow();
+    }
+    expect(Object.keys(leerInciertas(s))).toEqual(["C"]);
+    const roto = { getItem: () => { throw new Error("x"); }, setItem: () => { throw new Error("x"); }, removeItem: () => { throw new Error("x"); } };
+    expect(leerInciertas(roto)).toEqual({});
+    expect(() => escribirInciertas(roto, { A: op("A", "2026-12-04T10:00:00Z") })).not.toThrow();
+    expect(leerInciertas(null)).toEqual({});
   });
 });

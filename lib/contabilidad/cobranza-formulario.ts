@@ -15,7 +15,7 @@ import type { CuentaContable, MonedaLinea } from "./asientos";
 import { MAX_DESCRIPCION, MAX_RETENCIONES_POR_COBRANZA, MAX_VENTAS_POR_COBRANZA, porVenta, type CobranzaRegistrada, type VentaCobrable } from "./cobranzas";
 import { CUENTAS_SISTEMA } from "./cuentas-sistema";
 import { convertirDineroAComprobante } from "./moneda";
-import { armarAsientoCobranza } from "./tesoreria";
+import { armarAsientoCobranza, TESORERIA_CONTABLE_MESSAGES } from "./tesoreria";
 import { esTcValido } from "./tipo-cambio";
 
 /** Una cuenta del Plan con su nombre (la lista que manda la página de Tesorería). */
@@ -128,9 +128,9 @@ export const cuentasCaja = (plan: readonly CuentaPlan[]): CuentaCaja[] =>
     .filter((c): c is CuentaCaja => c.codigo.startsWith(CUENTAS_SISTEMA.cajaYBancosPrefijo) && c.imputable && c.estado === "Activa" && (c.moneda === "ARS" || c.moneda === "USD"))
     .sort((a, b) => a.codigo.localeCompare(b.codigo, "es", { numeric: true }));
 
-/** Las cuatro cuentas de retenciones sufridas, en el orden de CUENTAS_SISTEMA (las que estén en el Plan). */
+/** Las cuatro cuentas de retenciones sufridas, en el orden de CUENTAS_SISTEMA: las que estén en el Plan, imputables, Activas y en pesos. */
 export const cuentasRetencion = (plan: readonly CuentaPlan[]): CuentaPlan[] =>
-  CUENTAS_SISTEMA.retencionesSufridasCobranzas.flatMap((codigo) => plan.filter((c) => c.codigo === codigo));
+  CUENTAS_SISTEMA.retencionesSufridasCobranzas.flatMap((codigo) => plan.filter((c) => c.codigo === codigo && c.imputable && c.estado === "Activa" && c.moneda === "ARS"));
 
 // ── Evaluación ──────────────────────────────────────────────────────────────
 
@@ -434,18 +434,87 @@ export function conservarMarcadas(marcadas: Record<string, string>, ventas: read
 
 // ── Respuesta del POST ──────────────────────────────────────────────────────
 
-export type VarianteConflicto = "enCurso" | "repetido" | "incompleta" | "saldo";
+/**
+ * Los 409 que el servidor manda ANTES de escribir (COBRANZA_MESSAGES de server/cobranzas.ts, copiados
+ * exactos: el servidor no se puede importar desde el navegador). test/cobranza-formulario.test.ts fija que
+ * cada texto de acá sea idéntico al del servidor y que cada 409 del servidor caiga en exactamente una clase.
+ * El mes cerrado (`verificarMesAbierto`) todavía no tiene texto (CC-F6-07): hoy un 409 así cae en «desconocido».
+ */
+export const MENSAJES_409 = {
+  enCurso: "Esta cobranza ya se está registrando. Esperá unos segundos y revisá Tesorería antes de volver a cargarla.",
+  repetido: "Este pedido ya se usó para otra cobranza. Recargá la pantalla y cargala de nuevo.",
+  clienteIncompleto: (incompletas: readonly { movimientoId: string; motivo: string }[]) =>
+    `Este cliente tiene ${incompletas.length === 1 ? "una cobranza incompleta" : "cobranzas incompletas"}: ${incompletas.map((i) => `movimiento ${i.movimientoId} (${i.motivo})`).join("; ")}. No se guardó nada. Antes de volver a cobrarle hay que repararla (todavía no se puede desde la app): avisá a un administrador para que corra npm run setup:tesoreria-contabilidad -- --verify. Si otra persona la está registrando ahora, esperá unos segundos.`,
+  ventaDeOtroCliente: TESORERIA_CONTABLE_MESSAGES.otroCliente,
+  ventaNoCobrable: (comprobante: string, motivo: string) => `A ${comprobante} no se le puede cobrar: ${motivo.charAt(0).toLowerCase()}${motivo.slice(1)}.`,
+  superaSaldo: (comprobante: string) => `El importe aplicado a ${comprobante} supera su saldo pendiente.`,
+} as const;
+
+/** Para comparar textos: sin espacios de más, minúsculas, sin tildes y sin puntos finales. */
+export function normalizarTexto(s: string): string {
+  return s
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[.\s]+$/, "");
+}
+
+const COMODIN = "qqcomodinqq";
+const escapar = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** Un texto con partes variables → regex sobre el texto normalizado (cada parte variable: «.+»). */
+const plantilla = (texto: string) => new RegExp(`^${escapar(normalizarTexto(texto)).split(COMODIN).join(".+")}$`);
+const exacto = (texto: string) => new RegExp(`^${escapar(normalizarTexto(texto))}$`);
+
+export type Clase409 = "enCurso" | "repetido" | "incompleta" | "saldo";
+
+/** La lista cerrada: cada clase con los textos (o plantillas) que la definen. */
+const CLASES_409: readonly { clase: Clase409; patrones: RegExp[] }[] = [
+  { clase: "enCurso", patrones: [exacto(MENSAJES_409.enCurso)] },
+  { clase: "repetido", patrones: [exacto(MENSAJES_409.repetido)] },
+  {
+    clase: "incompleta",
+    patrones: [
+      plantilla(MENSAJES_409.clienteIncompleto([{ movimientoId: COMODIN, motivo: COMODIN }])),
+      plantilla(MENSAJES_409.clienteIncompleto([{ movimientoId: COMODIN, motivo: COMODIN }, { movimientoId: COMODIN, motivo: COMODIN }])),
+    ],
+  },
+  {
+    clase: "saldo",
+    patrones: [exacto(MENSAJES_409.ventaDeOtroCliente), plantilla(MENSAJES_409.ventaNoCobrable(COMODIN, COMODIN)), plantilla(MENSAJES_409.superaSaldo(COMODIN))],
+  },
+];
+
+/** Las clases cuyo texto coincide (para el test: tiene que ser exactamente una). */
+export const clasesDe409 = (mensaje: string): Clase409[] => {
+  const n = normalizarTexto(mensaje);
+  return CLASES_409.filter((c) => c.patrones.some((p) => p.test(n))).map((c) => c.clase);
+};
+
+/** La clase de un 409, o «desconocido» (que se trata como resultado incierto). */
+export function claseDe409(mensaje: string): Clase409 | "desconocido" {
+  const clases = clasesDe409(mensaje);
+  return clases.length === 1 ? clases[0] : "desconocido";
+}
+
+/** Nombre anterior de `claseDe409` (CC-F6-06c2). */
+export const varianteDeConflicto = claseDe409;
 
 export type RespuestaCobranza =
   | { tipo: "exito"; data: CobranzaRegistrada }
-  /** 400/422 y otros 4xx sin escritura: se corrige y se reenvía con el mismo requestId. */
+  /** 400/422: nada escrito; se corrige y se reenvía con el mismo requestId. */
   | { tipo: "validacion"; mensaje: string }
   | { tipo: "sesion"; mensaje: string }
   | { tipo: "permiso"; mensaje: string }
-  | { tipo: "conflicto"; variante: VarianteConflicto; mensaje: string }
-  /** 503: no se escribió nada; se puede reintentar con el mismo requestId. */
+  /**
+   * 409 conocido (o 404). Incompleta y saldo: sin escritura. En curso y repetido: el MISMO requestId ya
+   * escribió o está escribiendo; se reenvía solo con ese requestId y el Cliente queda con registro incierto.
+   */
+  | { tipo: "conflicto"; variante: Clase409; mensaje: string }
+  /** 429 y 503: no se escribió nada; se puede reintentar con el mismo requestId. */
   | { tipo: "reintentable"; mensaje: string }
-  /** 500, otro 5xx o sin respuesta: no se sabe qué quedó. Nunca se reintenta. */
+  /** No se sabe qué quedó (500, otros estados, 201 inválido, sin respuesta, 409 desconocido). Nunca se reintenta. */
   | { tipo: "incierta"; mensaje: string; sinRespuesta: boolean };
 
 export const RESPUESTA_MESSAGES = {
@@ -453,52 +522,142 @@ export const RESPUESTA_MESSAGES = {
   permiso: "No tenés permiso para registrar cobranzas.",
   enCurso: "Ya se está registrando esta cobranza; esperá y verificá en Movimientos con asiento contable.",
   sinDetalle: "El servidor respondió con un error sin detalle.",
+  respuestaInvalida: "El servidor respondió que registró la cobranza, pero la respuesta no se puede leer.",
   sinRespuesta: "No hubo respuesta del servidor: no sabemos si la cobranza se registró.",
   validacion: "Revisá los datos de la cobranza.",
   reintentable: "No se escribió nada. Podés reintentar.",
   noVuelvas: "No vuelvas a cargar esta cobranza. Pasale este mensaje al administrador del sistema y verificá con setup:tesoreria-contabilidad --verify.",
 } as const;
 
+const ESTADOS_VENTA: readonly CobranzaRegistrada["ventas"][number]["estado"][] = ["Pendiente", "Cancelada"];
+const LADOS: readonly NonNullable<CobranzaRegistrada["diferencia"]>["lado"][] = ["ganancia", "perdida"];
+const esObjeto = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const textoLleno = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
+const entero = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v);
+
 /**
- * Qué 409 es, por el texto del servidor (COBRANZA_MESSAGES de server/cobranzas.ts; test/cobranza-formulario
- * fija los dos lados, así un cambio de texto en el servidor rompe el test y no la pantalla).
+ * El cuerpo de un 201, validado estricto (claves de más se toleran). null si algo no es exactamente lo que
+ * manda el servidor: un 201 así es un resultado INCIERTO (se escribió algo, no sabemos qué).
  */
-export function varianteDeConflicto(mensaje: string): VarianteConflicto {
-  if (/ya se está registrando/i.test(mensaje)) return "enCurso";
-  if (/ya se usó para otra cobranza/i.test(mensaje)) return "repetido";
-  if (/cobranzas? incompletas?/i.test(mensaje)) return "incompleta";
-  return "saldo";
+export function parsearRespuestaCobranza(json: unknown): CobranzaRegistrada | null {
+  if (!esObjeto(json) || json.ok !== true) return null;
+  const { movimientoId, asientoId, moneda, ventas, diferencia } = json;
+  if (!textoLleno(movimientoId) || !textoLleno(asientoId)) return null;
+  if (moneda !== "ARS" && moneda !== "USD") return null;
+  if (!Array.isArray(ventas) || ventas.length === 0 || ventas.length > MAX_VENTAS_POR_COBRANZA) return null;
+  const leidas: CobranzaRegistrada["ventas"] = [];
+  for (const v of ventas) {
+    if (!esObjeto(v) || !textoLleno(v.ventaId) || !entero(v.aplicado) || v.aplicado <= 0 || !entero(v.saldo) || v.saldo < 0) return null;
+    const estado = ESTADOS_VENTA.find((e) => e === v.estado);
+    if (!estado) return null;
+    leidas.push({ ventaId: v.ventaId, aplicado: v.aplicado, saldo: v.saldo, estado });
+  }
+  let dif: CobranzaRegistrada["diferencia"] = null;
+  if (diferencia !== null) {
+    if (!esObjeto(diferencia) || !entero(diferencia.importe) || diferencia.importe <= 0) return null;
+    const lado = LADOS.find((l) => l === diferencia.lado);
+    if (!lado) return null;
+    dif = { importe: diferencia.importe, lado };
+  }
+  return { movimientoId, asientoId, moneda, ventas: leidas, diferencia: dif };
 }
 
-function esRegistrada(d: Record<string, unknown>): boolean {
-  return typeof d.movimientoId === "string" && typeof d.asientoId === "string" && (d.moneda === "ARS" || d.moneda === "USD") && Array.isArray(d.ventas);
-}
-
-/** `status` 0 = sin respuesta (error de red). `data` = el JSON leído (o {} si no era JSON). */
-export function clasificarRespuesta(status: number, data: Record<string, unknown>): RespuestaCobranza {
+/**
+ * Tabla de estados (fail closed): 201 válido → éxito; 400 y 422 → validación; 401 / 403 → sesión / permiso;
+ * 404 → saldo; 409 conocido → su clase (desconocido → incierta); 429 y 503 →
+ * reintentable con el mismo requestId. Todo lo demás (201 inválido, otros 2xx, 3xx, otros 4xx, 5xx salvo
+ * 503, sin respuesta) → incierta. `status` 0 = sin respuesta (error de red). `data` = el JSON leído (o {}).
+ */
+export function clasificarRespuesta(status: number, data: unknown): RespuestaCobranza {
   const R = RESPUESTA_MESSAGES;
-  const error = typeof data.error === "string" && data.error.trim() ? data.error.trim() : null;
+  const error = esObjeto(data) && textoLleno(data.error) ? data.error.trim() : null;
   if (status === 201) {
-    if (esRegistrada(data)) {
-      const { movimientoId, asientoId, moneda, ventas, diferencia } = data as unknown as CobranzaRegistrada;
-      return { tipo: "exito", data: { movimientoId, asientoId, moneda, ventas, diferencia: diferencia ?? null } };
-    }
-    // Se escribió (201) pero la respuesta no se entiende: como un 500, nunca se reintenta.
-    return { tipo: "incierta", mensaje: R.sinDetalle, sinRespuesta: false };
+    const ok = parsearRespuestaCobranza(data);
+    return ok ? { tipo: "exito", data: ok } : { tipo: "incierta", mensaje: error ?? R.respuestaInvalida, sinRespuesta: false };
   }
   if (status === 0) return { tipo: "incierta", mensaje: R.sinRespuesta, sinRespuesta: true };
+  if (status === 400 || status === 422) return { tipo: "validacion", mensaje: error ?? R.validacion };
   if (status === 401) return { tipo: "sesion", mensaje: R.sesion };
   if (status === 403) return { tipo: "permiso", mensaje: R.permiso };
-  if (status === 409) {
-    const mensaje = error ?? R.validacion;
-    const variante = varianteDeConflicto(mensaje);
-    return { tipo: "conflicto", variante, mensaje: variante === "enCurso" ? R.enCurso : mensaje };
-  }
   // 404 (una venta ya no existe): sin escrituras, como un saldo que cambió.
   if (status === 404) return { tipo: "conflicto", variante: "saldo", mensaje: error ?? R.validacion };
-  if (status === 503) return { tipo: "reintentable", mensaje: error ?? R.reintentable };
-  if (status >= 400 && status < 500) return { tipo: "validacion", mensaje: error ?? R.validacion };
+  if (status === 409) {
+    const clase = error ? claseDe409(error) : "desconocido";
+    if (clase === "desconocido") return { tipo: "incierta", mensaje: error ?? R.sinDetalle, sinRespuesta: false };
+    return { tipo: "conflicto", variante: clase, mensaje: clase === "enCurso" ? R.enCurso : error! };
+  }
+  if (status === 429 || status === 503) return { tipo: "reintentable", mensaje: error ?? R.reintentable };
   return { tipo: "incierta", mensaje: error ?? R.sinDetalle, sinRespuesta: false };
+}
+
+// ── Operaciones inciertas (bloqueo del lado del cliente) ───────────────────
+
+/**
+ * Una cobranza cuyo resultado no se sabe. Bloquea nuevas cobranzas de ESE Cliente hasta que el usuario
+ * confirme que revisó (después de recargar pendientes y movimientos). Solo del navegador: el servidor no
+ * deduplica dos requestId distintos (06f lo reemplaza por una identidad persistente de la operación).
+ */
+export interface OperacionIncierta {
+  clienteId: string;
+  clienteNombre: string;
+  /** ISO. */
+  creadaEn: string;
+  /** El texto que se mostró. */
+  mensaje: string;
+}
+
+export type Inciertas = Record<string, OperacionIncierta>;
+
+export const CLAVE_INCIERTAS = "kairos:cobranza-incierta:v1";
+export const MAX_INCIERTAS = 50;
+
+const esIncierta = (v: unknown): v is OperacionIncierta =>
+  esObjeto(v) && textoLleno(v.clienteId) && typeof v.clienteNombre === "string" && textoLleno(v.creadaEn) && !Number.isNaN(Date.parse(v.creadaEn)) && typeof v.mensaje === "string";
+
+/** Agrega (una por Cliente, gana la más nueva) y deja las 50 más nuevas. */
+export function agregarIncierta(actuales: Inciertas, op: OperacionIncierta): Inciertas {
+  const todas = { ...actuales, [op.clienteId]: op };
+  const orden = Object.values(todas).sort((a, b) => Date.parse(b.creadaEn) - Date.parse(a.creadaEn));
+  return Object.fromEntries(orden.slice(0, MAX_INCIERTAS).map((o) => [o.clienteId, o]));
+}
+
+export function quitarIncierta(actuales: Inciertas, clienteId: string): Inciertas {
+  const { [clienteId]: _fuera, ...resto } = actuales;
+  void _fuera;
+  return resto;
+}
+
+/** Lee lo guardado; cualquier error o dato inválido → lo que se pueda leer (o nada). Nunca lanza. */
+export function leerInciertas(storage: Pick<Storage, "getItem"> | null): Inciertas {
+  try {
+    const crudo = storage?.getItem(CLAVE_INCIERTAS);
+    if (!crudo) return {};
+    const lista: unknown = JSON.parse(crudo);
+    if (!Array.isArray(lista)) return {};
+    return lista.filter(esIncierta).reduce<Inciertas>((m, op) => agregarIncierta(m, op), {});
+  } catch {
+    return {};
+  }
+}
+
+/** Guarda (lista JSON). Si el almacenamiento falla, no pasa nada: el estado en memoria sigue valiendo. */
+export function escribirInciertas(storage: Pick<Storage, "setItem" | "removeItem"> | null, inciertas: Inciertas): void {
+  try {
+    const lista = Object.values(inciertas);
+    if (lista.length === 0) storage?.removeItem(CLAVE_INCIERTAS);
+    else storage?.setItem(CLAVE_INCIERTAS, JSON.stringify(lista));
+  } catch {
+    // sin almacenamiento: solo memoria
+  }
+}
+
+/** sessionStorage del navegador, o null (servidor, o el navegador lo bloquea). */
+export function almacenamientoDeSesion(): Storage | null {
+  try {
+    return typeof window === "undefined" ? null : window.sessionStorage;
+  } catch {
+    return null;
+  }
 }
 
 /** Un UUID v4 para el requestId (crypto.randomUUID donde exista). */

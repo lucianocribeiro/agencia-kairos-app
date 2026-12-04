@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowLeftRight, Pencil, Plus, Trash2 } from "lucide-react";
+import { ArrowLeftRight, FilePlus2, Pencil, Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
 import { callApi } from "@/components/abm/api";
@@ -28,9 +28,12 @@ import {
 } from "@/components/ui";
 import { controlClasses } from "@/components/ui/control-classes";
 import { cn } from "@/lib/cn";
+import type { CuentaPlan } from "@/lib/contabilidad/cobranza-formulario";
 import { formatNumber } from "@/lib/format";
 import { displayDate, type DateRange } from "@/lib/horas/dates";
 import { CONTROL, TIPO_TRANSFERENCIA, type CuentaCtx, type TesoreriaCtx } from "@/lib/tesoreria/rules";
+
+import { OperacionContable } from "./operacion-contable";
 
 /** Lo que manda el servidor (lib/tesoreria/server/movimientos.ts). Client-safe: solo tipos. */
 export interface FilaTesoreriaDTO {
@@ -119,7 +122,7 @@ const money = (cents: number | null) => (cents === null ? "—" : formatNumber(c
 const numText = (n: number | null, max = 2) => (n === null ? "" : formatNumber(n, { maxDecimals: max }).replace(/\./g, ""));
 
 /** Tesorería: lista por cuenta con saldo corrido, filtros, totales, movimientos y transferencias propias. */
-export function TesoreriaManager({ today, initial }: { today: string; initial: TesoreriaInicial | null }) {
+export function TesoreriaManager({ today, initial, plan = null }: { today: string; initial: TesoreriaInicial | null; plan?: CuentaPlan[] | null }) {
   const toast = useToast();
   const [data, setData] = useState<TesoreriaInicial | null>(initial);
   const [cuenta, setCuenta] = useState(initial?.cuenta.id ?? "");
@@ -132,6 +135,8 @@ export function TesoreriaManager({ today, initial }: { today: string; initial: T
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState<FilaTesoreriaDTO | null>(null);
+  /** «Nueva operación» (CC-F6-06c2): el formulario con asiento contable, aparte del de siempre. */
+  const [operacion, setOperacion] = useState(false);
   const first = useRef(true);
 
   const reload = useCallback(async () => {
@@ -257,9 +262,13 @@ export function TesoreriaManager({ today, initial }: { today: string; initial: T
     <div className="mx-auto flex w-full max-w-[1600px] flex-col gap-6">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-semibold tracking-tight text-strong">Tesorería</h1>
-        {!editing && (
+        {!editing && !operacion && (
           <div className="flex flex-wrap gap-2">
-            <Button onClick={nuevoMovimiento}>
+            <Button onClick={() => setOperacion(true)}>
+              <FilePlus2 aria-hidden="true" className="size-4" />
+              Nueva operación
+            </Button>
+            <Button variant="secondary" onClick={nuevoMovimiento}>
               <Plus aria-hidden="true" className="size-4" />
               Nuevo movimiento
             </Button>
@@ -270,6 +279,11 @@ export function TesoreriaManager({ today, initial }: { today: string; initial: T
           </div>
         )}
       </header>
+      {!editing && !operacion && (
+        <p className="-mt-4 text-xs text-muted">«Nueva operación» registra una cobranza con su asiento contable. «Nuevo movimiento» es la carga de siempre, sin asiento.</p>
+      )}
+
+      {operacion && <OperacionContable today={today} clientes={ctx.clientes} plan={plan} onCerrar={() => setOperacion(false)} onCambio={() => void reload()} />}
 
       {movForm && editing && (
         <Card>

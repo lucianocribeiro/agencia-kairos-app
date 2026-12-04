@@ -551,5 +551,30 @@ Una cobranza = movimiento de Tesorería + asiento + Aplicaciones, todo o nada. S
 - Candados y `requestId` por instancia. El control «nada vincula el movimiento» antes de borrar un movimiento recién creado no es atómico entre instancias (se resuelve en 06f). Cobrar en partes una venta USD redondea cada parte: Deudores en pesos puede quedar con centavos. Un corte de la función a mitad de una cobranza deja un parcial (lo marca `--verify`). Con cierres mensuales (F6-07), el TC de libros dejará de ser siempre el del comprobante: revisar servicio y `--verify`.
 - **Costo de la guarda** (FIX1, base real): alta de un Cliente sin historial 45 pedidos (11,0 s), con una cobranza previa 48 (12,0 s); pendientes con 2 cobranzas 10 pedidos (2,7 s); rechazo por incompleta 7 pedidos (1,6 s). Crece de a un pedido cada 50 movimientos, asientos o líneas del Cliente.
 - **Medido en la base real**: pendientes con 22 Ventas 1,6 s (5 pedidos); cobranza de 1 Venta USD con retención 10,0 s (45); de 20 Ventas 13,1 s (48); de 20 con falla y compensación 15,8 s a 18,9 s (59 a 78). Con 50 Ventas (pedidos contados en el falso estricto: 56, y 118 con compensación) se estiman ~16 s y ~32 s: lejos de `maxDuration = 120`.
-- **No está construido**: formulario (06c2), pagos (06d), «Otros» y transferencias con asiento, edición y borrado (06f).
+- **No está construido**: pagos (06d), «Otros» y transferencias con asiento, edición y borrado (06f). El formulario está desde CC-F6-06c2.
 - Tests: `test/cobranzas.test.ts`, `test/setup-tesoreria-contabilidad.test.ts`, `components/tesoreria/tesoreria-manager.test.tsx`.
+
+## Cobranzas, formulario (CC-F6-06c2 · Fase 6)
+
+Formulario de cobranza en Tesorería (solo Admin) sobre las rutas de CC-F6-06c1, **sin cambios en sus contratos**.
+
+- **Dónde**: botón «Nueva operación» en Tesorería (`components/tesoreria/operacion-contable.tsx`). Arranca por el **Tipo** (obligatorio): Cobranza; Pago a proveedores y Otros deshabilitados («Próximamente», 06d / 06e). «Nuevo movimiento» (sin asiento, CC-F2-04) sigue igual, como botón secundario, con una línea que explica la diferencia. Lógica pura en `lib/contabilidad/cobranza-formulario.ts` (validación por campo, vista previa, cuerpo del POST, clasificación de la respuesta).
+- **Datos**: Clientes de `contexto.clientes` (búsqueda + select). El Plan de cuentas (código, nombre, Moneda, imputable, estado) lo lee la página de servidor (`tesoreria-page.tsx`) con `cargarCuentasCompras()` y lo pasa como prop: **no hay ruta nueva**. Si no se puede leer, la Tesorería de siempre sigue y el formulario lo avisa. Caja y Bancos = 1.1.1.xx imputable, Activa, ARS o USD («código nombre · moneda»); retenciones = las cuatro de `CUENTAS_SISTEMA.retencionesSufridasCobranzas`.
+- **Formulario**: al elegir el Cliente, `GET pendientes`. Las cobranzas incompletas dan un banner rojo que bloquea. Las Ventas se marcan con checkbox; al marcar la primera se deshabilitan las de la otra moneda, con un tope de 50. El importe aplicado arranca en el saldo, tiene error en línea y botón «Saldo total». «No se pueden cobrar» va plegado, con la pista para «Sin asiento». La moneda del dinero es la de la cuenta. El importe cobrado se sugiere solo con pesos y pesos (aplicado − retenciones) y nunca pisa lo tipeado. El TC aparece y es obligatorio con dólares, con la explicación del caso. Retenciones: hasta 20, en pesos.
+- **Vista previa**: `armarAsientoCobranza` (el armador del servidor) con el estado del formulario y el TC de cada Venta. Muestra las líneas (cuenta, cliente y comprobante en Deudores, moneda original × TC, Debe / Haber en pesos), la diferencia de cambio en palabras, los totales y «Cuadra» / «No cuadra». Si el armador rechaza (D2/D3, más que el saldo, monedas), muestra **su** mensaje. Es informativa: el servidor valida todo de nuevo.
+- **Envío (máquina de estados)**: libre → enviando → éxito | resultado. Registrar se deshabilita mientras falte algo (se lista qué), mientras envía, con el banner o después de un resultado incierto. Un doble clic queda frenado por un ref sincrónico.
+  - **requestId**: un UUID al abrir el formulario. Se conserva en todo reintento (400/422, 503, 409). Es nuevo solo después de un 201 o de «Empezar de nuevo».
+  - 201: panel de éxito (movimiento, «Ver asiento» → `/contabilidad/diario/[id]`, saldo y estado por Venta, diferencia). El formulario se limpia (queda el Cliente), se recargan los pendientes y «Movimientos con asiento contable», y el foco va al panel.
+  - 400/422 (y otros 4xx sin escritura): el mensaje del servidor; el formulario queda igual.
+  - 401/403: texto propio, sin reintento automático.
+  - 409: según el texto del servidor (fijado contra `COBRANZA_MESSAGES` en `test/cobranza-formulario.test.ts`):
+    - en curso → «Ya se está registrando…»;
+    - incompleta → se recargan los pendientes y aparece el banner;
+    - requestId con otros datos → «Empezar de nuevo»;
+    - el resto (saldo, venta no cobrable, mes cerrado) y 404 → «Actualizar saldos», que conserva lo que sigue valiendo y ajusta al saldo nuevo lo que lo supera.
+  - 503: «No se escribió nada. Podés reintentar», con «Reintentar» (mismo requestId).
+  - 500, otro 5xx, 201 ilegible o sin respuesta: panel rojo con el mensaje **tal cual** y «No vuelvas a cargar esta cobranza…». El formulario queda bloqueado hasta cerrarlo y nunca hay reintento.
+  - Sin JSON ni texto en inglés: si falta el mensaje, se usa uno propio.
+- **Accesibilidad**: labels en todos los controles; errores por `aria-describedby` y `aria-invalid`; el foco va al panel de resultado o de éxito; estados con ícono y texto (no solo color).
+- **No está construido**: pagos (06d), «Otros» (06e), edición y borrado de cobranzas (06f), reparación de cobranzas incompletas desde la app.
+- Tests: `components/tesoreria/operacion-contable.test.tsx` (fetch falso estricto), `test/cobranza-formulario.test.ts`, `test/tesoreria-page.test.ts`.

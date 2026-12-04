@@ -43,23 +43,36 @@ import {
   tcATexto,
   type CuentaPlan,
   type FormCobranza,
+  type Inciertas,
   type LineaVista,
+  type OperacionIncierta,
   type RespuestaCobranza,
 } from "@/lib/contabilidad/cobranza-formulario";
 import { MAX_DESCRIPCION, MAX_RETENCIONES_POR_COBRANZA, MAX_VENTAS_POR_COBRANZA, type CobranzaRegistrada, type PendientesDeCobranza } from "@/lib/contabilidad/cobranzas";
 import { SALDO_NOTAS } from "@/lib/contabilidad/saldo-comprobante";
+import { formatDateTime } from "@/lib/format";
 import { displayDate } from "@/lib/horas/dates";
 
 /**
  * «Nueva operación» de Tesorería (CC-F6-06c2): el Tipo primero; hoy solo Cobranza (Pago a proveedores y
  * Otros llegan con 06d y 06e). La cobranza se registra con POST /api/admin/tesoreria/cobranzas (06c1).
  */
+export interface PropsInciertas {
+  /** Cobranzas con resultado incierto, por Cliente (viven en el manager y en sessionStorage). */
+  inciertas: Inciertas;
+  /** ¿«Movimientos con asiento contable» se recargó (empezando) después del registro de este Cliente? */
+  movimientosAlDia: (clienteId: string) => boolean;
+  onIncierta: (op: OperacionIncierta) => void;
+  onRevisada: (clienteId: string) => void;
+}
+
 export function OperacionContable({
   today,
   clientes,
   plan,
   onCerrar,
   onCambio,
+  ...inc
 }: {
   today: string;
   clientes: readonly { id: string; nombre: string }[];
@@ -68,7 +81,7 @@ export function OperacionContable({
   onCerrar: () => void;
   /** Algo pudo cambiar en Tesorería (alta o resultado incierto): recargar «Movimientos con asiento contable». */
   onCambio: () => void;
-}) {
+} & PropsInciertas) {
   const [tipo, setTipo] = useState("");
   return (
     <Card>
@@ -107,7 +120,7 @@ export function OperacionContable({
               </div>
             </>
           ) : (
-            <CobranzaForm today={today} clientes={clientes} plan={plan} onCerrar={onCerrar} onCambio={onCambio} />
+            <CobranzaForm today={today} clientes={clientes} plan={plan} onCerrar={onCerrar} onCambio={onCambio} {...inc} />
           ))}
       </CardContent>
     </Card>
@@ -131,13 +144,17 @@ function CobranzaForm({
   plan,
   onCerrar,
   onCambio,
+  inciertas,
+  movimientosAlDia,
+  onIncierta,
+  onRevisada,
 }: {
   today: string;
   clientes: readonly { id: string; nombre: string }[];
   plan: readonly CuentaPlan[];
   onCerrar: () => void;
   onCambio: () => void;
-}) {
+} & PropsInciertas) {
   const uid = useId();
   const [form, setForm] = useState<FormCobranza>(() => formVacio(today));
   // requestId: uno por formulario; se conserva en los reintentos y cambia solo tras un 201 o «Empezar de nuevo».
@@ -152,6 +169,13 @@ function CobranzaForm({
   const [aviso, setAviso] = useState<string | null>(null);
   const [busqueda, setBusqueda] = useState("");
   const [tocados, setTocados] = useState<Set<string>>(() => new Set());
+  /**
+   * Por Cliente, generaciones de sus registros inciertos en ESTE formulario (0 si el registro ya existía al
+   * abrirlo) y la generación que cubre su última lectura de pendientes que terminó bien (la vigente al EMPEZAR).
+   */
+  const genPend = useRef<Record<string, number>>({});
+  const [genRegistro, setGenRegistro] = useState<Record<string, number>>({});
+  const [pendHasta, setPendHasta] = useState<Record<string, number>>({});
   const seq = useRef(0);
   const panelResultado = useRef<HTMLDivElement>(null);
   const panelExito = useRef<HTMLDivElement>(null);
@@ -168,6 +192,9 @@ function CobranzaForm({
   const ev = useMemo(() => evaluarCobranza(form, { cliente, ventas, plan, bloqueada }), [form, cliente, ventas, plan, bloqueada]);
   const enviando = envio.estado === "enviando";
   const congelado = enviando || incierta;
+  /** Una cobranza anterior de este Cliente quedó incierta: no se registra otra hasta revisarla. */
+  const registro: OperacionIncierta | undefined = form.clienteId ? inciertas[form.clienteId] : undefined;
+  const revisable = Boolean(registro) && !incierta && (pendHasta[form.clienteId] ?? -1) >= (genRegistro[form.clienteId] ?? 0) && movimientosAlDia(form.clienteId);
 
   useEffect(() => {
     if (foco?.a === "resultado") panelResultado.current?.focus();
@@ -176,6 +203,7 @@ function CobranzaForm({
 
   const cargarPendientes = useCallback(async (clienteId: string, despues?: (d: PendientesDeCobranza) => void) => {
     const mio = ++seq.current;
+    const gen = genPend.current[clienteId] ?? 0;
     setPend({ estado: "cargando" });
     const res = await getApi(`/api/admin/tesoreria/pendientes${query({ tipo: "cobranza", cliente: clienteId })}`);
     if (mio !== seq.current) return;
@@ -189,6 +217,7 @@ function CobranzaForm({
       cobranzasIncompletas: Array.isArray(d.cobranzasIncompletas) ? d.cobranzasIncompletas : [],
     };
     setPend({ estado: "ok", data });
+    setPendHasta((m) => ({ ...m, [clienteId]: Math.max(m[clienteId] ?? -1, gen) }));
     despues?.(data);
   }, []);
 
@@ -197,6 +226,8 @@ function CobranzaForm({
   const cambiar = (parcial: Partial<FormCobranza>) => setForm((f) => ({ ...f, ...parcial }));
 
   function elegirCliente(id: string) {
+    // Con un envío en curso el Cliente no cambia: el resultado se maneja para el que se envió.
+    if (enviandoRef.current) return;
     setAviso(null);
     if (envio.estado === "resultado" && envio.r.tipo !== "incierta") setEnvio({ estado: "libre" });
     setForm((f) => ({ ...f, clienteId: id, marcadas: {}, ...(f.importeTocado ? {} : { importe: "" }) }));
@@ -241,8 +272,20 @@ function CobranzaForm({
     setPend({ estado: "nada" });
   }
 
+  /** «Ya revisé, continuar»: se borra el registro y el formulario arranca limpio con un requestId nuevo. */
+  function revisada() {
+    if (!registro || !revisable) return;
+    onRevisada(registro.clienteId);
+    requestId.current = nuevoRequestId();
+    setForm((f) => formVacio(f.fecha, f.clienteId));
+    setTocados(new Set());
+    setAviso(null);
+    setExito(null);
+    setEnvio({ estado: "libre" });
+  }
+
   async function enviar() {
-    if (enviandoRef.current || incierta || bloqueada || !ev.cuerpo || !cliente) return;
+    if (enviandoRef.current || incierta || bloqueada || registro || !ev.cuerpo || !cliente) return;
     enviandoRef.current = true;
     const comprobantes = Object.fromEntries(ventas.map((v) => [v.id, v.comprobante]));
     const clienteNombre = cliente.nombre;
@@ -263,14 +306,24 @@ function CobranzaForm({
       onCambio();
       return;
     }
+    // Antes que nada: el registro del Cliente que ENVIÓ (sobrevive a cerrar el formulario y a recargar la página).
+    // También con un 409 «en curso» o «repetido»: ese requestId ya escribió o está escribiendo, y un requestId
+    // nuevo (otro formulario, «Empezar de nuevo») podría duplicar la cobranza.
+    const yaEscribio = r.tipo === "conflicto" && (r.variante === "enCurso" || r.variante === "repetido");
+    if (r.tipo === "incierta" || yaEscribio) {
+      onIncierta({ clienteId, clienteNombre, creadaEn: new Date().toISOString(), mensaje: r.mensaje });
+      const gen = (genPend.current[clienteId] ?? 0) + 1;
+      genPend.current[clienteId] = gen;
+      setGenRegistro((m) => ({ ...m, [clienteId]: gen }));
+      onCambio();
+    }
+    if (r.tipo === "incierta") setIncierta(true);
     setExito(null);
     setEnvio({ estado: "resultado", r });
     enfocar("resultado");
-    if (r.tipo === "incierta") {
-      setIncierta(true);
-      onCambio();
-    }
-    if (r.tipo === "conflicto" && r.variante === "incompleta") void cargarPendientes(clienteId);
+    // Después de un resultado incierto o de cualquier 409, se releen los pendientes: así el banner de cobranza
+    // incompleta del servidor nunca queda oculto.
+    if (r.tipo === "incierta" || r.tipo === "conflicto") void cargarPendientes(clienteId);
   }
 
   const filtrados = useMemo(() => {
@@ -344,10 +397,28 @@ function CobranzaForm({
               </label>
               <Input id={`${uid}-buscar`} value={busqueda} onChange={(e) => setBusqueda(e.target.value)} placeholder="Escribí parte del nombre…" autoComplete="off" />
               <FormField label="Cliente" required>
-                <Select value={form.clienteId} onChange={(e) => elegirCliente(e.target.value)} placeholder={filtrados.length === 0 ? "Ningún cliente coincide" : "Elegí el cliente"} options={filtrados.map((c) => ({ value: c.id, label: c.nombre }))} />
+                <Select value={form.clienteId} onChange={(e) => elegirCliente(e.target.value)} placeholder={filtrados.length === 0 ? "Ningún cliente coincide" : "Elegí el cliente"} options={filtrados.map((c) => ({ value: c.id, label: inciertas[c.id] ? `${c.nombre} — resultado incierto` : c.nombre }))} />
               </FormField>
             </div>
           </div>
+
+          {registro && (
+            <div role="alert" data-incierta={registro.clienteId} className="flex gap-3 rounded-md border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger">
+              <CircleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+              <div className="flex flex-col gap-2 text-text">
+                <p className="font-medium text-danger">
+                  La última cobranza de este cliente quedó con resultado incierto ({formatDateTime(registro.creadaEn)}). Antes de registrar otra, revisá en «Movimientos con asiento contable» si se registró.
+                </p>
+                <p className="whitespace-pre-wrap break-words">{registro.mensaje}</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button size="sm" variant="secondary" onClick={revisada} disabled={!revisable}>
+                    Ya revisé, continuar
+                  </Button>
+                  {!revisable && <span className="text-xs text-muted">{incierta ? "Cerrá este formulario y abrí uno nuevo para continuar." : "Se habilita cuando se recargan las ventas pendientes y los movimientos."}</span>}
+                </div>
+              </div>
+            </div>
+          )}
 
           {pend.estado === "cargando" && (
             <p role="status" className="text-sm text-muted">
@@ -582,7 +653,7 @@ function CobranzaForm({
             </p>
           )}
           <div className="flex flex-wrap gap-2">
-            <Button type="submit" disabled={!ev.cuerpo || enviando || incierta || bloqueada} aria-describedby={ev.faltan.length > 0 ? `${uid}-faltan` : undefined}>
+            <Button type="submit" disabled={!ev.cuerpo || enviando || incierta || bloqueada || Boolean(registro)} aria-describedby={ev.faltan.length > 0 ? `${uid}-faltan` : undefined}>
               {enviando ? "Registrando…" : "Registrar cobranza"}
             </Button>
             <Button variant="secondary" onClick={empezarDeNuevo} disabled={congelado}>
@@ -673,14 +744,14 @@ function PanelResultado({
               Reintentar
             </Button>
           )}
-          {r.tipo === "conflicto" && r.variante === "saldo" && (
-            <Button size="sm" variant="secondary" onClick={onActualizar}>
-              Actualizar saldos
-            </Button>
-          )}
           {r.tipo === "conflicto" && r.variante === "repetido" && (
             <Button size="sm" variant="secondary" onClick={onEmpezar}>
               Empezar de nuevo
+            </Button>
+          )}
+          {r.tipo === "conflicto" && r.variante === "saldo" && (
+            <Button size="sm" variant="secondary" onClick={onActualizar}>
+              Actualizar saldos
             </Button>
           )}
           {r.tipo === "incierta" && (

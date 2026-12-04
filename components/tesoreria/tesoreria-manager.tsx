@@ -28,7 +28,16 @@ import {
 } from "@/components/ui";
 import { controlClasses } from "@/components/ui/control-classes";
 import { cn } from "@/lib/cn";
-import type { CuentaPlan } from "@/lib/contabilidad/cobranza-formulario";
+import {
+  agregarIncierta,
+  almacenamientoDeSesion,
+  escribirInciertas,
+  leerInciertas,
+  quitarIncierta,
+  type CuentaPlan,
+  type Inciertas,
+  type OperacionIncierta,
+} from "@/lib/contabilidad/cobranza-formulario";
 import { formatNumber } from "@/lib/format";
 import { displayDate, type DateRange } from "@/lib/horas/dates";
 import { CONTROL, TIPO_TRANSFERENCIA, type CuentaCtx, type TesoreriaCtx } from "@/lib/tesoreria/rules";
@@ -137,16 +146,32 @@ export function TesoreriaManager({ today, initial, plan = null }: { today: strin
   const [deleting, setDeleting] = useState<FilaTesoreriaDTO | null>(null);
   /** «Nueva operación» (CC-F6-06c2): el formulario con asiento contable, aparte del de siempre. */
   const [operacion, setOperacion] = useState(false);
+  /**
+   * Cobranzas con resultado incierto (CC-F6-06c2-FIX1), por Cliente: viven acá (sobreviven a cerrar y abrir el
+   * formulario) y en sessionStorage (sobreviven a recargar la página). Solo del lado del cliente.
+   */
+  const [inciertas, setInciertas] = useState<Inciertas>(() => leerInciertas(almacenamientoDeSesion()));
+  /**
+   * Generaciones, para saber si «Movimientos con asiento contable» se recargó DESPUÉS de cada registro: cada
+   * registro nuevo toma la generación siguiente y una recarga que termina bien cubre las generaciones que ya
+   * existían cuando EMPEZÓ. Los registros leídos de sessionStorage son generación 0: los datos de esta página
+   * se leyeron en el servidor después de crearlos.
+   */
+  const generacion = useRef(0);
+  const [genDeCliente, setGenDeCliente] = useState<Record<string, number>>({});
+  const [movimientosHasta, setMovimientosHasta] = useState(0);
   const first = useRef(true);
 
   const reload = useCallback(async () => {
     if (!cuenta) return;
+    const gen = generacion.current;
     setLoading(true);
     const res = await getApi(`/api/admin/tesoreria${query({ cuenta, desde: range.desde, hasta: range.hasta, ...filtros, pagina: String(pagina) })}`);
     setLoading(false);
     if (!res.ok) return setError(res.error ?? "No pudimos cargar Tesorería.");
     setError(null);
     setData(res.data as unknown as TesoreriaInicial);
+    setMovimientosHasta((h) => Math.max(h, gen));
   }, [cuenta, range, filtros, pagina]);
 
   useEffect(() => {
@@ -283,7 +308,23 @@ export function TesoreriaManager({ today, initial, plan = null }: { today: strin
         <p className="-mt-4 text-xs text-muted">«Nueva operación» registra una cobranza con su asiento contable. «Nuevo movimiento» es la carga de siempre, sin asiento.</p>
       )}
 
-      {operacion && <OperacionContable today={today} clientes={ctx.clientes} plan={plan} onCerrar={() => setOperacion(false)} onCambio={() => void reload()} />}
+      {operacion && (
+        <OperacionContable
+          today={today}
+          clientes={ctx.clientes}
+          plan={plan}
+          onCerrar={() => setOperacion(false)}
+          onCambio={() => void reload()}
+          inciertas={inciertas}
+          movimientosAlDia={(clienteId: string) => (genDeCliente[clienteId] ?? 0) <= movimientosHasta}
+          onIncierta={(op: OperacionIncierta) => {
+            const gen = ++generacion.current;
+            setGenDeCliente((m) => ({ ...m, [op.clienteId]: gen }));
+            setInciertas((m) => guardarInciertas(agregarIncierta(m, op)));
+          }}
+          onRevisada={(clienteId: string) => setInciertas((m) => guardarInciertas(quitarIncierta(m, clienteId)))}
+        />
+      )}
 
       {movForm && editing && (
         <Card>
@@ -543,6 +584,12 @@ export function TesoreriaManager({ today, initial, plan = null }: { today: strin
       </ConfirmDialog>
     </div>
   );
+}
+
+/** Copia en sessionStorage (si falla, queda solo en memoria) y devuelve lo mismo. */
+function guardarInciertas(inciertas: Inciertas): Inciertas {
+  escribirInciertas(almacenamientoDeSesion(), inciertas);
+  return inciertas;
 }
 
 function MovimientosContables({ filas }: { filas: MovimientoContableDTO[] }) {

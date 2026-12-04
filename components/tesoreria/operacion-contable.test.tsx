@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 /**
- * CC-F6-06c2: «Nueva operación» › Cobranza. Fetch falso ESTRICTO: cada pedido tiene que estar previsto
- * (método y URL exactos); uno inesperado hace fallar el test.
+ * CC-F6-06c2: «Nueva operación» › Cobranza. Fetch falso ESTRICTO en los dos sentidos: cada pedido tiene que
+ * tener una respuesta prevista (método y URL exactos; uno sin respuesta hace fallar el test) y, al terminar,
+ * toda respuesta prevista tuvo que consumirse, salvo las marcadas `opcional` (pedidos que pueden pasar o no).
  */
 import type { ReactNode } from "react";
 import { act } from "react";
@@ -122,7 +123,8 @@ const URL_PEND = (cliente: string) => `/api/admin/tesoreria/pendientes?tipo=cobr
 const URL_POST = "/api/admin/tesoreria/cobranzas";
 const URL_LISTA = "/api/admin/tesoreria?cuenta=recCUENTA00000001&desde=2026-01-01&hasta=2026-12-31&pagina=1";
 
-let rutas: Map<string, Respuesta[]>;
+type Prevista = { r: Respuesta; opcional: boolean };
+let rutas: Map<string, Prevista[]>;
 let inesperados: string[];
 let llamadas: { metodo: string; url: string; body: unknown }[];
 const responder = (r: Respuesta): Promise<Response> => {
@@ -130,10 +132,14 @@ const responder = (r: Respuesta): Promise<Response> => {
   if (r instanceof Promise) return r;
   return Promise.resolve(new Response(r.texto ?? JSON.stringify(r.body ?? {}), { status: r.status, headers: { "content-type": r.texto ? "text/html" : "application/json" } }));
 };
-/** Encola respuestas para `METODO url`; cada pedido consume exactamente una (sin respuesta prevista → falla). */
-function prever(metodo: string, url: string, ...rs: Respuesta[]) {
+/**
+ * Encola respuestas para `METODO url`; cada pedido consume exactamente una (sin respuesta prevista → falla).
+ * `{ opcional: true, r }`: puede quedar sin consumir; el resto que sobre al final hace fallar el test.
+ */
+function prever(metodo: string, url: string, ...rs: (Respuesta | { opcional: true; r: Respuesta })[]) {
   const k = `${metodo} ${url}`;
-  rutas.set(k, [...(rutas.get(k) ?? []), ...rs]);
+  const nuevas = rs.map((x): Prevista => (typeof x === "object" && !(x instanceof Promise) && "opcional" in x ? { r: x.r, opcional: true } : { r: x as Respuesta, opcional: false }));
+  rutas.set(k, [...(rutas.get(k) ?? []), ...nuevas]);
 }
 const posts = () => llamadas.filter((l) => l.metodo === "POST");
 
@@ -154,10 +160,11 @@ beforeEach(() => {
         inesperados.push(`${metodo} ${url}`);
         return Promise.resolve(new Response("{}", { status: 599 }));
       }
-      return responder(cola.shift()!);
+      return responder(cola.shift()!.r);
     }),
   );
   window.scrollTo = () => {};
+  sessionStorage.clear();
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -167,6 +174,8 @@ afterEach(() => {
   container.remove();
   vi.unstubAllGlobals();
   expect(inesperados).toEqual([]);
+  const sobrantes = [...rutas].flatMap(([k, cola]) => cola.filter((x) => !x.opcional).map(() => k));
+  expect(sobrantes, "respuestas previstas que nadie pidió").toEqual([]);
 });
 
 // ── Ayudas ──────────────────────────────────────────────────────────────────
@@ -765,6 +774,7 @@ describe("Cobranza · envío", () => {
     await escribir(campo("TC asignado"), "1.100");
     const msg = "El importe aplicado a Factura E 00001-00000002 supera su saldo pendiente.";
     prever("POST", URL_POST, { status: 409, body: { error: msg } });
+    prever("GET", URL_PEND(ID.cliente), { status: 200, body: { ok: true, ...PENDIENTES } });
     await clic(submit());
     await flush();
     expect(resultado()!.textContent).toContain(msg);
@@ -786,6 +796,7 @@ describe("Cobranza · envío", () => {
       body: { error: "Este cliente tiene una cobranza incompleta: movimiento recMOVROTO0000001 (sin Aplicaciones). No se guardó nada." },
     });
     prever("GET", URL_PEND(ID.cliente), { status: 200, body: { ok: true, ...PENDIENTES, cobranzasIncompletas: [{ movimientoId: "recMOVROTO0000001", motivo: "sin Aplicaciones" }] } });
+    prever("GET", URL_LISTA, { status: 200, body: { ok: true, ...INICIAL } });
     await clic(submit());
     await flush();
     expect(resultado()!.textContent).toContain("movimiento recMOVROTO0000001 (sin Aplicaciones)");
@@ -796,6 +807,8 @@ describe("Cobranza · envío", () => {
   it("409 de requestId en curso: el aviso de esperar y verificar", async () => {
     await cargarArs();
     prever("POST", URL_POST, { status: 409, body: { error: "Esta cobranza ya se está registrando. Esperá unos segundos y revisá Tesorería antes de volver a cargarla." } });
+    prever("GET", URL_LISTA, { status: 200, body: { ok: true, ...INICIAL } });
+    prever("GET", URL_PEND(ID.cliente), { status: 200, body: { ok: true, ...PENDIENTES } });
     await clic(submit());
     await flush();
     expect(resultado()!.textContent).toContain("Ya se está registrando esta cobranza; esperá y verificá en Movimientos con asiento contable.");
@@ -805,6 +818,8 @@ describe("Cobranza · envío", () => {
   it("409 de requestId con otros datos: el mensaje y «Empezar de nuevo» (requestId nuevo)", async () => {
     await cargarArs();
     prever("POST", URL_POST, { status: 409, body: { error: "Este pedido ya se usó para otra cobranza. Recargá la pantalla y cargala de nuevo." } });
+    prever("GET", URL_LISTA, { status: 200, body: { ok: true, ...INICIAL } });
+    prever("GET", URL_PEND(ID.cliente), { status: 200, body: { ok: true, ...PENDIENTES } });
     await clic(submit());
     await flush();
     expect(resultado()!.textContent).toContain("Este pedido ya se usó para otra cobranza.");
@@ -834,6 +849,7 @@ describe("Cobranza · envío", () => {
     const msg = "La cobranza quedó incompleta (movimiento recMOV0000000ROTO: sin confirmar). No vuelvas a cargarla: avisá a un administrador para que corra npm run setup:tesoreria-contabilidad -- --verify.";
     prever("POST", URL_POST, { status: 500, body: { error: msg } });
     prever("GET", URL_LISTA, { status: 200, body: { ok: true, ...INICIAL } });
+    prever("GET", URL_PEND(ID.cliente), { status: 200, body: { ok: true, ...PENDIENTES } });
     await clic(submit());
     await flush();
     const panel = resultado()!;
@@ -856,6 +872,7 @@ describe("Cobranza · envío", () => {
     await cargarArs();
     prever("POST", URL_POST, { status: 504, texto: "<html>Gateway Timeout</html>" });
     prever("GET", URL_LISTA, { status: 200, body: { ok: true, ...INICIAL } });
+    prever("GET", URL_PEND(ID.cliente), { status: 200, body: { ok: true, ...PENDIENTES } });
     await clic(submit());
     await flush();
     expect(resultado()!.textContent).toContain("El servidor respondió con un error sin detalle.");
@@ -867,6 +884,7 @@ describe("Cobranza · envío", () => {
     await cargarArs();
     prever("POST", URL_POST, "red");
     prever("GET", URL_LISTA, { status: 200, body: { ok: true, ...INICIAL } });
+    prever("GET", URL_PEND(ID.cliente), { status: 200, body: { ok: true, ...PENDIENTES } });
     await clic(submit());
     await flush();
     expect(resultado()!.getAttribute("data-resultado")).toBe("incierta");
@@ -901,5 +919,291 @@ describe("Cobranza · envío", () => {
     expect(ids.map((id) => document.getElementById(id)?.textContent)).toContain("No es un importe válido (ej.: 1.234,56).");
     expect(input.getAttribute("aria-invalid")).toBe("true");
     for (const l of ["Fecha", "Buscar cliente", "Cliente", "Cuenta de Caja y Bancos", "Importe cobrado", "Descripción"]) expect(campo(l)).toBeTruthy();
+  });
+});
+
+// ── CC-F6-06c2-FIX1 ─────────────────────────────────────────────────────────
+
+const PENDIENTES_B: PendientesDeCobranza = {
+  ...PENDIENTES,
+  cliente: { id: ID.otroCliente, nombre: "Otro SA" },
+  ventas: [{ id: "recVENTAOTRO00001", comprobante: "Factura A 00003-00000001", fecha: "2026-11-05", moneda: "ARS", tc: 1, total: 500_000, aplicado: 0, saldo: 500_000 }],
+  noDisponibles: [],
+};
+/** Una respuesta que el test suelta cuando quiere. */
+function diferida() {
+  let soltar!: (r: Response) => void;
+  const promesa = new Promise<Response>((r) => (soltar = r));
+  return { promesa, soltar: (status: number, body: unknown) => act(async () => soltar(new Response(JSON.stringify(body), { status }))) };
+}
+const banner = () => container.querySelector<HTMLElement>("[data-incierta]");
+const guardadas = () => JSON.parse(sessionStorage.getItem("kairos:cobranza-incierta:v1") ?? "[]") as { clienteId: string; mensaje: string }[];
+const MSG_500 = "La cobranza quedó incompleta (movimiento recMOV0000000ROTO: sin confirmar).";
+/** Carga la cobranza en pesos y la manda: 500 (incierta). Las recargas que dispara quedan previstas. */
+async function cobranzaIncierta(lista: Respuesta = { status: 200, body: { ok: true, ...INICIAL } }) {
+  await cargarArs();
+  prever("POST", URL_POST, { status: 500, body: { error: MSG_500 } });
+  prever("GET", URL_LISTA, lista);
+  prever("GET", URL_PEND(ID.cliente), { status: 200, body: { ok: true, ...PENDIENTES } });
+  await clic(submit());
+  await flush();
+}
+async function reabrirCon(clienteId: string, p: PendientesDeCobranza = PENDIENTES) {
+  await clic(boton("Nueva operación"));
+  await elegir(campo<HTMLSelectElement>("Tipo"), "cobranza");
+  prever("GET", URL_PEND(clienteId), { status: 200, body: { ok: true, ...p } });
+  await elegir(campo<HTMLSelectElement>("Cliente"), clienteId);
+  await flush();
+}
+
+describe("FIX1 · resultado incierto: sobrevive a cerrar y abrir el formulario", () => {
+  it("500 → cerrar → abrir → mismo cliente: banner, submit deshabilitado, «Ya revisé» recién después de las recargas; luego requestId nuevo y nada de lo anterior", async () => {
+    const lista = diferida();
+    await cobranzaIncierta(lista.promesa);
+    // En el mismo formulario: registro guardado para el cliente que envió, banner y «Ya revisé» deshabilitado.
+    expect(guardadas()).toEqual([expect.objectContaining({ clienteId: ID.cliente, mensaje: MSG_500 })]);
+    expect(banner()!.getAttribute("role")).toBe("alert");
+    expect(boton("Ya revisé, continuar")!.disabled).toBe(true);
+    const primero = (posts()[0].body as { requestId: string }).requestId;
+
+    await clic(boton("Cerrar formulario", resultado()!));
+    await reabrirCon(ID.cliente);
+    const b = banner()!;
+    expect(b.textContent).toMatch(/La última cobranza de este cliente quedó con resultado incierto \(\d{2}\/\d{2}\/\d{4} \d{2}:\d{2}\)\. Antes de registrar otra, revisá en «Movimientos con asiento contable» si se registró\./);
+    expect(b.textContent).toContain(MSG_500);
+    expect([...campo<HTMLSelectElement>("Cliente").options].find((o) => o.value === ID.cliente)?.textContent).toBe("QA Cliente — resultado incierto");
+    expect([...campo<HTMLSelectElement>("Cliente").options].find((o) => o.value === ID.otroCliente)?.textContent).toBe("Otro SA");
+    // Se puede armar todo (la vista previa se ve), pero no enviar.
+    await clic(check(ID.ars3));
+    await elegir(campo<HTMLSelectElement>("Cuenta de Caja y Bancos"), ID.cajaArs);
+    expect(vista().getAttribute("data-vista")).toBe("ok");
+    expect(submit().disabled).toBe(true);
+    await act(async () => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    expect(posts()).toHaveLength(1);
+    // La lista de movimientos todavía no volvió: no se puede confirmar.
+    expect(boton("Ya revisé, continuar")!.disabled).toBe(true);
+    await lista.soltar(200, { ok: true, ...INICIAL });
+    await flush();
+    expect(boton("Ya revisé, continuar")!.disabled).toBe(false);
+
+    await clic(boton("Ya revisé, continuar"));
+    expect(banner()).toBeNull();
+    expect(guardadas()).toEqual([]);
+    expect(check(ID.ars3).checked).toBe(false);
+    expect(campo<HTMLSelectElement>("Cuenta de Caja y Bancos").value).toBe("");
+    await clic(check(ID.ars3));
+    await elegir(campo<HTMLSelectElement>("Cuenta de Caja y Bancos"), ID.cajaArs);
+    prever("POST", URL_POST, { status: 400, body: { error: "Revisá." } });
+    await clic(submit());
+    await flush();
+    expect(posts()).toHaveLength(2);
+    expect((posts()[1].body as { requestId: string }).requestId).not.toBe(primero);
+    expect(posts()[1].body).not.toHaveProperty("retenciones");
+  });
+
+  it("después de un resultado incierto nunca sale otro POST: Enter, clic, cambiar un campo, cambiar de cliente y volver", async () => {
+    await cobranzaIncierta();
+    await act(async () => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    await clic(submit());
+    await escribir(campo("Importe cobrado"), "1");
+    await clic(submit());
+    prever("GET", URL_PEND(ID.otroCliente), { status: 200, body: { ok: true, ...PENDIENTES_B } });
+    prever("GET", URL_PEND(ID.cliente), { status: 200, body: { ok: true, ...PENDIENTES } });
+    await elegir(campo<HTMLSelectElement>("Cliente"), ID.otroCliente);
+    await elegir(campo<HTMLSelectElement>("Cliente"), ID.cliente);
+    await flush();
+    await clic(submit());
+    expect(posts()).toHaveLength(1);
+    expect(submit().disabled).toBe(true);
+  });
+
+  it("el registro es por cliente: no bloquea a otro, y cambiar de cliente y volver lo conserva", async () => {
+    await cobranzaIncierta();
+    await clic(boton("Cerrar formulario", resultado()!));
+    await reabrirCon(ID.otroCliente, PENDIENTES_B);
+    expect(banner()).toBeNull();
+    await clic(check("recVENTAOTRO00001"));
+    await elegir(campo<HTMLSelectElement>("Cuenta de Caja y Bancos"), ID.cajaArs);
+    expect(submit().disabled).toBe(false);
+    prever("GET", URL_PEND(ID.cliente), { status: 200, body: { ok: true, ...PENDIENTES } });
+    await elegir(campo<HTMLSelectElement>("Cliente"), ID.cliente);
+    await flush();
+    expect(banner()).not.toBeNull();
+    prever("GET", URL_PEND(ID.otroCliente), { status: 200, body: { ok: true, ...PENDIENTES_B } });
+    await elegir(campo<HTMLSelectElement>("Cliente"), ID.otroCliente);
+    await flush();
+    expect(banner()).toBeNull();
+    expect(guardadas().map((g) => g.clienteId)).toEqual([ID.cliente]);
+  });
+
+  it("sessionStorage: con el registro guardado y la pantalla recién montada, el bloqueo sigue", async () => {
+    sessionStorage.setItem("kairos:cobranza-incierta:v1", JSON.stringify([{ clienteId: ID.cliente, clienteNombre: "QA Cliente", creadaEn: "2026-12-04T13:00:00.000Z", mensaje: "Texto guardado." }]));
+    await abrirConCliente();
+    expect(banner()!.textContent).toContain("Texto guardado.");
+    expect(banner()!.textContent).toContain("(04/12/2026 10:00)");
+    await clic(check(ID.ars3));
+    await elegir(campo<HTMLSelectElement>("Cuenta de Caja y Bancos"), ID.cajaArs);
+    expect(submit().disabled).toBe(true);
+    // La página se leyó después del registro y los pendientes ya se recargaron: se puede confirmar.
+    expect(boton("Ya revisé, continuar")!.disabled).toBe(false);
+  });
+
+  it("sessionStorage con JSON roto o datos inválidos: se ignora, sin error", async () => {
+    sessionStorage.setItem("kairos:cobranza-incierta:v1", "{no es json");
+    await abrirConCliente();
+    expect(banner()).toBeNull();
+    act(() => root.unmount());
+    root = createRoot(container);
+    sessionStorage.setItem("kairos:cobranza-incierta:v1", JSON.stringify([{ clienteId: ID.cliente }, "x", null]));
+    await abrirConCliente();
+    expect(banner()).toBeNull();
+  });
+
+  it("si el almacenamiento falla, el bloqueo en memoria sigue funcionando", async () => {
+    const get = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("bloqueado");
+    });
+    const set = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("cuota");
+    });
+    try {
+      await cobranzaIncierta();
+      await clic(boton("Cerrar formulario", resultado()!));
+      await reabrirCon(ID.cliente);
+      expect(banner()!.textContent).toContain(MSG_500);
+      expect(submit().disabled).toBe(true);
+    } finally {
+      get.mockRestore();
+      set.mockRestore();
+    }
+  });
+});
+
+describe("FIX1 · 409 y estados: fail closed", () => {
+  it("un 409 con un texto nuevo: incierto, sin «Actualizar saldos», sin reenvío, con registro y recargas", async () => {
+    await cargarArs();
+    const nuevo = "Algo que el formulario no conoce todavía.";
+    prever("POST", URL_POST, { status: 409, body: { error: nuevo } });
+    prever("GET", URL_LISTA, { status: 200, body: { ok: true, ...INICIAL } });
+    prever("GET", URL_PEND(ID.cliente), { status: 200, body: { ok: true, ...PENDIENTES } });
+    await clic(submit());
+    await flush();
+    expect(resultado()!.getAttribute("data-resultado")).toBe("incierta");
+    expect(resultado()!.textContent).toContain(nuevo);
+    expect(resultado()!.textContent).toContain("No vuelvas a cargar esta cobranza.");
+    expect(boton("Actualizar saldos")).toBeNull();
+    expect(boton("Reintentar")).toBeNull();
+    expect(submit().disabled).toBe(true);
+    expect(guardadas()).toEqual([expect.objectContaining({ clienteId: ID.cliente, mensaje: nuevo })]);
+    await clic(submit());
+    expect(posts()).toHaveLength(1);
+  });
+
+  it("409 conocido escrito distinto (sin tildes, mayúsculas, espacios, sin punto): se reconoce", async () => {
+    await cargarArs();
+    prever("POST", URL_POST, { status: 409, body: { error: "  EL IMPORTE APLICADO A Factura A 00002-00000003   SUPERA SU SALDO PENDIENTE" } });
+    prever("GET", URL_PEND(ID.cliente), { status: 200, body: { ok: true, ...PENDIENTES } });
+    await clic(submit());
+    await flush();
+    expect(resultado()!.getAttribute("data-resultado")).toBe("conflicto");
+    expect(boton("Actualizar saldos")).not.toBeNull();
+    expect(guardadas()).toEqual([]);
+  });
+
+  it("201 con un cuerpo inválido: incierto, sin panel de éxito, sin limpiar ni requestId nuevo", async () => {
+    await cargarArs();
+    prever("POST", URL_POST, { status: 201, body: { ...EXITO, ventas: [{}] } });
+    prever("GET", URL_LISTA, { status: 200, body: { ok: true, ...INICIAL } });
+    prever("GET", URL_PEND(ID.cliente), { status: 200, body: { ok: true, ...PENDIENTES } });
+    await clic(submit());
+    await flush();
+    expect(container.querySelector('[aria-label="Cobranza registrada"]')).toBeNull();
+    expect(resultado()!.getAttribute("data-resultado")).toBe("incierta");
+    expect(resultado()!.textContent).toContain("El servidor respondió que registró la cobranza, pero la respuesta no se puede leer.");
+    expect(check(ID.ars3).checked).toBe(true);
+    expect(guardadas()).toHaveLength(1);
+    expect(submit().disabled).toBe(true);
+  });
+
+  it("429: «Reintentar» con el MISMO requestId", async () => {
+    await cargarArs();
+    prever("POST", URL_POST, { status: 429, body: { error: "Demasiados pedidos. No se guardó nada." } }, { status: 400, body: { error: "Revisá." } });
+    await clic(submit());
+    await flush();
+    expect(resultado()!.getAttribute("data-resultado")).toBe("reintentable");
+    await clic(boton("Reintentar"));
+    await flush();
+    expect(posts()[1].body).toEqual(posts()[0].body);
+  });
+
+  it.each([200, 202, 302, 408, 413, 415, 502, 504])("%s: incierto, con registro y sin reenvío", async (status) => {
+    await cargarArs();
+    prever("POST", URL_POST, { status, body: { error: "Detalle del servidor." } });
+    prever("GET", URL_LISTA, { status: 200, body: { ok: true, ...INICIAL } });
+    prever("GET", URL_PEND(ID.cliente), { status: 200, body: { ok: true, ...PENDIENTES } });
+    await clic(submit());
+    await flush();
+    expect(resultado()!.getAttribute("data-resultado")).toBe("incierta");
+    expect(submit().disabled).toBe(true);
+    expect(guardadas()).toHaveLength(1);
+  });
+});
+
+describe("FIX1 · carreras", () => {
+  it("cambio rápido de cliente A→B: la respuesta tardía de A se descarta", async () => {
+    const a = diferida();
+    prever("GET", URL_PEND(ID.cliente), a.promesa);
+    prever("GET", URL_PEND(ID.otroCliente), { status: 200, body: { ok: true, ...PENDIENTES_B } });
+    await abrir();
+    await elegir(campo<HTMLSelectElement>("Cliente"), ID.cliente);
+    await elegir(campo<HTMLSelectElement>("Cliente"), ID.otroCliente);
+    await flush();
+    expect(fila("recVENTAOTRO00001")).not.toBeNull();
+    await a.soltar(200, { ok: true, ...PENDIENTES });
+    await flush();
+    expect(fila("recVENTAOTRO00001")).not.toBeNull();
+    expect(container.querySelector(`tr[data-venta="${ID.ars3}"]`)).toBeNull();
+    expect(campo<HTMLSelectElement>("Cliente").value).toBe(ID.otroCliente);
+  });
+
+  it("cambio de cliente con un POST en curso: no cambia, y el resultado incierto queda para el cliente que ENVIÓ", async () => {
+    await cargarArs();
+    const post = diferida();
+    prever("POST", URL_POST, post.promesa);
+    prever("GET", URL_LISTA, { status: 200, body: { ok: true, ...INICIAL } });
+    prever("GET", URL_PEND(ID.cliente), { status: 200, body: { ok: true, ...PENDIENTES } });
+    await act(async () => submit().click());
+    await elegir(campo<HTMLSelectElement>("Cliente"), ID.otroCliente);
+    await post.soltar(500, { error: MSG_500 });
+    await flush();
+    expect(guardadas().map((g) => g.clienteId)).toEqual([ID.cliente]);
+    expect(campo<HTMLSelectElement>("Cliente").value).toBe(ID.cliente);
+  });
+
+  it("cambio de cliente con un POST en curso que termina bien: el éxito es del cliente que envió", async () => {
+    await cargarArs();
+    const post = diferida();
+    prever("POST", URL_POST, post.promesa);
+    prever("GET", URL_LISTA, { status: 200, body: { ok: true, ...INICIAL } });
+    prever("GET", URL_PEND(ID.cliente), { status: 200, body: { ok: true, ...PENDIENTES } });
+    await act(async () => submit().click());
+    await elegir(campo<HTMLSelectElement>("Cliente"), ID.otroCliente);
+    await post.soltar(201, EXITO);
+    await flush();
+    expect(container.querySelector('[aria-label="Cobranza registrada"]')!.textContent).toContain("QA Cliente");
+    expect(campo<HTMLSelectElement>("Cliente").value).toBe(ID.cliente);
+    expect(guardadas()).toEqual([]);
+  });
+});
+
+describe("FIX1 · retenciones", () => {
+  it("solo las cuatro sufridas que estén activas, imputables y en pesos", async () => {
+    const plan = PLAN.map((c) => (c.id === ID.retIva ? { ...c, estado: "Inactiva" as const } : c.id === ID.retGan ? { ...c, imputable: false } : c.id === ID.retSuss ? { ...c, moneda: "USD" as const } : c));
+    prever("GET", URL_PEND(ID.cliente), { status: 200, body: { ok: true, ...PENDIENTES } });
+    await abrir(plan);
+    await elegir(campo<HTMLSelectElement>("Cliente"), ID.cliente);
+    await flush();
+    await clic(boton("Agregar retención"));
+    expect([...campo<HTMLSelectElement>("Cuenta de la retención 1").options].map((o) => o.textContent)).toEqual(["Elegí la cuenta", `${RET_IIBB} Ret. IIBB sufridas`]);
   });
 });

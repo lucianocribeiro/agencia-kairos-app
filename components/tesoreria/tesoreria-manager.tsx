@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowLeftRight, Pencil, Plus, Trash2 } from "lucide-react";
+import { ArrowLeftRight, FilePlus2, Pencil, Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
 import { callApi } from "@/components/abm/api";
@@ -28,9 +28,21 @@ import {
 } from "@/components/ui";
 import { controlClasses } from "@/components/ui/control-classes";
 import { cn } from "@/lib/cn";
+import {
+  agregarIncierta,
+  almacenamientoDeSesion,
+  escribirInciertas,
+  leerInciertas,
+  quitarIncierta,
+  type CuentaPlan,
+  type Inciertas,
+  type OperacionIncierta,
+} from "@/lib/contabilidad/cobranza-formulario";
 import { formatNumber } from "@/lib/format";
 import { displayDate, type DateRange } from "@/lib/horas/dates";
 import { CONTROL, TIPO_TRANSFERENCIA, type CuentaCtx, type TesoreriaCtx } from "@/lib/tesoreria/rules";
+
+import { OperacionContable } from "./operacion-contable";
 
 /** Lo que manda el servidor (lib/tesoreria/server/movimientos.ts). Client-safe: solo tipos. */
 export interface FilaTesoreriaDTO {
@@ -119,7 +131,7 @@ const money = (cents: number | null) => (cents === null ? "—" : formatNumber(c
 const numText = (n: number | null, max = 2) => (n === null ? "" : formatNumber(n, { maxDecimals: max }).replace(/\./g, ""));
 
 /** Tesorería: lista por cuenta con saldo corrido, filtros, totales, movimientos y transferencias propias. */
-export function TesoreriaManager({ today, initial }: { today: string; initial: TesoreriaInicial | null }) {
+export function TesoreriaManager({ today, initial, plan = null }: { today: string; initial: TesoreriaInicial | null; plan?: CuentaPlan[] | null }) {
   const toast = useToast();
   const [data, setData] = useState<TesoreriaInicial | null>(initial);
   const [cuenta, setCuenta] = useState(initial?.cuenta.id ?? "");
@@ -132,16 +144,34 @@ export function TesoreriaManager({ today, initial }: { today: string; initial: T
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState<FilaTesoreriaDTO | null>(null);
+  /** «Nueva operación» (CC-F6-06c2): el formulario con asiento contable, aparte del de siempre. */
+  const [operacion, setOperacion] = useState(false);
+  /**
+   * Cobranzas con resultado incierto (CC-F6-06c2-FIX1), por Cliente: viven acá (sobreviven a cerrar y abrir el
+   * formulario) y en sessionStorage (sobreviven a recargar la página). Solo del lado del cliente.
+   */
+  const [inciertas, setInciertas] = useState<Inciertas>(() => leerInciertas(almacenamientoDeSesion()));
+  /**
+   * Generaciones, para saber si «Movimientos con asiento contable» se recargó DESPUÉS de cada registro: cada
+   * registro nuevo toma la generación siguiente y una recarga que termina bien cubre las generaciones que ya
+   * existían cuando EMPEZÓ. Los registros leídos de sessionStorage son generación 0: los datos de esta página
+   * se leyeron en el servidor después de crearlos.
+   */
+  const generacion = useRef(0);
+  const [genDeCliente, setGenDeCliente] = useState<Record<string, number>>({});
+  const [movimientosHasta, setMovimientosHasta] = useState(0);
   const first = useRef(true);
 
   const reload = useCallback(async () => {
     if (!cuenta) return;
+    const gen = generacion.current;
     setLoading(true);
     const res = await getApi(`/api/admin/tesoreria${query({ cuenta, desde: range.desde, hasta: range.hasta, ...filtros, pagina: String(pagina) })}`);
     setLoading(false);
     if (!res.ok) return setError(res.error ?? "No pudimos cargar Tesorería.");
     setError(null);
     setData(res.data as unknown as TesoreriaInicial);
+    setMovimientosHasta((h) => Math.max(h, gen));
   }, [cuenta, range, filtros, pagina]);
 
   useEffect(() => {
@@ -257,9 +287,13 @@ export function TesoreriaManager({ today, initial }: { today: string; initial: T
     <div className="mx-auto flex w-full max-w-[1600px] flex-col gap-6">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-semibold tracking-tight text-strong">Tesorería</h1>
-        {!editing && (
+        {!editing && !operacion && (
           <div className="flex flex-wrap gap-2">
-            <Button onClick={nuevoMovimiento}>
+            <Button onClick={() => setOperacion(true)}>
+              <FilePlus2 aria-hidden="true" className="size-4" />
+              Nueva operación
+            </Button>
+            <Button variant="secondary" onClick={nuevoMovimiento}>
               <Plus aria-hidden="true" className="size-4" />
               Nuevo movimiento
             </Button>
@@ -270,6 +304,27 @@ export function TesoreriaManager({ today, initial }: { today: string; initial: T
           </div>
         )}
       </header>
+      {!editing && !operacion && (
+        <p className="-mt-4 text-xs text-muted">«Nueva operación» registra una cobranza con su asiento contable. «Nuevo movimiento» es la carga de siempre, sin asiento.</p>
+      )}
+
+      {operacion && (
+        <OperacionContable
+          today={today}
+          clientes={ctx.clientes}
+          plan={plan}
+          onCerrar={() => setOperacion(false)}
+          onCambio={() => void reload()}
+          inciertas={inciertas}
+          movimientosAlDia={(clienteId: string) => (genDeCliente[clienteId] ?? 0) <= movimientosHasta}
+          onIncierta={(op: OperacionIncierta) => {
+            const gen = ++generacion.current;
+            setGenDeCliente((m) => ({ ...m, [op.clienteId]: gen }));
+            setInciertas((m) => guardarInciertas(agregarIncierta(m, op)));
+          }}
+          onRevisada={(clienteId: string) => setInciertas((m) => guardarInciertas(quitarIncierta(m, clienteId)))}
+        />
+      )}
 
       {movForm && editing && (
         <Card>
@@ -529,6 +584,12 @@ export function TesoreriaManager({ today, initial }: { today: string; initial: T
       </ConfirmDialog>
     </div>
   );
+}
+
+/** Copia en sessionStorage (si falla, queda solo en memoria) y devuelve lo mismo. */
+function guardarInciertas(inciertas: Inciertas): Inciertas {
+  escribirInciertas(almacenamientoDeSesion(), inciertas);
+  return inciertas;
 }
 
 function MovimientosContables({ filas }: { filas: MovimientoContableDTO[] }) {
